@@ -1,0 +1,168 @@
+export type NavTab = 'library' | 'search' | 'player' | 'torrents' | 'subtitles' | 'settings';
+
+export interface SubtitleTrackInfo {
+  id: string;
+  filename: string;
+  label: string;
+  lang: string;
+  format: 'srt' | 'vtt';
+  size: number;
+}
+
+export interface MediaItem {
+  id: string;
+  title: string;
+  filename: string;
+  relativePath: string;
+  folder: string;
+  rootLabel: string;
+  ext: string;
+  size: number;
+  mtimeMs: number;
+  browserPlayable: boolean;
+  subtitles: SubtitleTrackInfo[];
+  genres?: string[];
+  year?: number;
+  rating?: number;
+  posterUrl?: string;
+  overview?: string;
+}
+
+export interface StorageSummary {
+  path: string;
+  label: string;
+  exists: boolean;
+  totalBytes: number;
+  freeBytes: number;
+}
+
+export interface LibraryResponse {
+  items: MediaItem[];
+  storage: StorageSummary[];
+  hasConfiguredDirs: boolean;
+  runningOnNas: boolean;
+}
+
+export interface TorrentItem {
+  id: number;
+  name: string;
+  status: number;
+  statusText: string;
+  percentDone: number;
+  rateDownload: number;
+  rateUpload: number;
+  eta: number;
+  sizeWhenDone: number;
+  leftUntilDone: number;
+  downloadDir: string;
+  errorString: string;
+  addedDate: number;
+}
+
+export interface TorrentsResponse {
+  connected: boolean;
+  torrents: TorrentItem[];
+  downloadDir: string;
+  error?: string;
+}
+
+export interface TorrentSearchItem {
+  id: string;
+  title: string;
+  movieTitle?: string;
+  year?: number;
+  rating?: number;
+  genres?: string[];
+  quality?: string;
+  sizeBytes: number;
+  seeders: number;
+  leechers: number;
+  source: string;
+  infoHash: string;
+  magnet: string;
+  coverImage?: string;
+  imdb?: string;
+}
+
+export interface TorrentSearchResponse {
+  query: string;
+  results: TorrentSearchItem[];
+  sourcesChecked: string[];
+  error?: string;
+}
+
+export interface AppConfig {
+  mediaDirs: string[];
+  transmissionRpcUrl: string;
+  transmissionUsername: string;
+  transmissionPassword: string;
+  defaultDownloadDir: string;
+  openSubtitlesApiKey: string;
+  preferredSubLangs: string[];
+}
+
+export interface SubtitleSearchResult {
+  id: string;
+  provider: string;
+  filename: string;
+  language: string;
+  release: string;
+  downloads?: number;
+  fileId?: number;
+  downloadUrl?: string;
+}
+
+export interface ConversionJob {
+  id: string;
+  videoId: string;
+  title: string;
+  sourceFilename: string;
+  outputFilename?: string;
+  status: 'queued' | 'probing' | 'converting' | 'done' | 'error' | 'cancelled';
+  progress: number;
+  mode?: 'remux' | 'transcode';
+  speed?: string;
+  deleteOriginal: boolean;
+  error?: string;
+  startedAt: number;
+  finishedAt?: number;
+}
+
+export interface ConverterStatusResponse {
+  ffmpegAvailable: boolean;
+  activeJob: ConversionJob | null;
+  queue: ConversionJob[];
+  history: ConversionJob[];
+}
+
+export interface GeneratedSubtitleCue {
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+export interface SubtitleGenJob {
+  id: string;
+  videoId: string;
+  title: string;
+  lang: 'ro' | 'en';
+  outputFilename: string;
+  outputSubId: string;
+  status: 'queued' | 'probing' | 'generating' | 'done' | 'error' | 'cancelled';
+  progress: number;
+  chunksDone: number;
+  totalChunks: number;
+  cuesCount: number;
+  latestCues: GeneratedSubtitleCue[];
+  error?: string;
+  startedAt: number;
+  finishedAt?: number;
+}
+
+export interface SubtitleGenStatusResponse {
+  aiConfigured: boolean;
+  ffmpegAvailable: boolean;
+  activeJob: SubtitleGenJob | null;
+  queue: SubtitleGenJob[];
+  history: SubtitleGenJob[];
+}

@@ -1,0 +1,1305 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Download,
+  FileVideo,
+  Film,
+  HardDrive,
+  ImagePlus,
+  Layers,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings,
+  Star,
+  Subtitles,
+  Upload,
+  X,
+} from 'lucide-react';
+import { PlayerView } from './components/PlayerView';
+import { SettingsView } from './components/SettingsView';
+import { SubtitlesView } from './components/SubtitlesView';
+import { TorrentSearchView } from './components/TorrentSearchView';
+import { TorrentsView } from './components/TorrentsView';
+import type {
+  AppConfig,
+  ConverterStatusResponse,
+  LibraryResponse,
+  MediaItem,
+  NavTab,
+  SubtitleGenStatusResponse,
+  TorrentsResponse,
+} from './types';
+import { fileToBase64, formatBytes, getSavedProgress } from './utils/format';
+
+const DEFAULT_CONFIG: AppConfig = {
+  mediaDirs: [
+    '/srv/dev-disk-by-uuid-d6d67ec6-6008-414f-b8ea-1b934e67bafc/Cinema',
+    '/srv/dev-disk-by-uuid-d6d67ec6-6008-414f-b8ea-1b934e67bafc/video',
+  ],
+  transmissionRpcUrl: 'http://127.0.0.1:9091/transmission/rpc',
+  transmissionUsername: '',
+  transmissionPassword: '',
+  defaultDownloadDir: '/srv/dev-disk-by-uuid-d6d67ec6-6008-414f-b8ea-1b934e67bafc/Cinema',
+  openSubtitlesApiKey: '',
+  preferredSubLangs: ['ro', 'en'],
+};
+
+const NAV_ITEMS: Array<{ id: NavTab; label: string }> = [
+  { id: 'library', label: 'Bibliotecă' },
+  { id: 'search', label: 'Caută' },
+  { id: 'player', label: 'Player' },
+  { id: 'torrents', label: 'Torrente' },
+  { id: 'subtitles', label: 'Subtitrări' },
+  { id: 'settings', label: 'Setări' },
+];
+
+const MOBILE_TABS: Array<{
+  id: NavTab;
+  label: string;
+  icon: typeof Film;
+}> = [
+  { id: 'library', label: 'Bibliotecă', icon: Film },
+  { id: 'search', label: 'Caută', icon: Search },
+  { id: 'player', label: 'Player', icon: Play },
+  { id: 'torrents', label: 'Torrente', icon: Download },
+  { id: 'subtitles', label: 'Subtitrări', icon: Subtitles },
+];
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<NavTab>('library');
+  const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
+  const [library, setLibrary] = useState<LibraryResponse>({
+    items: [],
+    storage: [],
+    hasConfiguredDirs: false,
+    runningOnNas: false,
+  });
+  const [libraryLoading, setLibraryLoading] = useState(true);
+
+  const [torrents, setTorrents] = useState<TorrentsResponse>({
+    connected: false,
+    torrents: [],
+    downloadDir: DEFAULT_CONFIG.defaultDownloadDir,
+  });
+  const [torrentsLoading, setTorrentsLoading] = useState(false);
+
+  const [selectedItemId, setSelectedItemId] = useState<string>('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [folderFilter, setFolderFilter] = useState<string>('ALL');
+  const [genreFilter, setGenreFilter] = useState<string>('ALL');
+  const [groupByGenre, setGroupByGenre] = useState<boolean>(true);
+  const [enriching, setEnriching] = useState(false);
+  const [enrichMsg, setEnrichMsg] = useState<string | null>(null);
+  const [torrentSearchQuery, setTorrentSearchQuery] = useState('');
+  const [torrentSearchSeq, setTorrentSearchSeq] = useState(0);
+
+  // Video converter (AVI / MKV -> MP4) state
+  const [converterStatus, setConverterStatus] = useState<ConverterStatusResponse>({
+    ffmpegAvailable: true,
+    activeJob: null,
+    queue: [],
+    history: [],
+  });
+  const [deleteOriginalAfterConvert, setDeleteOriginalAfterConvert] = useState(false);
+  const [convertFeedback, setConvertFeedback] = useState<string | null>(null);
+  const [convertError, setConvertError] = useState<string | null>(null);
+  const [lastCompletedJobId, setLastCompletedJobId] = useState<string>('');
+
+  // AI audio-to-subtitle generator state
+  const [subtitleGenStatus, setSubtitleGenStatus] = useState<SubtitleGenStatusResponse>({
+    aiConfigured: true,
+    ffmpegAvailable: true,
+    activeJob: null,
+    queue: [],
+    history: [],
+  });
+  const [subtitleGenError, setSubtitleGenError] = useState<string | null>(null);
+  const lastSubGenSigRef = useRef<string>('');
+
+  // Add Torrent Modal / Mobile Sheet state
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [modalMagnet, setModalMagnet] = useState('');
+  const [modalDir, setModalDir] = useState(DEFAULT_CONFIG.defaultDownloadDir);
+  const [modalBusy, setModalBusy] = useState(false);
+  const [modalErr, setModalErr] = useState<string | null>(null);
+
+  const fetchConfig = useCallback(async () => {
+    try {
+      const res = await fetch('/api/config');
+      if (res.ok) {
+        const json = (await res.json()) as AppConfig;
+        setConfig(json);
+        setModalDir(json.defaultDownloadDir);
+      }
+    } catch {
+      // keep default config
+    }
+  }, []);
+
+  const fetchLibrary = useCallback(async () => {
+    setLibraryLoading(true);
+    try {
+      const res = await fetch('/api/library');
+      if (res.ok) {
+        const json = (await res.json()) as LibraryResponse;
+        setLibrary(json);
+      }
+    } finally {
+      setLibraryLoading(false);
+    }
+  }, []);
+
+  const fetchTorrents = useCallback(async (quiet = false) => {
+    if (!quiet) setTorrentsLoading(true);
+    try {
+      const res = await fetch('/api/torrents');
+      if (res.ok) {
+        const json = (await res.json()) as TorrentsResponse;
+        setTorrents(json);
+      }
+    } finally {
+      if (!quiet) setTorrentsLoading(false);
+    }
+  }, []);
+
+  const fetchConvertStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/convert/status');
+      if (res.ok) {
+        const json = (await res.json()) as ConverterStatusResponse;
+        setConverterStatus(json);
+        const latestDone = json.history.find((h) => h.status === 'done');
+        if (latestDone && latestDone.id !== lastCompletedJobId) {
+          setLastCompletedJobId(latestDone.id);
+          setConvertFeedback(`Conversie finalizată: ${latestDone.outputFilename || latestDone.title}`);
+          void fetchLibrary();
+        }
+      }
+    } catch {
+      // ignore status poll errors
+    }
+  }, [fetchLibrary, lastCompletedJobId]);
+
+  const fetchSubtitleGenStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/subtitle/generate/status');
+      if (res.ok) {
+        const json = (await res.json()) as SubtitleGenStatusResponse;
+        setSubtitleGenStatus(json);
+        const activeSig = json.activeJob
+          ? `${json.activeJob.id}:${json.activeJob.cuesCount}`
+          : '';
+        const latestDone = json.history.find((h) => h.status === 'done');
+        const doneSig = latestDone ? `${latestDone.id}:done` : '';
+        const sig = activeSig || doneSig;
+        if (sig && sig !== lastSubGenSigRef.current) {
+          lastSubGenSigRef.current = sig;
+          if ((json.activeJob && json.activeJob.cuesCount > 0) || latestDone) {
+            void fetchLibrary();
+          }
+        }
+      }
+    } catch {
+      // ignore status poll errors
+    }
+  }, [fetchLibrary]);
+
+  useEffect(() => {
+    void fetchConfig();
+    void fetchLibrary();
+    void fetchTorrents();
+    void fetchConvertStatus();
+    void fetchSubtitleGenStatus();
+  }, [fetchConfig, fetchLibrary, fetchTorrents, fetchConvertStatus, fetchSubtitleGenStatus]);
+
+  // Poll Transmission RPC every 3s while user views Torrents tab
+  useEffect(() => {
+    if (activeTab !== 'torrents') return;
+    void fetchTorrents(true);
+    const timer = window.setInterval(() => {
+      void fetchTorrents(true);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [activeTab, fetchTorrents]);
+
+  // Poll video converter progress while active or queued
+  useEffect(() => {
+    if (!converterStatus.activeJob && converterStatus.queue.length === 0) return;
+    const timer = window.setInterval(() => {
+      void fetchConvertStatus();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [converterStatus.activeJob, converterStatus.queue.length, fetchConvertStatus]);
+
+  // Poll subtitle generator progress while active or queued
+  useEffect(() => {
+    if (!subtitleGenStatus.activeJob && subtitleGenStatus.queue.length === 0) return;
+    const timer = window.setInterval(() => {
+      void fetchSubtitleGenStatus();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [subtitleGenStatus.activeJob, subtitleGenStatus.queue.length, fetchSubtitleGenStatus]);
+
+  const handleSaveConfig = async (next: AppConfig) => {
+    const res = await fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(next),
+    });
+    if (res.ok) {
+      const saved = (await res.json()) as AppConfig;
+      setConfig(saved);
+      setModalDir(saved.defaultDownloadDir);
+      void fetchLibrary();
+      void fetchTorrents();
+    }
+  };
+
+  const handlePlayItem = (item: MediaItem) => {
+    setSelectedItemId(item.id);
+    setActiveTab('player');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleOpenItemSubtitles = (item: MediaItem) => {
+    setSelectedItemId(item.id);
+    setActiveTab('subtitles');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleSwitchTab = (tab: NavTab) => {
+    setActiveTab(tab);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleTriggerTorrentSearch = (text: string) => {
+    const trimmed = text.trim();
+    setTorrentSearchQuery(trimmed);
+    if (trimmed) {
+      setTorrentSearchSeq((s) => s + 1);
+    }
+    handleSwitchTab('search');
+  };
+
+  const handleEnrichLibrary = async () => {
+    setEnriching(true);
+    setEnrichMsg(null);
+    try {
+      const res = await fetch('/api/library/enrich', { method: 'POST' });
+      const json = (await res.json()) as { ok?: boolean; updated?: number; items?: MediaItem[] };
+      if (res.ok && Array.isArray(json.items)) {
+        setLibrary((prev) => ({ ...prev, items: json.items || prev.items }));
+        setEnrichMsg(
+          json.updated && json.updated > 0
+            ? `Am actualizat coperțile și genurile pentru ${json.updated} filme.`
+            : 'Toate filmele au deja coperți și genuri.',
+        );
+      }
+    } finally {
+      setEnriching(false);
+    }
+  };
+
+  const handleStartConvert = async (videoId: string, deleteOrig = deleteOriginalAfterConvert) => {
+    setConvertError(null);
+    setConvertFeedback(null);
+    try {
+      const res = await fetch('/api/convert/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ videoId, deleteOriginal: deleteOrig }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Nu s-a putut porni conversia');
+      setConvertFeedback('Conversia către MP4 compatibil a început...');
+      void fetchConvertStatus();
+    } catch (err) {
+      setConvertError(err instanceof Error ? err.message : 'Eroare la pornirea conversiei');
+    }
+  };
+
+  const handleConvertAllAvi = async () => {
+    setConvertError(null);
+    setConvertFeedback(null);
+    try {
+      const res = await fetch('/api/convert/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ onlyAvi: true, deleteOriginal: deleteOriginalAfterConvert }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Nu există fișiere .avi de convertit');
+      setConvertFeedback(`Am pus în coadă ${json.queuedCount || 1} fișiere .avi pentru conversie MP4.`);
+      void fetchConvertStatus();
+    } catch (err) {
+      setConvertError(err instanceof Error ? err.message : 'Eroare la conversia batch');
+    }
+  };
+
+  const handleCancelConvert = async (jobId: string) => {
+    try {
+      await fetch('/api/convert/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jobId }),
+      });
+      void fetchConvertStatus();
+    } catch {
+      // ignore cancel failure
+    }
+  };
+
+  const handleStartSubtitleGen = async (videoId: string, lang: 'ro' | 'en', startAtSec = 0) => {
+    setSubtitleGenError(null);
+    try {
+      const res = await fetch('/api/subtitle/generate/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ videoId, lang, startAtSec }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Nu s-a putut porni generarea subtitrării');
+      void fetchSubtitleGenStatus();
+    } catch (err) {
+      setSubtitleGenError(err instanceof Error ? err.message : 'Eroare la pornirea generării subtitrării');
+    }
+  };
+
+  const handleCancelSubtitleGen = async (jobId: string) => {
+    try {
+      await fetch('/api/subtitle/generate/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jobId }),
+      });
+      void fetchSubtitleGenStatus();
+    } catch {
+      // ignore cancel error
+    }
+  };
+
+  const selectedItem = useMemo(
+    () => library.items.find((item) => item.id === selectedItemId) || null,
+    [library.items, selectedItemId],
+  );
+
+  const rootFolders = useMemo(() => {
+    const unique = new Set<string>();
+    for (const item of library.items) {
+      unique.add(item.rootLabel);
+    }
+    return Array.from(unique);
+  }, [library.items]);
+
+  const availableGenres = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of library.items) {
+      if (folderFilter !== 'ALL' && item.rootLabel !== folderFilter) continue;
+      for (const g of item.genres || []) {
+        counts.set(g, (counts.get(g) || 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([genre, count]) => ({ genre, count }));
+  }, [library.items, folderFilter]);
+
+  const noGenreCount = useMemo(
+    () =>
+      library.items.filter(
+        (item) =>
+          (folderFilter === 'ALL' || item.rootLabel === folderFilter) &&
+          (!item.genres || item.genres.length === 0),
+      ).length,
+    [library.items, folderFilter],
+  );
+
+  const folderTotalCount = useMemo(
+    () =>
+      folderFilter === 'ALL'
+        ? library.items.length
+        : library.items.filter((i) => i.rootLabel === folderFilter).length,
+    [library.items, folderFilter],
+  );
+
+  const filteredItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return library.items.filter((item) => {
+      if (folderFilter !== 'ALL' && item.rootLabel !== folderFilter) return false;
+      if (genreFilter !== 'ALL') {
+        if (genreFilter === 'NONE') {
+          if (item.genres && item.genres.length > 0) return false;
+        } else if (!item.genres?.includes(genreFilter)) {
+          return false;
+        }
+      }
+      if (!q) return true;
+      return (
+        item.title.toLowerCase().includes(q) ||
+        item.filename.toLowerCase().includes(q) ||
+        item.folder.toLowerCase().includes(q) ||
+        (item.genres || []).some((g) => g.toLowerCase().includes(q))
+      );
+    });
+  }, [library.items, folderFilter, genreFilter, searchQuery]);
+
+  const groupedSections = useMemo(() => {
+    const map = new Map<string, MediaItem[]>();
+    for (const item of filteredItems) {
+      const primaryGenre = item.genres && item.genres.length > 0 ? item.genres[0] : 'Alte filme';
+      const list = map.get(primaryGenre) || [];
+      list.push(item);
+      map.set(primaryGenre, list);
+    }
+    const entries = Array.from(map.entries());
+    entries.sort((a, b) => {
+      if (a[0] === 'Alte filme') return 1;
+      if (b[0] === 'Alte filme') return -1;
+      return b[1].length - a[1].length || a[0].localeCompare(b[0]);
+    });
+    return entries;
+  }, [filteredItems]);
+
+  const activeTorrentsCount = useMemo(
+    () => torrents.torrents.filter((t) => t.status === 4).length,
+    [torrents.torrents],
+  );
+
+  const pendingAviCount = useMemo(() => {
+    const mp4Set = new Set(
+      library.items
+        .filter((i) => i.ext.toUpperCase() === 'MP4')
+        .map((i) => `${i.folder}/${i.filename.replace(/\.[^.]+$/, '').toLowerCase()}`),
+    );
+    return library.items.filter(
+      (i) =>
+        i.ext.toUpperCase() === 'AVI' &&
+        !mp4Set.has(`${i.folder}/${i.filename.replace(/\.[^.]+$/, '').toLowerCase()}`),
+    ).length;
+  }, [library.items]);
+
+  const handleModalSubmitMagnet = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!modalMagnet.trim()) return;
+    setModalBusy(true);
+    setModalErr(null);
+    try {
+      const res = await fetch('/api/torrents/add', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ magnet: modalMagnet.trim(), downloadDir: modalDir }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Eroare Transmission');
+      setModalMagnet('');
+      setShowAddModal(false);
+      handleSwitchTab('torrents');
+      void fetchTorrents();
+    } catch (err) {
+      setModalErr(err instanceof Error ? err.message : 'Nu s-a putut adăuga torrentul');
+    } finally {
+      setModalBusy(false);
+    }
+  };
+
+  const handleModalTorrentUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setModalBusy(true);
+    setModalErr(null);
+    try {
+      const metainfoBase64 = await fileToBase64(file);
+      const res = await fetch('/api/torrents/add', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ metainfoBase64, downloadDir: modalDir }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Eroare fișier .torrent');
+      setShowAddModal(false);
+      handleSwitchTab('torrents');
+      void fetchTorrents();
+    } catch (err) {
+      setModalErr(err instanceof Error ? err.message : 'Eroare la încărcare');
+    } finally {
+      setModalBusy(false);
+      e.target.value = '';
+    }
+  };
+
+  const existingStorage = library.storage.filter((s) => s.exists && s.totalBytes > 0);
+
+  const renderMovieCard = (item: MediaItem, showFolderInMeta = false) => {
+    const prog = getSavedProgress(item.id);
+    const pct =
+      prog && prog.duration > 0
+        ? Math.min(100, Math.round((prog.time / prog.duration) * 100))
+        : 0;
+    const langs = Array.from(new Set(item.subtitles.map((s) => s.lang.toUpperCase())));
+
+    return (
+      <article
+        key={item.id}
+        className="flex gap-3.5 sm:gap-4 rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-3.5 sm:p-4 transition-colors hover:border-white/20"
+      >
+        {item.posterUrl ? (
+          <img
+            src={item.posterUrl}
+            alt={item.title}
+            loading="lazy"
+            className="h-32 w-[86px] shrink-0 rounded-xl sm:rounded-lg border border-white/10 object-cover bg-[#0b0f17]"
+          />
+        ) : (
+          <div className="flex h-32 w-[86px] shrink-0 items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] text-slate-600">
+            <Film className="h-7 w-7" />
+          </div>
+        )}
+
+        <div className="flex min-w-0 flex-1 flex-col justify-between">
+          <div className="space-y-1.5">
+            <h3
+              className="font-display line-clamp-2 text-[15px] sm:text-base font-semibold leading-snug text-slate-100"
+              title={item.filename}
+            >
+              {item.title}
+            </h3>
+            {(item.year || item.rating || (item.genres && item.genres.length > 0)) && (
+              <p className="truncate text-xs text-amber-300/90">
+                {[
+                  item.year ? String(item.year) : '',
+                  item.genres?.slice(0, 3).join(', ') || '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+                {typeof item.rating === 'number' && item.rating > 0 && (
+                  <span className="font-mono-tabular ml-1.5 inline-flex items-center gap-0.5 text-slate-300">
+                    · <Star className="h-3 w-3 fill-amber-400 text-amber-400" /> {item.rating.toFixed(1)}
+                  </span>
+                )}
+              </p>
+            )}
+            <p className="font-mono-tabular truncate text-xs text-slate-400">
+              {item.ext} · {formatBytes(item.size)}
+              {showFolderInMeta ? ` · ${item.folder}` : ''}
+              {langs.length > 0 ? ` · SUB ${langs.join('/')}` : ' · Fără sub'}
+            </p>
+
+            {pct > 2 && pct < 98 && (
+              <div className="pt-1">
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                  <div
+                    className="h-full bg-amber-500"
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="mt-3 flex items-center gap-2 pt-2 border-t border-white/5">
+            <button
+              type="button"
+              onClick={() => handlePlayItem(item)}
+              className="inline-flex min-h-[42px] sm:min-h-[34px] flex-1 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3 py-2 sm:py-1.5 text-xs font-semibold text-slate-950 transition-colors active:scale-[0.98] hover:bg-amber-400"
+            >
+              <Play className="h-3.5 w-3.5 fill-current" />
+              {pct > 2 && pct < 98 ? `Continuă (${pct}%)` : 'Redă'}
+            </button>
+            {!item.browserPlayable && (() => {
+              const activeForItem =
+                converterStatus.activeJob?.videoId === item.id ? converterStatus.activeJob : null;
+              const queuedForItem = converterStatus.queue.some((q) => q.videoId === item.id);
+              return (
+                <button
+                  type="button"
+                  disabled={Boolean(activeForItem || queuedForItem)}
+                  onClick={() => void handleStartConvert(item.id)}
+                  title="Convertește în MP4 compatibil cu telefon, browser și Smart TV"
+                  className="inline-flex min-h-[42px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#0b0f17] px-2.5 py-2 sm:py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/15 disabled:opacity-70 whitespace-nowrap"
+                >
+                  <FileVideo className="h-3.5 w-3.5" />
+                  {activeForItem
+                    ? `${activeForItem.progress}%`
+                    : queuedForItem
+                      ? 'Coadă'
+                      : 'MP4'}
+                </button>
+              );
+            })()}
+            <button
+              type="button"
+              onClick={() => handleOpenItemSubtitles(item)}
+              aria-label={`Subtitrări pentru ${item.title}`}
+              className="inline-flex min-h-[42px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/5"
+            >
+              <Subtitles className="h-3.5 w-3.5 text-amber-400" />
+              Sub
+            </button>
+          </div>
+        </div>
+      </article>
+    );
+  };
+
+  return (
+    <div className="min-h-screen bg-[#0b0f17] text-slate-100">
+      {/* Top Bar: sticky on desktop, natural scroll on mobile so bottom bar uses minimal viewport */}
+      <header className="border-b border-white/10 bg-[#0b0f17]/95 backdrop-blur md:sticky md:top-0 md:z-30">
+        <div className="mx-auto flex h-14 sm:h-16 max-w-7xl items-center justify-between gap-4 sm:gap-8 px-4 sm:px-6">
+          {/* Brand */}
+          <button
+            type="button"
+            onClick={() => handleSwitchTab('library')}
+            className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0"
+          >
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500 text-slate-950">
+              <Film className="h-4 w-4" />
+            </div>
+            <span className="font-display text-lg font-bold tracking-tight text-slate-100">
+              CineNAS
+            </span>
+          </button>
+
+          {/* Desktop navigation links: clean typography */}
+          <nav className="hidden md:flex items-center gap-6">
+            {NAV_ITEMS.map((nav) => {
+              const active = activeTab === nav.id;
+              return (
+                <button
+                  key={nav.id}
+                  type="button"
+                  onClick={() => handleSwitchTab(nav.id)}
+                  className={`relative py-5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 border-b-2 ${
+                    active
+                      ? 'border-amber-500 text-amber-400'
+                      : 'border-transparent text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  {nav.label}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Right actions: mobile Settings shortcut + primary CTA */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleSwitchTab('settings')}
+              aria-label="Setări NAS"
+              className={`md:hidden inline-flex h-10 w-10 items-center justify-center rounded-xl border transition-colors ${
+                activeTab === 'settings'
+                  ? 'border-amber-500/40 bg-amber-500/15 text-amber-400'
+                  : 'border-white/10 bg-[#121824] text-slate-300 hover:text-white'
+              }`}
+            >
+              <Settings className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setModalErr(null);
+                setShowAddModal(true);
+              }}
+              className="inline-flex h-10 sm:h-9 items-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 whitespace-nowrap shrink-0"
+            >
+              <Plus className="h-4 w-4" />
+              <span className="hidden sm:inline">Adaugă Torrent</span>
+              <span className="sm:hidden">Torrent</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-7xl px-4 pt-5 pb-24 sm:px-6 sm:py-8">
+        {activeTab === 'library' && (
+          <div className="space-y-5 sm:space-y-6">
+            {/* Title + Storage + Refresh */}
+            <div className="flex flex-col gap-4 border-b border-white/10 pb-5 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between">
+              <div>
+                <h1 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-slate-100">
+                  Bibliotecă Filme NAS
+                </h1>
+                <p className="mt-1 text-xs sm:text-sm text-slate-400">
+                  {library.items.length > 0
+                    ? `${library.items.length} fișiere video indexate din folderele NAS.`
+                    : 'Streaming direct cu subtitrări română/engleză și sincronizare live.'}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+                {existingStorage.map((st) => (
+                  <div
+                    key={st.path}
+                    className="flex items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3 py-2 text-xs"
+                  >
+                    <HardDrive className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                    <span className="font-medium text-slate-200">{st.label}</span>
+                    <span className="font-mono-tabular text-slate-400">
+                      {formatBytes(st.freeBytes)} liber
+                      <span className="hidden sm:inline"> / {formatBytes(st.totalBytes)}</span>
+                    </span>
+                  </div>
+                ))}
+                {library.items.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={enriching}
+                    onClick={() => void handleEnrichLibrary()}
+                    className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-2 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#121824] px-3.5 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/15 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <ImagePlus className="h-3.5 w-3.5" />
+                    {enriching ? 'Se caută coperți...' : 'Coperți & Genuri'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void fetchLibrary()}
+                  className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${libraryLoading ? 'animate-spin' : ''}`} />
+                  Scanează
+                </button>
+              </div>
+            </div>
+
+            {enrichMsg && (
+              <p className="text-xs font-medium text-emerald-400">{enrichMsg}</p>
+            )}
+
+            {/* AVI -> MP4 Converter Banner & Live Progress */}
+            {(pendingAviCount > 0 || converterStatus.activeJob || converterStatus.queue.length > 0 || convertError || convertFeedback) && (
+              <div className="space-y-3 rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-4">
+                {pendingAviCount > 0 && !converterStatus.activeJob && (
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="space-y-1">
+                      <div className="text-sm font-medium text-slate-100">
+                        Ai {pendingAviCount} {pendingAviCount === 1 ? 'film .avi' : 'filme .avi'} care pot fi convertite în MP4 universal
+                      </div>
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-400">
+                        <input
+                          type="checkbox"
+                          checked={deleteOriginalAfterConvert}
+                          onChange={(e) => setDeleteOriginalAfterConvert(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded border-white/20 bg-[#0b0f17] accent-amber-500"
+                        />
+                        <span>Șterge automat fișierul .avi original după conversie</span>
+                      </label>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleConvertAllAvi()}
+                      className="inline-flex min-h-[42px] sm:min-h-[36px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 whitespace-nowrap shrink-0"
+                    >
+                      <FileVideo className="h-4 w-4" />
+                      Convertește .avi → MP4 ({pendingAviCount})
+                    </button>
+                  </div>
+                )}
+
+                {converterStatus.activeJob && (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="min-w-0">
+                        <span className="font-semibold text-amber-400">
+                          Conversie MP4 ({converterStatus.activeJob.mode === 'remux' ? 'remux rapid' : 'H.264 + AAC'}):
+                        </span>{' '}
+                        <span className="font-medium text-slate-100">
+                          {converterStatus.activeJob.sourceFilename}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className="font-mono-tabular text-slate-200">
+                          {converterStatus.activeJob.progress}%
+                          {converterStatus.activeJob.speed ? ` · ${converterStatus.activeJob.speed}` : ''}
+                          {converterStatus.queue.length > 0 ? ` · +${converterStatus.queue.length} în coadă` : ''}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleCancelConvert(converterStatus.activeJob!.id)}
+                          className="rounded-lg border border-white/10 px-2.5 py-1 text-xs text-slate-300 hover:bg-white/10 hover:text-white"
+                        >
+                          Oprește
+                        </button>
+                      </div>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+                      <div
+                        className="h-full bg-amber-500 transition-all"
+                        style={{ width: `${Math.max(4, converterStatus.activeJob.progress)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {convertFeedback && !converterStatus.activeJob && (
+                  <p className="text-xs font-medium text-emerald-400">{convertFeedback}</p>
+                )}
+                {convertError && (
+                  <p className="text-xs font-medium text-red-400">{convertError}</p>
+                )}
+              </div>
+            )}
+
+            {/* Search, Folder & Genre filters */}
+            <div className="space-y-3">
+              <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (library.items.length === 0 || (searchQuery.trim() && filteredItems.length === 0)) {
+                      handleTriggerTorrentSearch(searchQuery);
+                    }
+                  }}
+                  className="flex flex-1 max-w-xl items-center gap-2"
+                >
+                  <div className="relative flex-1 min-w-0">
+                    <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Caută în bibliotecă..."
+                      className="min-h-[44px] sm:min-h-[38px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] py-2 pl-10 pr-9 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setSearchQuery('')}
+                        aria-label="Șterge căutarea"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-slate-400 hover:text-slate-100"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleTriggerTorrentSearch(searchQuery)}
+                    className="inline-flex min-h-[44px] sm:min-h-[38px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#121824] px-3.5 py-2 text-xs font-semibold text-amber-400 transition-colors hover:bg-amber-500/15 whitespace-nowrap shrink-0"
+                  >
+                    <Search className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Caută pe Torrent</span>
+                    <span className="sm:hidden">Pe Torrent</span>
+                  </button>
+                </form>
+
+                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5 md:flex-wrap md:overflow-visible">
+                  {library.items.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setGroupByGenre((v) => !v)}
+                      className={`inline-flex min-h-[38px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        groupByGenre
+                          ? 'bg-white/10 text-amber-300'
+                          : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                      }`}
+                    >
+                      <Layers className="h-3.5 w-3.5" />
+                      {groupByGenre ? 'Pe genuri' : 'Grilă simplă'}
+                    </button>
+                  )}
+
+                  {rootFolders.length > 1 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setFolderFilter('ALL')}
+                        className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                          folderFilter === 'ALL'
+                            ? 'bg-amber-500 text-slate-950'
+                            : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                        }`}
+                      >
+                        Toate
+                      </button>
+                      {rootFolders.map((folder) => (
+                        <button
+                          key={folder}
+                          type="button"
+                          onClick={() => setFolderFilter(folder)}
+                          className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                            folderFilter === folder
+                              ? 'bg-amber-500 text-slate-950'
+                              : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                          }`}
+                        >
+                          {folder}
+                        </button>
+                      ))}
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {(availableGenres.length > 0 || noGenreCount > 0) && (
+                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1 md:flex-wrap md:overflow-visible">
+                  <button
+                    type="button"
+                    onClick={() => setGenreFilter('ALL')}
+                    className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                      genreFilter === 'ALL'
+                        ? 'bg-amber-500 text-slate-950 font-semibold'
+                        : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                    }`}
+                  >
+                    Toate genurile ({folderTotalCount})
+                  </button>
+                  {availableGenres.map(({ genre, count }) => (
+                    <button
+                      key={genre}
+                      type="button"
+                      onClick={() => setGenreFilter(genreFilter === genre ? 'ALL' : genre)}
+                      aria-pressed={genreFilter === genre}
+                      className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                        genreFilter === genre
+                          ? 'bg-amber-500 text-slate-950 font-semibold'
+                          : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                      }`}
+                    >
+                      {genre} ({count})
+                    </button>
+                  ))}
+                  {noGenreCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setGenreFilter(genreFilter === 'NONE' ? 'ALL' : 'NONE')}
+                      aria-pressed={genreFilter === 'NONE'}
+                      className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                        genreFilter === 'NONE'
+                          ? 'bg-amber-500 text-slate-950 font-semibold'
+                          : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                      }`}
+                    >
+                      Fără gen ({noGenreCount})
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Loading / Empty / Grid states */}
+            {libraryLoading && library.items.length === 0 ? (
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                {[1, 2, 3].map((n) => (
+                  <div
+                    key={n}
+                    className="h-40 animate-pulse rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824]"
+                  />
+                ))}
+              </div>
+            ) : library.items.length === 0 ? (
+              <div className="rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-6 sm:p-10">
+                <div className="max-w-2xl space-y-4">
+                  <h2 className="font-display text-lg sm:text-xl font-semibold text-slate-100">
+                    {library.runningOnNas
+                      ? 'Nu am găsit încă fișiere video în folderele NAS'
+                      : 'Previzualizare aplicație CineNAS (neconectată încă la discurile NAS326)'}
+                  </h2>
+                  <p className="text-sm leading-relaxed text-slate-400">
+                    {library.runningOnNas
+                      ? 'Adaugă un film în /Cinema sau descarcă unul din tab-ul Caută, apoi apasă „Scanează”.'
+                      : 'În mediul de previzualizare nu sunt montate discurile /srv/dev-disk-by-uuid-... de pe Zyxel NAS326. Poți testa Player-ul și subtitrările local sau poți căuta filme pe torrent.'}
+                  </p>
+                  <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchTab('search')}
+                      className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-amber-400"
+                    >
+                      <Search className="h-4 w-4" />
+                      Caută Filme & Desene
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchTab('player')}
+                      className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-white/5"
+                    >
+                      <Play className="h-4 w-4 text-amber-400" />
+                      Testează Player local
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchTab('settings')}
+                      className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-white/5"
+                    >
+                      <Settings className="h-4 w-4 text-amber-400" />
+                      Setări NAS326
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : filteredItems.length === 0 ? (
+              <div className="rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-8 sm:p-10 text-center space-y-4">
+                <p className="text-sm text-slate-300">
+                  {searchQuery.trim()
+                    ? `Niciun film în bibliotecă pentru „${searchQuery.trim()}”.`
+                    : 'Niciun film în bibliotecă pentru filtrul selectat.'}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-3">
+                  {(genreFilter !== 'ALL' || folderFilter !== 'ALL' || searchQuery.trim()) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGenreFilter('ALL');
+                        setFolderFilter('ALL');
+                        setSearchQuery('');
+                      }}
+                      className="inline-flex min-h-[44px] items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2.5 text-xs font-medium text-slate-200 hover:bg-white/5"
+                    >
+                      Resetează filtrele
+                    </button>
+                  )}
+                  {searchQuery.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => handleTriggerTorrentSearch(searchQuery)}
+                      className="inline-flex min-h-[44px] items-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+                    >
+                      <Search className="h-4 w-4" />
+                      Caută „{searchQuery.trim()}” pe Torrent
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : groupByGenre && genreFilter === 'ALL' && groupedSections.length > 0 ? (
+              <div className="space-y-7 sm:space-y-8">
+                {groupedSections.map(([sectionGenre, sectionItems]) => (
+                  <section key={sectionGenre} className="space-y-3">
+                    <div className="flex items-baseline justify-between border-b border-white/10 pb-2">
+                      <h2 className="font-display text-base sm:text-lg font-semibold text-slate-100">
+                        {sectionGenre}
+                      </h2>
+                      <span className="font-mono-tabular text-xs text-slate-400">
+                        {sectionItems.length} {sectionItems.length === 1 ? 'film' : 'filme'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 gap-3.5 sm:gap-4 md:grid-cols-2 xl:grid-cols-3">
+                      {sectionItems.map((item) => renderMovieCard(item, false))}
+                    </div>
+                  </section>
+                ))}
+              </div>
+            ) : (
+              <section className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2">
+                  <div className="flex items-baseline gap-2.5">
+                    <h2 className="font-display text-base sm:text-lg font-semibold text-slate-100">
+                      {genreFilter === 'ALL'
+                        ? 'Toate filmele'
+                        : genreFilter === 'NONE'
+                          ? 'Fără gen asociat'
+                          : `Gen: ${genreFilter}`}
+                    </h2>
+                    <span className="font-mono-tabular text-xs text-slate-400">
+                      {filteredItems.length} {filteredItems.length === 1 ? 'film' : 'filme'}
+                    </span>
+                  </div>
+                  {genreFilter !== 'ALL' && (
+                    <button
+                      type="button"
+                      onClick={() => setGenreFilter('ALL')}
+                      className="text-xs font-medium text-amber-400 hover:text-amber-300"
+                    >
+                      Arată toate genurile
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 gap-3.5 sm:gap-4 md:grid-cols-2 xl:grid-cols-3">
+                  {filteredItems.map((item) => renderMovieCard(item, true))}
+                </div>
+              </section>
+            )}
+          </div>
+        )}
+
+        {activeTab === 'search' && (
+          <TorrentSearchView
+            initialQuery={torrentSearchQuery}
+            initialSearchSeq={torrentSearchSeq}
+            defaultDownloadDir={config.defaultDownloadDir}
+            mediaDirs={config.mediaDirs}
+            onAddedTorrent={() => void fetchTorrents(true)}
+            onGoToTorrents={() => handleSwitchTab('torrents')}
+          />
+        )}
+
+        {activeTab === 'player' && (
+          <PlayerView
+            item={selectedItem}
+            converterStatus={converterStatus}
+            convertError={convertError}
+            onConvertVideo={(videoId, deleteOrig) => void handleStartConvert(videoId, deleteOrig)}
+            onCancelConvert={(jobId) => void handleCancelConvert(jobId)}
+            subtitleGenStatus={subtitleGenStatus}
+            subtitleGenError={subtitleGenError}
+            onStartSubtitleGen={(videoId, lang, startAtSec) =>
+              void handleStartSubtitleGen(videoId, lang, startAtSec)
+            }
+            onCancelSubtitleGen={(jobId) => void handleCancelSubtitleGen(jobId)}
+            onRefreshLibrary={() => void fetchLibrary()}
+            onBackToLibrary={() => handleSwitchTab('library')}
+            onOpenSubtitlesTab={() => handleSwitchTab('subtitles')}
+          />
+        )}
+
+        {activeTab === 'torrents' && (
+          <TorrentsView
+            data={torrents}
+            loading={torrentsLoading}
+            onRefresh={() => void fetchTorrents()}
+            onOpenAddModal={() => {
+              setModalErr(null);
+              setShowAddModal(true);
+            }}
+            onOpenSearch={() => handleSwitchTab('search')}
+            defaultDownloadDir={config.defaultDownloadDir}
+          />
+        )}
+
+        {activeTab === 'subtitles' && (
+          <SubtitlesView
+            items={library.items}
+            selectedItemId={selectedItemId}
+            onSelectItemId={setSelectedItemId}
+            hasOpenSubtitlesKey={Boolean(config.openSubtitlesApiKey)}
+            subtitleGenStatus={subtitleGenStatus}
+            subtitleGenError={subtitleGenError}
+            onStartSubtitleGen={(videoId, lang) => void handleStartSubtitleGen(videoId, lang, 0)}
+            onCancelSubtitleGen={(jobId) => void handleCancelSubtitleGen(jobId)}
+            onRefreshLibrary={() => void fetchLibrary()}
+            onOpenSettings={() => handleSwitchTab('settings')}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsView
+            config={config}
+            runningOnNas={library.runningOnNas}
+            onSaveConfig={handleSaveConfig}
+          />
+        )}
+      </main>
+
+      {/* Fixed Bottom Tab Bar for Mobile (< md) */}
+      <nav
+        aria-label="Navigare principală mobil"
+        className="fixed bottom-0 left-0 right-0 z-40 border-t border-white/10 bg-[#0b0f17]/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)] md:hidden"
+      >
+        <div className="grid h-16 grid-cols-5 items-center">
+          {MOBILE_TABS.map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => handleSwitchTab(tab.id)}
+                className={`relative flex min-h-[48px] flex-col items-center justify-center gap-1 transition-colors ${
+                  active ? 'text-amber-400' : 'text-slate-400 active:text-slate-200'
+                }`}
+              >
+                <span className="relative">
+                  <Icon className="h-5 w-5" />
+                  {tab.id === 'torrents' && activeTorrentsCount > 0 && (
+                    <span className="font-mono-tabular absolute -right-2.5 -top-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-bold text-slate-950">
+                      {activeTorrentsCount}
+                    </span>
+                  )}
+                </span>
+                <span className="text-[11px] font-medium tracking-tight leading-none">
+                  {tab.label}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {/* Add Torrent Modal / Mobile Bottom Sheet */}
+      {showAddModal && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4">
+          <div className="w-full max-w-lg rounded-t-3xl border border-white/10 bg-[#121824] p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl sm:rounded-xl sm:p-6">
+            <div className="mx-auto mb-3 h-1.5 w-10 rounded-full bg-white/15 sm:hidden" />
+
+            <div className="flex items-center justify-between border-b border-white/10 pb-3.5 sm:pb-4">
+              <h2 className="font-display text-base sm:text-lg font-semibold text-slate-100">
+                Adaugă Torrent în Transmission
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowAddModal(false)}
+                aria-label="Închide"
+                className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-400 hover:bg-white/5 hover:text-slate-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleModalSubmitMagnet} className="mt-4 sm:mt-5 space-y-4">
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                  Link Magnet
+                </label>
+                <input
+                  type="text"
+                  value={modalMagnet}
+                  onChange={(e) => setModalMagnet(e.target.value)}
+                  placeholder="magnet:?xt=urn:btih:..."
+                  className="min-h-[44px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2.5 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                  Folder destinație pe NAS
+                </label>
+                <input
+                  type="text"
+                  value={modalDir}
+                  onChange={(e) => setModalDir(e.target.value)}
+                  className="font-mono-tabular min-h-[44px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2.5 text-base sm:text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+                />
+              </div>
+
+              {modalErr && <p className="text-xs font-medium text-red-400">{modalErr}</p>}
+
+              <div className="flex flex-col-reverse gap-2.5 pt-2 sm:flex-row sm:items-center sm:justify-between">
+                <label className="inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5">
+                  <Upload className="h-4 w-4 text-amber-400" />
+                  <span>Încarcă fișier .torrent</span>
+                  <input
+                    type="file"
+                    accept=".torrent"
+                    disabled={modalBusy}
+                    onChange={handleModalTorrentUpload}
+                    className="hidden"
+                  />
+                </label>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddModal(false)}
+                    className="min-h-[44px] flex-1 sm:flex-none rounded-xl sm:rounded-lg border border-white/10 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-white/5"
+                  >
+                    Anulează
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={modalBusy || !modalMagnet.trim()}
+                    className="min-h-[44px] flex-1 sm:flex-none rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+                  >
+                    {modalBusy ? 'Se adaugă...' : 'Pornește descărcarea'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

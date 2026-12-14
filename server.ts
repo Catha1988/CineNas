@@ -1,0 +1,2742 @@
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import dotenv from 'dotenv';
+import express from 'express';
+import type { Request, Response } from 'express';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+
+dotenv.config();
+
+const execFileAsync = promisify(execFile);
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const DATA_DIR = path.resolve(__dirname, 'data');
+const CONFIG_FILE = path.join(DATA_DIR, 'cinenas-config.json');
+const METADATA_FILE = path.join(DATA_DIR, 'media-metadata.json');
+
+const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.webm', '.avi', '.mov', '.m4v']);
+const BROWSER_PLAYABLE_EXTS = new Set(['.mp4', '.webm', '.m4v', '.mov']);
+const SUB_EXTS = new Set(['.srt', '.vtt']);
+const POSTER_EXTS = ['.jpg', '.jpeg', '.png', '.webp'];
+const IGNORED_DIRS = new Set(['Downloads', '.PKG', '.system', '.media', 'lost+found', 'backup-mtd', 'node_modules', '.git']);
+
+const GENRE_RO_MAP: Record<string, string> = {
+  action: 'Acțiune',
+  adventure: 'Aventură',
+  animation: 'Animație',
+  biography: 'Biografie',
+  comedy: 'Comedie',
+  crime: 'Crimă',
+  documentary: 'Documentar',
+  drama: 'Dramă',
+  family: 'Familie',
+  fantasy: 'Fantezie',
+  history: 'Istoric',
+  horror: 'Horror',
+  music: 'Muzical',
+  musical: 'Muzical',
+  mystery: 'Mister',
+  romance: 'Romantic',
+  'sci-fi': 'SF',
+  'science fiction': 'SF',
+  sport: 'Sport',
+  thriller: 'Thriller',
+  war: 'Război',
+  western: 'Western',
+};
+
+const KNOWN_RO_GENRES = new Set(Object.values(GENRE_RO_MAP));
+
+function translateGenre(raw: string): string {
+  const clean = raw.trim();
+  if (!clean) return '';
+  const mapped = GENRE_RO_MAP[clean.toLowerCase()];
+  if (mapped) return mapped;
+  return clean.charAt(0).toUpperCase() + clean.slice(1);
+}
+
+function normalizeTitleKey(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/\(\d{4}\)/g, '')
+    .replace(/\b(19\d\d|20\d\d)\b/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+interface StoredMovieMeta {
+  title: string;
+  year?: number;
+  rating?: number;
+  genres: string[];
+  posterUrl?: string;
+  overview?: string;
+  imdb?: string;
+  updatedAt: number;
+}
+
+function loadMetadataStore(): Record<string, StoredMovieMeta> {
+  try {
+    if (fs.existsSync(METADATA_FILE)) {
+      return JSON.parse(fs.readFileSync(METADATA_FILE, 'utf8')) as Record<string, StoredMovieMeta>;
+    }
+  } catch {
+    // ignore corrupt cache
+  }
+  return {};
+}
+
+function saveMetadataStore(store: Record<string, StoredMovieMeta>): void {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(METADATA_FILE, JSON.stringify(store, null, 2), 'utf8');
+}
+
+function extractYearFromText(text: string): number | undefined {
+  const m = text.match(/\b(19\d\d|20\d\d)\b/);
+  return m ? Number(m[1]) : undefined;
+}
+
+async function lookupCinemetaMetadata(
+  query: string,
+  imdbId?: string,
+  category: string = 'all',
+  yearHint?: number,
+): Promise<StoredMovieMeta | null> {
+  const cleanQuery = query
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\(?\b(19\d\d|20\d\d)\b\)?.*$/i, '')
+    .replace(/[._]+/g, ' ')
+    .replace(/[()]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim() || query.trim();
+  if (!cleanQuery && !imdbId) return null;
+  const effectiveYearHint = yearHint || extractYearFromText(query);
+
+  try {
+    let targetImdb = imdbId && /^tt\d+$/i.test(imdbId) ? imdbId : '';
+    let targetType: 'movie' | 'series' = category === 'series' ? 'series' : 'movie';
+    let fallbackPoster = '';
+    let fallbackName = cleanQuery;
+    let fallbackYear: number | undefined;
+
+    if (!targetImdb) {
+      const catalogTypes: Array<'movie' | 'series'> =
+        category === 'series'
+          ? ['series']
+          : category === 'movies'
+            ? ['movie']
+            : ['movie', 'series'];
+
+      for (const cType of catalogTypes) {
+        const searchUrl = `https://v3-cinemeta.strem.io/catalog/${cType}/top/search=${encodeURIComponent(cleanQuery)}.json`;
+        const sRes = await fetch(searchUrl, { signal: AbortSignal.timeout(4500) });
+        if (!sRes.ok) continue;
+        const sJson = (await sRes.json()) as {
+          metas?: Array<{ imdb_id?: string; id?: string; name?: string; poster?: string; releaseInfo?: string }>;
+        };
+        const first =
+          (effectiveYearHint
+            ? sJson.metas?.find((m) => String(m.releaseInfo || '').includes(String(effectiveYearHint)))
+            : undefined) || sJson.metas?.[0];
+        if (first) {
+          targetImdb = first.imdb_id || first.id || '';
+          targetType = cType;
+          fallbackPoster = first.poster || '';
+          fallbackName = first.name || cleanQuery;
+          const ym = String(first.releaseInfo || '').match(/\d{4}/);
+          if (ym) fallbackYear = Number(ym[0]);
+          break;
+        }
+      }
+    }
+
+    if (targetImdb && /^tt\d+$/i.test(targetImdb)) {
+      const mRes = await fetch(
+        `https://v3-cinemeta.strem.io/meta/${targetType}/${encodeURIComponent(targetImdb)}.json`,
+        { signal: AbortSignal.timeout(4500) },
+      );
+      if (mRes.ok) {
+        const mJson = (await mRes.json()) as {
+          meta?: {
+            name?: string;
+            year?: string | number;
+            releaseInfo?: string;
+            imdbRating?: string | number;
+            genre?: string[];
+            genres?: string[];
+            poster?: string;
+            description?: string;
+          };
+        };
+        const m = mJson.meta;
+        if (m) {
+          const rawGenres = Array.isArray(m.genre) ? m.genre : Array.isArray(m.genres) ? m.genres : [];
+          const genres = Array.from(new Set(rawGenres.map(translateGenre).filter(Boolean)));
+          const ym = String(m.year || m.releaseInfo || '').match(/\d{4}/);
+          const ratingNum = Number(m.imdbRating);
+          return {
+            title: m.name || fallbackName,
+            year: ym ? Number(ym[0]) : fallbackYear,
+            rating: Number.isFinite(ratingNum) && ratingNum > 0 ? ratingNum : undefined,
+            genres,
+            posterUrl: m.poster || fallbackPoster || undefined,
+            overview: m.description || undefined,
+            imdb: targetImdb,
+            updatedAt: Date.now(),
+          };
+        }
+      }
+    }
+
+    if (fallbackPoster) {
+      return {
+        title: fallbackName,
+        year: fallbackYear,
+        genres: [],
+        posterUrl: fallbackPoster,
+        imdb: targetImdb || undefined,
+        updatedAt: Date.now(),
+      };
+    }
+  } catch {
+    // metadata lookup is best-effort
+  }
+  return null;
+}
+
+async function downloadPosterToFile(imageUrl: string, destPath: string): Promise<boolean> {
+  try {
+    const res = await fetch(imageUrl, { signal: AbortSignal.timeout(6000) });
+    if (!res.ok) return false;
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 512) return false;
+    fs.writeFileSync(destPath, buf);
+    try {
+      fs.chmodSync(destPath, 0o666);
+    } catch {
+      // ignore chmod errors
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface ServerConfig {
+  mediaDirs: string[];
+  transmissionRpcUrl: string;
+  transmissionUsername: string;
+  transmissionPassword: string;
+  defaultDownloadDir: string;
+  openSubtitlesApiKey: string;
+  preferredSubLangs: string[];
+}
+
+function detectNasMediaDirs(): string[] {
+  const envDirs = process.env.MEDIA_DIRS
+    ? process.env.MEDIA_DIRS.split(',').map((s) => s.trim()).filter(Boolean)
+    : [];
+  if (envDirs.length > 0) return envDirs;
+
+  const detected: string[] = [];
+  if (fs.existsSync('/srv')) {
+    try {
+      const mounts = fs.readdirSync('/srv');
+      for (const mount of mounts) {
+        if (!mount.startsWith('dev-disk-by-')) continue;
+        const base = path.join('/srv', mount);
+        for (const sub of ['Cinema', 'video', 'Share']) {
+          const full = path.join(base, sub);
+          if (fs.existsSync(full) && fs.statSync(full).isDirectory()) {
+            detected.push(full);
+          }
+        }
+      }
+    } catch {
+      // ignore permission errors outside NAS
+    }
+  }
+  return detected;
+}
+
+function getDefaultConfig(): ServerConfig {
+  const detected = detectNasMediaDirs();
+  const cinemaDir = detected.find((d) => d.endsWith('/Cinema')) || detected[0] || '/srv/dev-disk-by-uuid-d6d67ec6-6008-414f-b8ea-1b934e67bafc/Cinema';
+  return {
+    mediaDirs: detected.length > 0 ? detected : [
+      '/srv/dev-disk-by-uuid-d6d67ec6-6008-414f-b8ea-1b934e67bafc/Cinema',
+      '/srv/dev-disk-by-uuid-d6d67ec6-6008-414f-b8ea-1b934e67bafc/video',
+    ],
+    transmissionRpcUrl: process.env.TRANSMISSION_RPC || 'http://127.0.0.1:9091/transmission/rpc',
+    transmissionUsername: process.env.TRANSMISSION_USER || '',
+    transmissionPassword: process.env.TRANSMISSION_PASS || '',
+    defaultDownloadDir: process.env.DEFAULT_DOWNLOAD_DIR || cinemaDir,
+    openSubtitlesApiKey: process.env.OPENSUBTITLES_API_KEY || '',
+    preferredSubLangs: ['ro', 'en'],
+  };
+}
+
+function loadConfig(): ServerConfig {
+  const defaults = getDefaultConfig();
+  try {
+    if (fs.existsSync(CONFIG_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+      return {
+        ...defaults,
+        ...raw,
+        mediaDirs: Array.isArray(raw.mediaDirs) && raw.mediaDirs.length > 0 ? raw.mediaDirs : defaults.mediaDirs,
+        preferredSubLangs: Array.isArray(raw.preferredSubLangs) ? raw.preferredSubLangs : defaults.preferredSubLangs,
+      };
+    }
+  } catch {
+    // fallback to defaults
+  }
+  return defaults;
+}
+
+function saveConfig(cfg: ServerConfig): void {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf8');
+}
+
+function encodeId(absPath: string): string {
+  return Buffer.from(absPath, 'utf8').toString('base64url');
+}
+
+function decodeId(id: string): string | null {
+  try {
+    const decoded = Buffer.from(id, 'base64url').toString('utf8');
+    if (!decoded || decoded.includes('\0')) return null;
+    return path.resolve(decoded);
+  } catch {
+    return null;
+  }
+}
+
+function isInsideAllowedDirs(targetPath: string, allowedDirs: string[]): boolean {
+  const resolved = path.resolve(targetPath);
+  return allowedDirs.some((dir) => {
+    const base = path.resolve(dir);
+    return resolved === base || resolved.startsWith(base + path.sep);
+  });
+}
+
+function detectLanguageTag(filename: string): { lang: string; label: string } {
+  const lower = filename.toLowerCase();
+  if (/(^|[._-])(ro|ron|rum|romanian)([._-]|$)/.test(lower)) {
+    return { lang: 'ro', label: 'Română' };
+  }
+  if (/(^|[._-])(en|eng|english)([._-]|$)/.test(lower)) {
+    return { lang: 'en', label: 'Engleză' };
+  }
+  if (/(^|[._-])(fr|fre|fra)([._-]|$)/.test(lower)) {
+    return { lang: 'fr', label: 'Franceză' };
+  }
+  if (/(^|[._-])(es|spa)([._-]|$)/.test(lower)) {
+    return { lang: 'es', label: 'Spaniolă' };
+  }
+  if (/(^|[._-])(de|ger|deu)([._-]|$)/.test(lower)) {
+    return { lang: 'de', label: 'Germană' };
+  }
+  return { lang: 'ro', label: 'Subtitrare' };
+}
+
+function cleanMovieTitle(filename: string): string {
+  const noExt = filename.replace(/\.[^.]+$/, '');
+  return noExt
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\((?:19|20)\d{2}\)/g, ' ')
+    .replace(/[._]+/g, ' ')
+    .replace(/\b(1080p|2160p|720p|480p|4k|bluray|bdrip|dvdrip|webrip|web-dl|webdl|h264|x264|h265|x265|hevc|xvid|divx|aac|ac3|dts|hdr|10bit|yts|rarbg|amzn|nf|dublat|romana|ro|subtitrat)\b/gi, ' ')
+    .replace(/\(\s*\)/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim() || noExt;
+}
+
+function collectSubtitlesForVideo(videoPath: string) {
+  const dir = path.dirname(videoPath);
+  const videoBase = path.basename(videoPath, path.extname(videoPath)).toLowerCase();
+  const candidates: Array<{ fullPath: string; name: string; ext: '.srt' | '.vtt'; size: number }> = [];
+
+  const scanSubDir = (targetDir: string, includeAll: boolean) => {
+    if (!fs.existsSync(targetDir)) return;
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(targetDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!SUB_EXTS.has(ext)) continue;
+      const lower = entry.name.toLowerCase();
+      if (includeAll || lower.startsWith(videoBase)) {
+        const fullPath = path.join(targetDir, entry.name);
+        try {
+          const stat = fs.statSync(fullPath);
+          candidates.push({
+            fullPath,
+            name: entry.name,
+            ext: ext as '.srt' | '.vtt',
+            size: stat.size,
+          });
+        } catch {
+          // skip unreadable file
+        }
+      }
+    }
+  };
+
+  scanSubDir(dir, false);
+  scanSubDir(path.join(dir, 'Subs'), true);
+  scanSubDir(path.join(dir, 'Subtitles'), true);
+
+  return candidates.map((sub) => {
+    const tag = detectLanguageTag(sub.name);
+    return {
+      id: encodeId(sub.fullPath),
+      filename: sub.name,
+      label: `${tag.label} (${sub.name})`,
+      lang: tag.lang,
+      format: sub.ext.slice(1) as 'srt' | 'vtt',
+      size: sub.size,
+    };
+  });
+}
+
+function isDedicatedMovieFolder(dirPath: string, mediaDirs: string[]): boolean {
+  const resolved = path.resolve(dirPath);
+  if (mediaDirs.some((m) => path.resolve(m) === resolved)) return false;
+  const dirBase = path.basename(resolved);
+  if (KNOWN_RO_GENRES.has(translateGenre(dirBase))) return false;
+
+  try {
+    const entries = fs.readdirSync(resolved, { withFileTypes: true });
+    const distinctTitles = new Set<string>();
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.name.startsWith('.')) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!VIDEO_EXTS.has(ext)) continue;
+      const key = normalizeTitleKey(cleanMovieTitle(entry.name)) || entry.name.toLowerCase();
+      distinctTitles.add(key);
+      if (distinctTitles.size > 1) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findLocalPosterForVideo(videoPath: string, allowFolderFallback: boolean): string | null {
+  const dir = path.dirname(videoPath);
+  const videoBase = path.basename(videoPath, path.extname(videoPath));
+  const candidates: string[] = [];
+  for (const ext of POSTER_EXTS) {
+    candidates.push(path.join(dir, `${videoBase}${ext}`));
+  }
+  if (allowFolderFallback) {
+    for (const base of ['poster', 'cover', 'folder']) {
+      for (const ext of POSTER_EXTS) {
+        candidates.push(path.join(dir, `${base}${ext}`));
+      }
+    }
+  }
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function readLocalVideoMeta(videoPath: string, allowFolderFallback: boolean): Partial<StoredMovieMeta> | null {
+  const dir = path.dirname(videoPath);
+  const videoBase = path.basename(videoPath, path.extname(videoPath));
+  const sidecarPath = path.join(dir, `${videoBase}.cinenas.json`);
+  if (fs.existsSync(sidecarPath)) {
+    try {
+      return JSON.parse(fs.readFileSync(sidecarPath, 'utf8')) as Partial<StoredMovieMeta>;
+    } catch {
+      // fallback below
+    }
+  }
+  if (!allowFolderFallback) return null;
+  const metaPath = path.join(dir, 'cinenas-meta.json');
+  if (!fs.existsSync(metaPath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Partial<StoredMovieMeta>;
+  } catch {
+    return null;
+  }
+}
+
+function inferGenreFromFolder(folderRel: string): string[] {
+  const parts = folderRel.split('/').map((s) => s.trim()).filter(Boolean);
+  const found: string[] = [];
+  for (const part of parts) {
+    const mapped = translateGenre(part);
+    if (KNOWN_RO_GENRES.has(mapped)) {
+      found.push(mapped);
+    }
+  }
+  return Array.from(new Set(found));
+}
+
+function scanLibrary(mediaDirs: string[]) {
+  const metaStore = loadMetadataStore();
+  const items: Array<{
+    id: string;
+    title: string;
+    filename: string;
+    relativePath: string;
+    folder: string;
+    rootLabel: string;
+    ext: string;
+    size: number;
+    mtimeMs: number;
+    browserPlayable: boolean;
+    subtitles: ReturnType<typeof collectSubtitlesForVideo>;
+    genres?: string[];
+    year?: number;
+    rating?: number;
+    posterUrl?: string;
+    overview?: string;
+  }> = [];
+
+  const storage: Array<{
+    path: string;
+    label: string;
+    exists: boolean;
+    totalBytes: number;
+    freeBytes: number;
+  }> = [];
+
+  for (const rootDir of mediaDirs) {
+    const resolvedRoot = path.resolve(rootDir);
+    const rootLabel = path.basename(resolvedRoot) || resolvedRoot;
+    const exists = fs.existsSync(resolvedRoot);
+    let totalBytes = 0;
+    let freeBytes = 0;
+    if (exists) {
+      try {
+        const sfs = fs.statfsSync(resolvedRoot);
+        totalBytes = Number(sfs.blocks) * Number(sfs.bsize);
+        freeBytes = Number(sfs.bavail) * Number(sfs.bsize);
+      } catch {
+        // ignore statfs unsupported
+      }
+    }
+    storage.push({ path: resolvedRoot, label: rootLabel, exists, totalBytes, freeBytes });
+    if (!exists) continue;
+
+    const walk = (currentDir: string, depth: number) => {
+      if (depth > 5) return;
+      let entries: fs.Dirent[] = [];
+      try {
+        entries = fs.readdirSync(currentDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.name.startsWith('.')) continue;
+        const full = path.join(currentDir, entry.name);
+        if (entry.isDirectory()) {
+          if (IGNORED_DIRS.has(entry.name)) continue;
+          walk(full, depth + 1);
+        } else if (entry.isFile()) {
+          const ext = path.extname(entry.name).toLowerCase();
+          if (!VIDEO_EXTS.has(ext)) continue;
+          try {
+            const st = fs.statSync(full);
+            if (st.size === 0) continue;
+            const rel = path.relative(resolvedRoot, full);
+            const relDir = path.dirname(rel);
+            const folderLabel = relDir === '.' ? rootLabel : `${rootLabel}/${relDir}`;
+            const cleanedTitle = cleanMovieTitle(entry.name);
+            const titleKey = normalizeTitleKey(cleanedTitle);
+
+            const id = encodeId(full);
+            const allowFolderFallback = isDedicatedMovieFolder(path.dirname(full), mediaDirs);
+            const localPoster = findLocalPosterForVideo(full, allowFolderFallback);
+            const localMeta = readLocalVideoMeta(full, allowFolderFallback);
+            const stored = metaStore[id] || metaStore[titleKey] || null;
+
+            const folderGenres = inferGenreFromFolder(folderLabel);
+            const mergedGenres = Array.from(
+              new Set([
+                ...(localMeta?.genres || []),
+                ...(stored?.genres || []),
+                ...folderGenres,
+              ]),
+            );
+
+            items.push({
+              id,
+              title: localMeta?.title || stored?.title || cleanedTitle,
+              filename: entry.name,
+              relativePath: rel,
+              folder: folderLabel,
+              rootLabel,
+              ext: ext.slice(1).toUpperCase(),
+              size: st.size,
+              mtimeMs: st.mtimeMs,
+              browserPlayable: BROWSER_PLAYABLE_EXTS.has(ext),
+              subtitles: collectSubtitlesForVideo(full),
+              genres: mergedGenres.length > 0 ? mergedGenres : undefined,
+              year: localMeta?.year || stored?.year || extractYearFromText(entry.name),
+              rating: localMeta?.rating || stored?.rating,
+              posterUrl: localPoster
+                ? `/api/poster?id=${encodeURIComponent(encodeId(localPoster))}`
+                : stored?.posterUrl,
+              overview: localMeta?.overview || stored?.overview,
+            });
+          } catch {
+            // skip unreadable
+          }
+        }
+      }
+    };
+
+    walk(resolvedRoot, 0);
+  }
+
+  items.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return { items, storage };
+}
+
+export function decodeSubtitleBuffer(buf: Buffer): string {
+  // Strip UTF-8 BOM if present
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.subarray(3).toString('utf8');
+  }
+  // Check UTF-16 LE / BE BOM
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return new TextDecoder('utf-16le').decode(buf.subarray(2));
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    return new TextDecoder('utf-16be').decode(buf.subarray(2));
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch {
+    try {
+      return new TextDecoder('windows-1250').decode(buf);
+    } catch {
+      return buf.toString('latin1');
+    }
+  }
+}
+
+function normalizeRomanianCedillas(text: string): string {
+  return text
+    .replace(/ş/g, 'ș')
+    .replace(/Ş/g, 'Ș')
+    .replace(/ţ/g, 'ț')
+    .replace(/Ţ/g, 'Ț');
+}
+
+function parseTimestampToMs(ts: string): number {
+  const m = ts.trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{3})$/);
+  if (!m) return 0;
+  const h = Number(m[1] || 0);
+  const min = Number(m[2]);
+  const sec = Number(m[3]);
+  const ms = Number(m[4]);
+  return ((h * 3600 + min * 60 + sec) * 1000) + ms;
+}
+
+function formatMsToVtt(ms: number): string {
+  const clamped = Math.max(0, Math.round(ms));
+  const h = Math.floor(clamped / 3600000);
+  const m = Math.floor((clamped % 3600000) / 60000);
+  const s = Math.floor((clamped % 60000) / 1000);
+  const rem = clamped % 1000;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(rem).padStart(3, '0')}`;
+}
+
+export function convertToWebVtt(rawText: string, offsetSeconds = 0, fixCedillas = true): string {
+  let text = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (fixCedillas) {
+    text = normalizeRomanianCedillas(text);
+  }
+
+  const offsetMs = Math.round(offsetSeconds * 1000);
+  const lines = text.split('\n');
+  const out: string[] = ['WEBVTT', ''];
+
+  const timeRegex = /^((?:\d+:)?\d{1,2}:\d{2}[.,]\d{3})\s*-->\s*((?:\d+:)?\d{1,2}:\d{2}[.,]\d{3})(.*)$/;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trimEnd();
+    if (i === 0 && line.startsWith('WEBVTT')) continue;
+
+    // Skip pure numeric cue index before a timestamp line
+    if (/^\d+$/.test(line.trim()) && i + 1 < lines.length && timeRegex.test(lines[i + 1].trim())) {
+      continue;
+    }
+
+    const tm = line.match(timeRegex);
+    if (tm) {
+      const start = formatMsToVtt(parseTimestampToMs(tm[1]) + offsetMs);
+      const end = formatMsToVtt(parseTimestampToMs(tm[2]) + offsetMs);
+      const settings = tm[3] ? tm[3] : '';
+      out.push(`${start} --> ${end}${settings}`);
+    } else {
+      out.push(line);
+    }
+  }
+
+  return out.join('\n');
+}
+
+interface GeneratedCue {
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+let sharedGeminiAi: GoogleGenAI | null = null;
+
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('Serviciul de transcriere AI nu este configurat pe server.');
+  }
+  if (!sharedGeminiAi) {
+    sharedGeminiAi = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return sharedGeminiAi;
+}
+
+function formatMsToSrt(ms: number): string {
+  const clamped = Math.max(0, Math.round(ms));
+  const h = Math.floor(clamped / 3600000);
+  const m = Math.floor((clamped % 3600000) / 60000);
+  const s = Math.floor((clamped % 60000) / 1000);
+  const rem = clamped % 1000;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(rem).padStart(3, '0')}`;
+}
+
+function cuesToSrt(cues: GeneratedCue[]): string {
+  const sorted = [...cues].sort((a, b) => a.startSec - b.startSec);
+  return sorted
+    .map((cue, idx) => {
+      const start = formatMsToSrt(cue.startSec * 1000);
+      const end = formatMsToSrt(Math.max(cue.endSec, cue.startSec + 0.5) * 1000);
+      return `${idx + 1}\n${start} --> ${end}\n${cue.text.trim()}\n`;
+    })
+    .join('\n');
+}
+
+async function transcribeAudioChunkWithGemini(
+  base64Audio: string,
+  mimeType: string,
+  chunkDurationSec: number,
+  offsetSec: number,
+  lang: 'ro' | 'en',
+): Promise<GeneratedCue[]> {
+  const ai = getGeminiClient();
+  const targetLanguageLabel =
+    lang === 'en'
+      ? 'natural English (translate accurately if spoken in another language)'
+      : 'natural Romanian with proper diacritics (ă, â, î, ș, ț; translate accurately if spoken in another language)';
+
+  const prompt =
+    `Listen carefully to this ${chunkDurationSec.toFixed(1)}-second movie audio clip. ` +
+    `Transcribe all spoken dialogue and return timed subtitle cues in ${targetLanguageLabel}. ` +
+    `Keep each cue concise (1-2 short lines), omit pure music/silence, and align startSec and endSec strictly within 0 to ${chunkDurationSec.toFixed(1)} seconds relative to the start of this clip. ` +
+    `If there is no intelligible speech, return [].`;
+
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: base64Audio,
+              },
+            },
+            { text: prompt },
+          ],
+        },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                startSec: {
+                  type: Type.NUMBER,
+                  description: 'Cue start time in seconds relative to clip start (0..chunkDuration).',
+                },
+                endSec: {
+                  type: Type.NUMBER,
+                  description: 'Cue end time in seconds relative to clip start.',
+                },
+                text: {
+                  type: Type.STRING,
+                  description: 'Subtitle text (max 2 short lines).',
+                },
+              },
+              required: ['startSec', 'endSec', 'text'],
+            },
+          },
+        },
+      });
+
+      const rawJson = (response.text ?? '[]').trim();
+      const parsed = JSON.parse(rawJson) as Array<{
+        startSec?: number;
+        endSec?: number;
+        text?: string;
+      }>;
+      if (!Array.isArray(parsed)) return [];
+
+      const cues: GeneratedCue[] = [];
+      for (const row of parsed) {
+        const cleanText = normalizeRomanianCedillas(String(row.text || '').trim());
+        if (!cleanText) continue;
+        const relStart = Math.max(0, Math.min(chunkDurationSec - 0.2, Number(row.startSec ?? 0)));
+        const rawEnd = Number(row.endSec ?? relStart + 2);
+        const relEnd = Math.max(relStart + 0.5, Math.min(chunkDurationSec, rawEnd));
+        if (!Number.isFinite(relStart) || !Number.isFinite(relEnd)) continue;
+        cues.push({
+          startSec: offsetSec + relStart,
+          endSec: offsetSec + relEnd,
+          text: cleanText,
+        });
+      }
+      return cues;
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Eroare la transcrierea audio AI');
+}
+
+const TRANSMISSION_STATUS_MAP: Record<number, string> = {
+  0: 'Oprit',
+  1: 'Verificare în așteptare',
+  2: 'Se verifică',
+  3: 'În așteptare',
+  4: 'Se descarcă',
+  5: 'Seed în așteptare',
+  6: 'Seeding',
+};
+
+let cachedTransmissionSessionId = '';
+
+async function callTransmissionRpc(
+  cfg: ServerConfig,
+  method: string,
+  args: Record<string, unknown> = {},
+): Promise<Record<string, unknown>> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (cachedTransmissionSessionId) {
+    headers['X-Transmission-Session-Id'] = cachedTransmissionSessionId;
+  }
+  if (cfg.transmissionUsername || cfg.transmissionPassword) {
+    const auth = Buffer.from(`${cfg.transmissionUsername}:${cfg.transmissionPassword}`).toString('base64');
+    headers.Authorization = `Basic ${auth}`;
+  }
+
+  const body = JSON.stringify({ method, arguments: args });
+  let res = await fetch(cfg.transmissionRpcUrl, {
+    method: 'POST',
+    headers,
+    body,
+    signal: AbortSignal.timeout(4000),
+  });
+
+  if (res.status === 409) {
+    const sessionId = res.headers.get('x-transmission-session-id');
+    if (sessionId) {
+      cachedTransmissionSessionId = sessionId;
+      headers['X-Transmission-Session-Id'] = sessionId;
+      res = await fetch(cfg.transmissionRpcUrl, {
+        method: 'POST',
+        headers,
+        body,
+        signal: AbortSignal.timeout(4000),
+      });
+    }
+  }
+
+  if (!res.ok) {
+    throw new Error(`Transmission RPC HTTP ${res.status}`);
+  }
+
+  const json = (await res.json()) as { result: string; arguments?: Record<string, unknown> };
+  if (json.result !== 'success') {
+    throw new Error(json.result || 'Transmission RPC error');
+  }
+  return json.arguments || {};
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '25mb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
+
+  let updatingFromGit = false;
+
+  app.get('/api/system/git-status', async (_req: Request, res: Response) => {
+    const gitDir = path.join(__dirname, '.git');
+    if (!fs.existsSync(gitDir)) {
+      res.json({ isGitRepo: false });
+      return;
+    }
+    try {
+      const [{ stdout: commitOut }, { stdout: branchOut }, { stdout: remoteOut }] = await Promise.all([
+        execFileAsync('git', ['rev-parse', '--short', 'HEAD'], { cwd: __dirname, timeout: 4000 }),
+        execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: __dirname, timeout: 4000 }),
+        execFileAsync('git', ['remote', 'get-url', 'origin'], { cwd: __dirname, timeout: 4000 }).catch(() => ({
+          stdout: '',
+        })),
+      ]);
+      res.json({
+        isGitRepo: true,
+        commit: commitOut.trim(),
+        branch: branchOut.trim(),
+        remoteUrl: remoteOut.trim().replace(/\/\/[^@]+@/, '//***@'),
+      });
+    } catch {
+      res.json({ isGitRepo: false });
+    }
+  });
+
+  app.post('/api/system/update', async (req: Request, res: Response) => {
+    const gitDir = path.join(__dirname, '.git');
+    if (!fs.existsSync(gitDir)) {
+      res.status(400).json({
+        error: 'Folderul /opt/cinenas nu este conectat încă la un repository GitHub.',
+      });
+      return;
+    }
+    if (updatingFromGit) {
+      res.status(409).json({ error: 'O actualizare este deja în curs.' });
+      return;
+    }
+
+    updatingFromGit = true;
+    const npmBin = fs.existsSync('/usr/local/bin/npm') ? '/usr/local/bin/npm' : 'npm';
+    const buildEnv = {
+      ...process.env,
+      NODE_OPTIONS: '--max-old-space-size=512',
+    };
+
+    try {
+      const { stdout: prevHeadRaw } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
+        cwd: __dirname,
+        timeout: 5000,
+      });
+      const prevHead = prevHeadRaw.trim();
+
+      await execFileAsync('git', ['pull', '--ff-only'], {
+        cwd: __dirname,
+        timeout: 30000,
+      });
+
+      const { stdout: nextHeadRaw } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
+        cwd: __dirname,
+        timeout: 5000,
+      });
+      const nextHead = nextHeadRaw.trim();
+      const forceRebuild = Boolean(req.body?.forceRebuild);
+
+      if (prevHead === nextHead && !forceRebuild) {
+        res.json({
+          ok: true,
+          alreadyUpToDate: true,
+          commit: nextHead.slice(0, 7),
+        });
+        return;
+      }
+
+      if (prevHead !== nextHead) {
+        const { stdout: changedFiles } = await execFileAsync(
+          'git',
+          ['diff', '--name-only', prevHead, nextHead],
+          { cwd: __dirname, timeout: 5000 },
+        );
+        if (changedFiles.split('\n').some((f) => f.trim() === 'package.json')) {
+          await execFileAsync(npmBin, ['install', '--legacy-peer-deps'], {
+            cwd: __dirname,
+            env: buildEnv,
+            timeout: 300000,
+          });
+        }
+      }
+
+      await execFileAsync(npmBin, ['run', 'build'], {
+        cwd: __dirname,
+        env: buildEnv,
+        timeout: 180000,
+      });
+
+      res.json({
+        ok: true,
+        updated: true,
+        restarting: true,
+        commit: nextHead.slice(0, 7),
+      });
+
+      setTimeout(() => {
+        process.exit(0);
+      }, 800);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Actualizarea din GitHub a eșuat.',
+      });
+    } finally {
+      updatingFromGit = false;
+    }
+  });
+
+  app.get('/api/config', (_req: Request, res: Response) => {
+    res.json(loadConfig());
+  });
+
+  app.post('/api/config', (req: Request, res: Response) => {
+    const current = loadConfig();
+    const body = req.body || {};
+    const next: ServerConfig = {
+      mediaDirs: Array.isArray(body.mediaDirs)
+        ? body.mediaDirs.map((s: unknown) => String(s).trim()).filter(Boolean)
+        : current.mediaDirs,
+      transmissionRpcUrl: typeof body.transmissionRpcUrl === 'string' && body.transmissionRpcUrl.trim()
+        ? body.transmissionRpcUrl.trim()
+        : current.transmissionRpcUrl,
+      transmissionUsername: typeof body.transmissionUsername === 'string' ? body.transmissionUsername : current.transmissionUsername,
+      transmissionPassword: typeof body.transmissionPassword === 'string' ? body.transmissionPassword : current.transmissionPassword,
+      defaultDownloadDir: typeof body.defaultDownloadDir === 'string' && body.defaultDownloadDir.trim()
+        ? body.defaultDownloadDir.trim()
+        : current.defaultDownloadDir,
+      openSubtitlesApiKey: typeof body.openSubtitlesApiKey === 'string' ? body.openSubtitlesApiKey.trim() : current.openSubtitlesApiKey,
+      preferredSubLangs: Array.isArray(body.preferredSubLangs) ? body.preferredSubLangs : current.preferredSubLangs,
+    };
+    saveConfig(next);
+    res.json(next);
+  });
+
+  app.get('/api/library', (_req: Request, res: Response) => {
+    const cfg = loadConfig();
+    const { items, storage } = scanLibrary(cfg.mediaDirs);
+    const hasExistingDir = storage.some((s) => s.exists);
+    res.json({
+      items,
+      storage,
+      hasConfiguredDirs: hasExistingDir,
+      runningOnNas: fs.existsSync('/srv') && hasExistingDir,
+    });
+  });
+
+  app.get('/api/poster', (req: Request, res: Response) => {
+    const id = String(req.query.id || '');
+    const cfg = loadConfig();
+    const filePath = decodeId(id);
+    if (!filePath || !isInsideAllowedDirs(filePath, cfg.mediaDirs) || !fs.existsSync(filePath)) {
+      res.status(404).end();
+      return;
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    const mime =
+      ext === '.png'
+        ? 'image/png'
+        : ext === '.webp'
+          ? 'image/webp'
+          : 'image/jpeg';
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    fs.createReadStream(filePath).pipe(res);
+  });
+
+  app.post('/api/library/enrich', async (_req: Request, res: Response) => {
+    const cfg = loadConfig();
+    const { items } = scanLibrary(cfg.mediaDirs);
+    const store = loadMetadataStore();
+    let updated = 0;
+
+    for (const item of items) {
+      const needsPoster = !item.posterUrl;
+      const needsGenres = !item.genres || item.genres.length === 0;
+      if (!needsPoster && !needsGenres) continue;
+
+      const videoPath = decodeId(item.id);
+      if (!videoPath || !fs.existsSync(videoPath)) continue;
+
+      const yearHint = item.year || extractYearFromText(item.filename);
+      const meta = await lookupCinemetaMetadata(item.title, undefined, 'all', yearHint);
+      if (!meta) continue;
+
+      store[item.id] = meta;
+      const key = normalizeTitleKey(item.title);
+      if (key) store[key] = meta;
+
+      if (meta.posterUrl) {
+        const videoBase = path.basename(videoPath, path.extname(videoPath));
+        const posterDest = path.join(path.dirname(videoPath), `${videoBase}.jpg`);
+        if (!fs.existsSync(posterDest)) {
+          await downloadPosterToFile(meta.posterUrl, posterDest);
+        }
+        try {
+          const sidecarMetaPath = path.join(path.dirname(videoPath), `${videoBase}.cinenas.json`);
+          fs.writeFileSync(sidecarMetaPath, JSON.stringify(meta, null, 2), 'utf8');
+        } catch {
+          // ignore sidecar write errors
+        }
+      }
+      updated++;
+    }
+
+    if (updated > 0) {
+      saveMetadataStore(store);
+    }
+    const refreshed = scanLibrary(cfg.mediaDirs);
+    res.json({ ok: true, updated, items: refreshed.items });
+  });
+
+  app.get('/api/stream', (req: Request, res: Response) => {
+    const id = String(req.query.id || '');
+    const cfg = loadConfig();
+    const filePath = decodeId(id);
+    if (!filePath || !isInsideAllowedDirs(filePath, cfg.mediaDirs)) {
+      res.status(403).json({ error: 'Acces refuzat' });
+      return;
+    }
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Fișier inexistent' });
+      return;
+    }
+
+    const stat = fs.statSync(filePath);
+    const fileSize = stat.size;
+    const ext = path.extname(filePath).toLowerCase();
+    const mimeMap: Record<string, string> = {
+      '.mp4': 'video/mp4',
+      '.m4v': 'video/mp4',
+      '.webm': 'video/webm',
+      '.mov': 'video/quicktime',
+      '.mkv': 'video/x-matroska',
+      '.avi': 'video/x-msvideo',
+    };
+    const contentType = mimeMap[ext] || 'application/octet-stream';
+    const range = req.headers.range;
+
+    if (range) {
+      const parts = range.replace(/bytes=/, '').split('-');
+      const start = parseInt(parts[0], 10);
+      const end = parts[1] ? Math.min(parseInt(parts[1], 10), fileSize - 1) : fileSize - 1;
+      if (Number.isNaN(start) || start >= fileSize || end < start) {
+        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+        return;
+      }
+      const chunkSize = end - start + 1;
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': chunkSize,
+        'Content-Type': contentType,
+      });
+      fs.createReadStream(filePath, { start, end }).pipe(res);
+    } else {
+      res.writeHead(200, {
+        'Content-Length': fileSize,
+        'Accept-Ranges': 'bytes',
+        'Content-Type': contentType,
+      });
+      fs.createReadStream(filePath).pipe(res);
+    }
+  });
+
+  app.get('/api/subtitle', (req: Request, res: Response) => {
+    const id = String(req.query.id || '');
+    const offset = Number(req.query.offset || 0) || 0;
+    const cfg = loadConfig();
+    const filePath = decodeId(id);
+    if (!filePath || !isInsideAllowedDirs(filePath, cfg.mediaDirs)) {
+      res.status(403).send('Forbidden');
+      return;
+    }
+    if (!fs.existsSync(filePath)) {
+      res.status(404).send('Not found');
+      return;
+    }
+    const buf = fs.readFileSync(filePath);
+    const decoded = decodeSubtitleBuffer(buf);
+    const vtt = convertToWebVtt(decoded, offset, true);
+    res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(vtt);
+  });
+
+  app.post('/api/subtitle/convert-preview', (req: Request, res: Response) => {
+    const { contentBase64, offsetSeconds = 0 } = req.body || {};
+    if (!contentBase64 || typeof contentBase64 !== 'string') {
+      res.status(400).json({ error: 'Lipsește conținutul subtitrării' });
+      return;
+    }
+    const buf = Buffer.from(contentBase64, 'base64');
+    const decoded = decodeSubtitleBuffer(buf);
+    const vtt = convertToWebVtt(decoded, Number(offsetSeconds) || 0, true);
+    res.json({ vtt });
+  });
+
+  app.post('/api/subtitle/upload', (req: Request, res: Response) => {
+    const { videoId, lang = 'ro', contentBase64, originalFilename = 'subtitle.srt' } = req.body || {};
+    const cfg = loadConfig();
+    const videoPath = decodeId(String(videoId || ''));
+    if (!videoPath || !isInsideAllowedDirs(videoPath, cfg.mediaDirs) || !fs.existsSync(videoPath)) {
+      res.status(400).json({ error: 'Video invalid sau inexistent pe NAS' });
+      return;
+    }
+    if (!contentBase64 || typeof contentBase64 !== 'string') {
+      res.status(400).json({ error: 'Conținut subtitrare lipsă' });
+      return;
+    }
+    const ext = path.extname(String(originalFilename)).toLowerCase() === '.vtt' ? '.vtt' : '.srt';
+    const cleanLang = String(lang).replace(/[^a-z]/gi, '').toLowerCase() || 'ro';
+    const videoDir = path.dirname(videoPath);
+    const videoBase = path.basename(videoPath, path.extname(videoPath));
+    const targetPath = path.join(videoDir, `${videoBase}.${cleanLang}${ext}`);
+
+    const rawBuf = Buffer.from(contentBase64, 'base64');
+    const decoded = normalizeRomanianCedillas(decodeSubtitleBuffer(rawBuf));
+    fs.writeFileSync(targetPath, decoded, 'utf8');
+
+    res.json({
+      ok: true,
+      filename: path.basename(targetPath),
+      id: encodeId(targetPath),
+    });
+  });
+
+  async function fetchFreeStremioSubtitles(imdbId: string, lang: 'ro' | 'en') {
+    const cleanImdb = imdbId.trim();
+    if (!/^tt\d+$/i.test(cleanImdb)) return [];
+    const wantedLangs = lang === 'en' ? new Set(['eng', 'en']) : new Set(['ron', 'rum', 'ro']);
+    try {
+      const res = await fetch(
+        `https://opensubtitles-v3.strem.io/subtitles/movie/${encodeURIComponent(cleanImdb)}.json`,
+        { signal: AbortSignal.timeout(8000) },
+      );
+      if (!res.ok) return [];
+      const data = (await res.json()) as {
+        subtitles?: Array<{
+          id?: string;
+          url?: string;
+          lang?: string;
+          subtitleFileName?: string;
+          movieReleaseName?: string;
+          releaseGroup?: string;
+        }>;
+      };
+      const rows = (data.subtitles || []).filter(
+        (s) => s.url && s.lang && wantedLangs.has(s.lang.toLowerCase()),
+      );
+      return rows.slice(0, 20).map((row, idx) => ({
+        id: String(row.id || `${cleanImdb}-${idx}`),
+        provider: 'OpenSubtitles (Gratuit)',
+        filename: row.subtitleFileName || `${cleanImdb}.${lang}.srt`,
+        language: row.lang || lang,
+        release: row.movieReleaseName || row.releaseGroup || '',
+        downloadUrl: row.url,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  app.post('/api/subtitle/auto', async (req: Request, res: Response) => {
+    const { videoId, lang = 'ro' } = req.body || {};
+    const cfg = loadConfig();
+    const videoPath = decodeId(String(videoId || ''));
+    if (!videoPath || !isInsideAllowedDirs(videoPath, cfg.mediaDirs) || !fs.existsSync(videoPath)) {
+      res.status(400).json({ error: 'Fișierul video nu există pe disc' });
+      return;
+    }
+
+    const cleanLang: 'ro' | 'en' = lang === 'en' ? 'en' : 'ro';
+    const allowFolderFallback = isDedicatedMovieFolder(path.dirname(videoPath), cfg.mediaDirs);
+    const localMeta = readLocalVideoMeta(videoPath, allowFolderFallback);
+    const store = loadMetadataStore();
+    const cleanedTitle = cleanMovieTitle(path.basename(videoPath));
+    const storedMeta = store[String(videoId)] || store[normalizeTitleKey(cleanedTitle)] || null;
+    let imdbId = localMeta?.imdb || storedMeta?.imdb || '';
+
+    if (!imdbId) {
+      const yearHint = localMeta?.year || storedMeta?.year || extractYearFromText(path.basename(videoPath));
+      const looked = await lookupCinemetaMetadata(cleanedTitle, undefined, 'all', yearHint);
+      if (looked?.imdb) imdbId = looked.imdb;
+    }
+
+    if (imdbId) {
+      const freeRows = await fetchFreeStremioSubtitles(imdbId, cleanLang);
+      for (const row of freeRows.slice(0, 3)) {
+        if (!row.downloadUrl) continue;
+        try {
+          const subRes = await fetch(row.downloadUrl, { signal: AbortSignal.timeout(10000) });
+          if (!subRes.ok) continue;
+          const rawBuf = Buffer.from(await subRes.arrayBuffer());
+          if (rawBuf.length < 30) continue;
+          const decoded = normalizeRomanianCedillas(decodeSubtitleBuffer(rawBuf));
+          const targetPath = path.join(
+            path.dirname(videoPath),
+            `${path.basename(videoPath, path.extname(videoPath))}.${cleanLang}.srt`,
+          );
+          fs.writeFileSync(targetPath, decoded, 'utf8');
+          try {
+            fs.chmodSync(targetPath, 0o666);
+          } catch {
+            // ignore chmod errors
+          }
+          const subs = collectSubtitlesForVideo(videoPath);
+          res.json({
+            ok: true,
+            provider: 'opensubtitles-v3',
+            filename: path.basename(targetPath),
+            subtitles: subs,
+          });
+          return;
+        } catch {
+          // try next subtitle candidate
+        }
+      }
+    }
+
+    const lang3 = cleanLang === 'en' ? 'eng' : 'ron';
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        'subliminal',
+        ['download', '-l', lang3, '-p', 'podnapisi', '-p', 'opensubtitles', videoPath],
+        { timeout: 25000 },
+      );
+      const subs = collectSubtitlesForVideo(videoPath);
+      res.json({ ok: true, output: `${stdout}\n${stderr}`.trim(), subtitles: subs });
+    } catch {
+      res.status(404).json({
+        error: `Nu am găsit subtitrare online în ${cleanLang === 'ro' ? 'română' : 'engleză'} pentru „${cleanedTitle}”. Poți căuta manual în tab-ul Subtitrări sau poți încărca un .srt.`,
+      });
+    }
+  });
+
+  app.post('/api/subtitle/search', async (req: Request, res: Response) => {
+    const { query, lang = 'ro' } = req.body || {};
+    const cfg = loadConfig();
+    if (!query || typeof query !== 'string') {
+      res.status(400).json({ error: 'Introdu numele filmului' });
+      return;
+    }
+
+    const cleanLang: 'ro' | 'en' = lang === 'en' ? 'en' : 'ro';
+
+    if (cfg.openSubtitlesApiKey) {
+      try {
+        const url = new URL('https://api.opensubtitles.com/api/v1/subtitles');
+        url.searchParams.set('query', query.trim());
+        url.searchParams.set('languages', cleanLang);
+        const apiRes = await fetch(url.toString(), {
+          headers: {
+            'Api-Key': cfg.openSubtitlesApiKey,
+            'User-Agent': 'CineNAS v1.0',
+          },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!apiRes.ok) {
+          throw new Error(`OpenSubtitles API HTTP ${apiRes.status}`);
+        }
+        const data = (await apiRes.json()) as {
+          data?: Array<{
+            id: string;
+            attributes?: {
+              language?: string;
+              release?: string;
+              download_count?: number;
+              files?: Array<{ file_id: number; file_name: string }>;
+            };
+          }>;
+        };
+        const results = (data.data || []).slice(0, 20).map((row) => ({
+          id: row.id,
+          provider: 'OpenSubtitles',
+          filename: row.attributes?.files?.[0]?.file_name || row.attributes?.release || 'subtitrare.srt',
+          language: row.attributes?.language || cleanLang,
+          release: row.attributes?.release || '',
+          downloads: row.attributes?.download_count || 0,
+          fileId: row.attributes?.files?.[0]?.file_id,
+        }));
+        res.json({ results, provider: 'opensubtitles' });
+        return;
+      } catch (err) {
+        res.status(502).json({ error: err instanceof Error ? err.message : 'Eroare OpenSubtitles' });
+        return;
+      }
+    }
+
+    // Free OpenSubtitles v3 lookup via IMDb ID resolved from Cinemeta
+    try {
+      const meta = await lookupCinemetaMetadata(query.trim());
+      if (meta?.imdb) {
+        const freeResults = await fetchFreeStremioSubtitles(meta.imdb, cleanLang);
+        if (freeResults.length > 0) {
+          res.json({ results: freeResults, provider: 'opensubtitles-free' });
+          return;
+        }
+      }
+    } catch {
+      // fall through to hint
+    }
+
+    res.json({
+      results: [],
+      provider: 'none',
+      hint: `Nu am găsit subtitrări în ${cleanLang === 'ro' ? 'română' : 'engleză'} pentru „${query.trim()}”. Încearcă titlul original în engleză sau schimbă limba în Engleză.`,
+    });
+  });
+
+  app.post('/api/subtitle/download-opensubtitles', async (req: Request, res: Response) => {
+    const { videoId, fileId, downloadUrl, lang = 'ro' } = req.body || {};
+    const cfg = loadConfig();
+    const videoPath = decodeId(String(videoId || ''));
+    if (!videoPath || !isInsideAllowedDirs(videoPath, cfg.mediaDirs) || !fs.existsSync(videoPath)) {
+      res.status(400).json({ error: 'Selectează mai întâi un film valid de pe NAS' });
+      return;
+    }
+
+    try {
+      let targetSubUrl = '';
+      if (typeof downloadUrl === 'string' && downloadUrl.startsWith('https://')) {
+        const parsed = new URL(downloadUrl);
+        if (parsed.hostname.endsWith('strem.io') || parsed.hostname.endsWith('opensubtitles.org') || parsed.hostname.endsWith('opensubtitles.com')) {
+          targetSubUrl = downloadUrl;
+        }
+      }
+
+      if (!targetSubUrl) {
+        if (!cfg.openSubtitlesApiKey) {
+          res.status(400).json({ error: 'Link descărcare lipsă' });
+          return;
+        }
+        const dlRes = await fetch('https://api.opensubtitles.com/api/v1/download', {
+          method: 'POST',
+          headers: {
+            'Api-Key': cfg.openSubtitlesApiKey,
+            'Content-Type': 'application/json',
+            'User-Agent': 'CineNAS v1.0',
+          },
+          body: JSON.stringify({ file_id: Number(fileId) }),
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!dlRes.ok) throw new Error(`OpenSubtitles download HTTP ${dlRes.status}`);
+        const dlJson = (await dlRes.json()) as { link?: string };
+        if (!dlJson.link) throw new Error('Link descărcare lipsă');
+        targetSubUrl = dlJson.link;
+      }
+
+      const subRes = await fetch(targetSubUrl, { signal: AbortSignal.timeout(10000) });
+      if (!subRes.ok) throw new Error(`HTTP ${subRes.status} la descărcarea subtitrării`);
+      const rawBuf = Buffer.from(await subRes.arrayBuffer());
+      const decoded = normalizeRomanianCedillas(decodeSubtitleBuffer(rawBuf));
+      const cleanLang = String(lang).replace(/[^a-z]/gi, '').toLowerCase() || 'ro';
+      const targetPath = path.join(path.dirname(videoPath), `${path.basename(videoPath, path.extname(videoPath))}.${cleanLang}.srt`);
+      fs.writeFileSync(targetPath, decoded, 'utf8');
+      try {
+        fs.chmodSync(targetPath, 0o666);
+      } catch {
+        // ignore chmod errors
+      }
+      res.json({ ok: true, filename: path.basename(targetPath), id: encodeId(targetPath) });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Eroare descărcare subtitrare' });
+    }
+  });
+
+  // Transmission RPC proxy
+  app.get('/api/torrents', async (_req: Request, res: Response) => {
+    const cfg = loadConfig();
+    try {
+      const data = await callTransmissionRpc(cfg, 'torrent-get', {
+        fields: [
+          'id',
+          'name',
+          'status',
+          'percentDone',
+          'rateDownload',
+          'rateUpload',
+          'eta',
+          'sizeWhenDone',
+          'leftUntilDone',
+          'downloadDir',
+          'errorString',
+          'addedDate',
+        ],
+      });
+      const rawTorrents = Array.isArray(data.torrents) ? (data.torrents as Array<Record<string, unknown>>) : [];
+      const torrents = rawTorrents.map((t) => ({
+        id: Number(t.id),
+        name: String(t.name || 'Torrent'),
+        status: Number(t.status || 0),
+        statusText: TRANSMISSION_STATUS_MAP[Number(t.status || 0)] || 'Necunoscut',
+        percentDone: Number(t.percentDone || 0),
+        rateDownload: Number(t.rateDownload || 0),
+        rateUpload: Number(t.rateUpload || 0),
+        eta: Number(t.eta ?? -1),
+        sizeWhenDone: Number(t.sizeWhenDone || 0),
+        leftUntilDone: Number(t.leftUntilDone || 0),
+        downloadDir: String(t.downloadDir || ''),
+        errorString: String(t.errorString || ''),
+        addedDate: Number(t.addedDate || 0),
+      }));
+      torrents.sort((a, b) => b.addedDate - a.addedDate);
+      res.json({ connected: true, torrents, downloadDir: cfg.defaultDownloadDir });
+    } catch (err) {
+      res.json({
+        connected: false,
+        torrents: [],
+        downloadDir: cfg.defaultDownloadDir,
+        error: err instanceof Error ? err.message : 'Nu mă pot conecta la Transmission RPC',
+      });
+    }
+  });
+
+  const PUBLIC_TRACKERS = [
+    'udp://tracker.opentrackr.org:1337/announce',
+    'udp://open.stealth.si:80/announce',
+    'udp://tracker.torrent.eu.org:451/announce',
+    'udp://exodus.desync.com:6969/announce',
+    'udp://tracker.bittor.pw:1337/announce',
+  ];
+
+  function buildMagnet(infoHash: string, name: string): string {
+    const tr = PUBLIC_TRACKERS.map((t) => `&tr=${encodeURIComponent(t)}`).join('');
+    return `magnet:?xt=urn:btih:${infoHash}&dn=${encodeURIComponent(name)}${tr}`;
+  }
+
+  app.get('/api/torrents/search', async (req: Request, res: Response) => {
+    const q = String(req.query.q || '').trim();
+    const category = String(req.query.category || 'all');
+    if (!q && category !== 'movies' && category !== 'animation') {
+      res.status(400).json({ error: 'Introdu numele filmului sau alege Film / Desen animat pentru recomandări' });
+      return;
+    }
+
+    type SearchRow = {
+      id: string;
+      title: string;
+      movieTitle?: string;
+      year?: number;
+      rating?: number;
+      genres?: string[];
+      quality?: string;
+      sizeBytes: number;
+      seeders: number;
+      leechers: number;
+      source: string;
+      infoHash: string;
+      magnet: string;
+      coverImage?: string;
+      imdb?: string;
+    };
+
+    const byHash = new Map<string, SearchRow>();
+    const sourcesChecked = new Set<string>();
+
+    const fetchYts = async (): Promise<SearchRow[]> => {
+      if (category === 'series') return [];
+      const genreParam = category === 'animation' ? '&genre=animation' : '';
+      const queryParam = q ? `&query_term=${encodeURIComponent(q)}` : '';
+      const endpoints = [
+        `https://movies-api.accel.li/api/v2/list_movies.json?limit=20&sort_by=seeds${queryParam}${genreParam}`,
+        `https://yts.mx/api/v2/list_movies.json?limit=20&sort_by=seeds${queryParam}${genreParam}`,
+      ];
+      for (const endpoint of endpoints) {
+        try {
+          const r = await fetch(endpoint, {
+            headers: { 'User-Agent': 'CineNAS/1.0' },
+            signal: AbortSignal.timeout(5500),
+          });
+          if (!r.ok) continue;
+          const json = (await r.json()) as {
+            data?: {
+              movies?: Array<{
+                title: string;
+                year?: number;
+                rating?: number;
+                genres?: string[];
+                imdb_code?: string;
+                medium_cover_image?: string;
+                torrents?: Array<{
+                  hash: string;
+                  quality?: string;
+                  type?: string;
+                  seeds?: number;
+                  peers?: number;
+                  size_bytes?: number;
+                }>;
+              }>;
+            };
+          };
+          sourcesChecked.add('YTS');
+          const out: SearchRow[] = [];
+          for (const m of json.data?.movies || []) {
+            const genresRo = Array.isArray(m.genres)
+              ? Array.from(new Set(m.genres.map(translateGenre).filter(Boolean)))
+              : [];
+            if (category === 'animation') {
+              const idx = genresRo.indexOf('Animație');
+              if (idx > 0) {
+                genresRo.splice(idx, 1);
+                genresRo.unshift('Animație');
+              } else if (idx === -1) {
+                genresRo.unshift('Animație');
+              }
+            }
+            for (const t of m.torrents || []) {
+              if (!t.hash) continue;
+              const hash = t.hash.toUpperCase();
+              const label = `${m.title}${m.year ? ` (${m.year})` : ''} [${t.quality || 'HD'}]${t.type ? ` [${t.type}]` : ''}`;
+              out.push({
+                id: `yts-${hash}`,
+                title: label,
+                movieTitle: m.title,
+                year: m.year,
+                rating: m.rating,
+                genres: genresRo.length > 0 ? genresRo : undefined,
+                quality: t.quality || 'HD',
+                sizeBytes: Number(t.size_bytes || 0),
+                seeders: Number(t.seeds || 0),
+                leechers: Number(t.peers || 0),
+                source: 'YTS',
+                infoHash: hash,
+                magnet: buildMagnet(hash, label),
+                coverImage: m.medium_cover_image,
+                imdb: m.imdb_code,
+              });
+            }
+          }
+          return out;
+        } catch {
+          // try fallback mirror
+        }
+      }
+      return [];
+    };
+
+    const fetchKnaben = async (): Promise<SearchRow[]> => {
+      if (!q) return [];
+      const cats =
+        category === 'movies'
+          ? [3000000]
+          : category === 'series'
+            ? [2000000]
+            : category === 'animation'
+              ? [3000000, 2000000, 6000000]
+              : [3000000, 2000000];
+      const r = await fetch('https://api.knaben.org/v1', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'CineNAS/1.0',
+        },
+        body: JSON.stringify({
+          search_field: 'title',
+          query: q,
+          order_by: 'seeders',
+          order_direction: 'desc',
+          categories: cats,
+          size: 35,
+        }),
+        signal: AbortSignal.timeout(5500),
+      });
+      if (!r.ok) return [];
+      const json = (await r.json()) as {
+        hits?: Array<{
+          id?: string;
+          title?: string;
+          hash?: string;
+          bytes?: number;
+          seeders?: number;
+          liveSeeders?: number;
+          peers?: number;
+          livePeers?: number;
+          tracker?: string;
+          category?: string;
+          magnetUrl?: string;
+        }>;
+      };
+      const out: SearchRow[] = [];
+      for (const hit of json.hits || []) {
+        if (!hit.hash || !hit.title) continue;
+        const hash = hit.hash.toUpperCase();
+        const trackerName = hit.tracker || 'Knaben';
+        sourcesChecked.add(trackerName);
+        const qualityMatch = hit.title.match(/\b(2160p|4K|1080p|720p|480p)\b/i);
+        const isAnimeHit = (hit.category || '').toLowerCase().includes('anime');
+        out.push({
+          id: `kn-${hit.id || hash}`,
+          title: hit.title,
+          genres: isAnimeHit || category === 'animation' ? ['Animație'] : undefined,
+          quality: qualityMatch ? qualityMatch[1].toUpperCase() : undefined,
+          sizeBytes: Number(hit.bytes || 0),
+          seeders: Number(hit.liveSeeders ?? hit.seeders ?? 0),
+          leechers: Number(hit.livePeers ?? hit.peers ?? 0),
+          source: trackerName,
+          infoHash: hash,
+          magnet: hit.magnetUrl || buildMagnet(hash, hit.title),
+        });
+      }
+      return out;
+    };
+
+    const fetchTorrentsCsv = async (): Promise<SearchRow[]> => {
+      if (!q) return [];
+      const r = await fetch(
+        `https://torrents-csv.com/service/search?q=${encodeURIComponent(q)}&size=25`,
+        {
+          headers: { 'User-Agent': 'CineNAS/1.0' },
+          signal: AbortSignal.timeout(5500),
+        },
+      );
+      if (!r.ok) return [];
+      const json = (await r.json()) as {
+        torrents?: Array<{
+          infohash?: string;
+          name?: string;
+          size_bytes?: number;
+          seeders?: number;
+          leechers?: number;
+        }>;
+      };
+      sourcesChecked.add('Torrents-CSV');
+      const out: SearchRow[] = [];
+      for (const t of json.torrents || []) {
+        if (!t.infohash || !t.name) continue;
+        const hash = t.infohash.toUpperCase();
+        const qualityMatch = t.name.match(/\b(2160p|4K|1080p|720p|480p)\b/i);
+        out.push({
+          id: `tcsv-${hash}`,
+          title: t.name,
+          quality: qualityMatch ? qualityMatch[1].toUpperCase() : undefined,
+          sizeBytes: Number(t.size_bytes || 0),
+          seeders: Number(t.seeders || 0),
+          leechers: Number(t.leechers || 0),
+          source: 'Torrents-CSV',
+          infoHash: hash,
+          magnet: buildMagnet(hash, t.name),
+        });
+      }
+      return out;
+    };
+
+    const fetchApibay = async (): Promise<SearchRow[]> => {
+      if (!q) return [];
+      const cat =
+        category === 'movies'
+          ? '201'
+          : category === 'series'
+            ? '205'
+            : '200';
+      const url = `https://apibay.org/q.php?q=${encodeURIComponent(q)}&cat=${cat}`;
+      const r = await fetch(url, {
+        headers: { 'User-Agent': 'CineNAS/1.0' },
+        signal: AbortSignal.timeout(5500),
+      });
+      if (!r.ok) return [];
+      const rows = (await r.json()) as Array<{
+        id: string;
+        name: string;
+        info_hash: string;
+        leechers: string;
+        seeders: string;
+        size: string;
+        imdb?: string;
+      }>;
+      sourcesChecked.add('The Pirate Bay');
+      if (!Array.isArray(rows)) return [];
+      const out: SearchRow[] = [];
+      for (const row of rows) {
+        if (!row.info_hash || row.id === '0' || /^0+$/.test(row.info_hash)) continue;
+        const hash = row.info_hash.toUpperCase();
+        const qualityMatch = row.name.match(/\b(2160p|4K|1080p|720p|480p)\b/i);
+        out.push({
+          id: `tpb-${row.id}`,
+          title: row.name,
+          quality: qualityMatch ? qualityMatch[1].toUpperCase() : undefined,
+          sizeBytes: Number(row.size || 0),
+          seeders: Number(row.seeders || 0),
+          leechers: Number(row.leechers || 0),
+          source: 'The Pirate Bay',
+          infoHash: hash,
+          magnet: buildMagnet(hash, row.name),
+          imdb: row.imdb || undefined,
+        });
+      }
+      return out.slice(0, 35);
+    };
+
+    const [ytsSettled, knabenSettled, csvSettled, tpbSettled, queryMetaSettled] = await Promise.allSettled([
+      fetchYts(),
+      fetchKnaben(),
+      fetchTorrentsCsv(),
+      fetchApibay(),
+      q ? lookupCinemetaMetadata(q, undefined, category) : Promise.resolve(null),
+    ]);
+
+    const orderedBatches = [ytsSettled, knabenSettled, csvSettled, tpbSettled];
+    for (const batch of orderedBatches) {
+      if (batch.status !== 'fulfilled') continue;
+      for (const item of batch.value) {
+        if (!byHash.has(item.infoHash)) {
+          byHash.set(item.infoHash, item);
+        }
+      }
+    }
+
+    const queryMeta = queryMetaSettled.status === 'fulfilled' ? queryMetaSettled.value : null;
+    const ytsItems = ytsSettled.status === 'fulfilled' ? ytsSettled.value : [];
+    const ytsSample = ytsItems.find((v) => v.coverImage);
+    const fallbackCover = q ? (queryMeta?.posterUrl || ytsSample?.coverImage) : undefined;
+    const rawFallbackGenres = (queryMeta?.genres && queryMeta.genres.length > 0) ? queryMeta.genres : ytsSample?.genres;
+    const fallbackGenres =
+      category === 'animation'
+        ? Array.from(new Set(['Animație', ...(rawFallbackGenres || [])]))
+        : rawFallbackGenres;
+    const fallbackYear = queryMeta?.year || ytsSample?.year;
+    const fallbackRating = queryMeta?.rating || ytsSample?.rating;
+    const fallbackMovieTitle = queryMeta?.title || ytsSample?.movieTitle;
+
+    const results = Array.from(byHash.values())
+      .filter((item) => !/\b(flac|mp3|320kbps|lossless|discography|ost|soundtrack)\b/i.test(item.title))
+      .map((item) => ({
+        ...item,
+        movieTitle: item.movieTitle || fallbackMovieTitle,
+        year: item.year || fallbackYear,
+        rating: item.rating || fallbackRating,
+        genres: item.genres && item.genres.length > 0 ? item.genres : fallbackGenres,
+        coverImage: item.coverImage || fallbackCover,
+      }))
+      .sort((a, b) => {
+        if (category === 'animation') {
+          const isAnimeOrYts = (row: typeof a) =>
+            row.source === 'YTS' ||
+            /\b(animat|cartoon|disney|pixar|dreamworks|illumination|dublat|anime)\b/i.test(row.title);
+          const aAnim = isAnimeOrYts(a);
+          const bAnim = isAnimeOrYts(b);
+          if (aAnim !== bAnim) return aAnim ? -1 : 1;
+        }
+        return b.seeders - a.seeders;
+      });
+
+    res.json({
+      query: q,
+      category,
+      results,
+      sourcesChecked: Array.from(sourcesChecked),
+    });
+  });
+
+  app.post('/api/torrents/add', async (req: Request, res: Response) => {
+    const {
+      magnet,
+      metainfoBase64,
+      downloadDir,
+      organizeByGenre,
+      genres,
+      coverImage,
+      movieTitle,
+      year,
+      rating,
+      imdb,
+    } = req.body || {};
+    const cfg = loadConfig();
+    let targetDir = typeof downloadDir === 'string' && downloadDir.trim() ? downloadDir.trim() : cfg.defaultDownloadDir;
+
+    const cleanGenres: string[] = Array.isArray(genres)
+      ? Array.from(new Set(genres.map((g: unknown) => translateGenre(String(g))).filter(Boolean)))
+      : [];
+
+    if (organizeByGenre && cleanGenres.length > 0) {
+      const safeGenreFolder = cleanGenres[0].replace(/[<>:"/\\|?*]+/g, '').trim();
+      if (safeGenreFolder) {
+        const alreadyEndsWithGenre = path.basename(targetDir).toLowerCase() === safeGenreFolder.toLowerCase();
+        if (!alreadyEndsWithGenre) {
+          targetDir = path.join(targetDir, safeGenreFolder);
+        }
+      }
+    }
+
+    const titleStr = String(movieTitle || '').trim();
+    if (titleStr) {
+      const safeMovieFolder = `${titleStr}${typeof year === 'number' ? ` (${year})` : ''}`
+        .replace(/[<>:"/\\|?*]+/g, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+      if (safeMovieFolder && path.basename(targetDir).toLowerCase() !== safeMovieFolder.toLowerCase()) {
+        targetDir = path.join(targetDir, safeMovieFolder);
+      }
+    }
+
+    // Create genre + movie subfolder on NAS (with 777 perms so debian-transmission can write cleanly)
+    if (isInsideAllowedDirs(targetDir, cfg.mediaDirs)) {
+      try {
+        fs.mkdirSync(targetDir, { recursive: true });
+        fs.chmodSync(path.dirname(targetDir), 0o777);
+        fs.chmodSync(targetDir, 0o777);
+      } catch {
+        // ignore if parent not writable
+      }
+    }
+
+    // Save metadata & poster inside this movie's dedicated folder
+    if (titleStr || coverImage || cleanGenres.length > 0) {
+      const store = loadMetadataStore();
+      const key = normalizeTitleKey(titleStr);
+      if (key) {
+        store[key] = {
+          title: titleStr,
+          year: typeof year === 'number' ? year : undefined,
+          rating: typeof rating === 'number' ? rating : undefined,
+          genres: cleanGenres,
+          posterUrl: typeof coverImage === 'string' ? coverImage : undefined,
+          imdb: typeof imdb === 'string' ? imdb : undefined,
+          updatedAt: Date.now(),
+        };
+        saveMetadataStore(store);
+      }
+      if (titleStr && fs.existsSync(targetDir) && isInsideAllowedDirs(targetDir, cfg.mediaDirs)) {
+        if (typeof coverImage === 'string' && coverImage) {
+          void downloadPosterToFile(coverImage, path.join(targetDir, 'cover.jpg'));
+        }
+        try {
+          fs.writeFileSync(
+            path.join(targetDir, 'cinenas-meta.json'),
+            JSON.stringify({ title: titleStr, year, rating, genres: cleanGenres, imdb }, null, 2),
+            'utf8',
+          );
+        } catch {
+          // ignore metadata write errors
+        }
+      }
+    }
+
+    const args: Record<string, unknown> = {
+      'download-dir': targetDir,
+    };
+    if (typeof magnet === 'string' && magnet.trim()) {
+      args.filename = magnet.trim();
+    } else if (typeof metainfoBase64 === 'string' && metainfoBase64.trim()) {
+      args.metainfo = metainfoBase64.trim();
+    } else {
+      res.status(400).json({ error: 'Furnizează un link magnet sau un fișier .torrent' });
+      return;
+    }
+
+    try {
+      const result = await callTransmissionRpc(cfg, 'torrent-add', args);
+      res.json({ ok: true, result, savedDir: targetDir });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Eroare Transmission' });
+    }
+  });
+
+  app.post('/api/torrents/action', async (req: Request, res: Response) => {
+    const { id, action } = req.body || {};
+    const cfg = loadConfig();
+    const numericId = Number(id);
+    if (!Number.isFinite(numericId)) {
+      res.status(400).json({ error: 'ID torrent invalid' });
+      return;
+    }
+    try {
+      if (action === 'start') {
+        await callTransmissionRpc(cfg, 'torrent-start', { ids: [numericId] });
+      } else if (action === 'stop') {
+        await callTransmissionRpc(cfg, 'torrent-stop', { ids: [numericId] });
+      } else if (action === 'remove') {
+        await callTransmissionRpc(cfg, 'torrent-remove', { ids: [numericId], 'delete-local-data': false });
+      } else if (action === 'removeData') {
+        await callTransmissionRpc(cfg, 'torrent-remove', { ids: [numericId], 'delete-local-data': true });
+      } else {
+        res.status(400).json({ error: 'Acțiune necunoscută' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Eroare Transmission' });
+    }
+  });
+
+  // Video Converter (AVI / MKV -> Universal MP4 H.264 + AAC)
+  interface InternalConversionJob {
+    id: string;
+    videoId: string;
+    videoPath: string;
+    title: string;
+    sourceFilename: string;
+    outputFilename?: string;
+    status: 'queued' | 'probing' | 'converting' | 'done' | 'error' | 'cancelled';
+    progress: number;
+    mode?: 'remux' | 'transcode';
+    speed?: string;
+    deleteOriginal: boolean;
+    cancelRequested?: boolean;
+    error?: string;
+    startedAt: number;
+    finishedAt?: number;
+  }
+
+  let activeConvertJob: InternalConversionJob | null = null;
+  let activeFfmpegChild: ChildProcess | null = null;
+  const convertQueue: InternalConversionJob[] = [];
+  const convertHistory: InternalConversionJob[] = [];
+
+  async function isFfmpegInstalled(): Promise<boolean> {
+    try {
+      await execFileAsync('ffmpeg', ['-version'], { timeout: 2500 });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function probeMediaFile(filePath: string): Promise<{
+    durationSec: number;
+    videoCodec: string;
+    pixFmt: string;
+    audioCodec: string;
+  }> {
+    try {
+      const { stdout } = await execFileAsync(
+        'ffprobe',
+        [
+          '-v',
+          'error',
+          '-show_entries',
+          'format=duration:stream=codec_type,codec_name,pix_fmt',
+          '-of',
+          'json',
+          filePath,
+        ],
+        { timeout: 10000 },
+      );
+      const parsed = JSON.parse(stdout) as {
+        format?: { duration?: string };
+        streams?: Array<{ codec_type?: string; codec_name?: string; pix_fmt?: string }>;
+      };
+      const vStream = parsed.streams?.find((s) => s.codec_type === 'video');
+      const aStream = parsed.streams?.find((s) => s.codec_type === 'audio');
+      const dur = Number(parsed.format?.duration || 0);
+      return {
+        durationSec: Number.isFinite(dur) && dur > 0 ? dur : 0,
+        videoCodec: (vStream?.codec_name || '').toLowerCase(),
+        pixFmt: (vStream?.pix_fmt || '').toLowerCase(),
+        audioCodec: (aStream?.codec_name || '').toLowerCase(),
+      };
+    } catch {
+      return { durationSec: 0, videoCodec: '', pixFmt: '', audioCodec: '' };
+    }
+  }
+
+  function toPublicJob(job: InternalConversionJob | null) {
+    if (!job) return null;
+    return {
+      id: job.id,
+      videoId: job.videoId,
+      title: job.title,
+      sourceFilename: job.sourceFilename,
+      outputFilename: job.outputFilename,
+      status: job.status,
+      progress: job.progress,
+      mode: job.mode,
+      speed: job.speed,
+      deleteOriginal: job.deleteOriginal,
+      error: job.error,
+      startedAt: job.startedAt,
+      finishedAt: job.finishedAt,
+    };
+  }
+
+  function recordHistory(job: InternalConversionJob) {
+    convertHistory.unshift(job);
+    if (convertHistory.length > 12) {
+      convertHistory.length = 12;
+    }
+  }
+
+  async function processNextConversionJob(): Promise<void> {
+    if (activeConvertJob || convertQueue.length === 0) return;
+    const job = convertQueue.shift();
+    if (!job) return;
+
+    activeConvertJob = job;
+    job.status = 'probing';
+    job.startedAt = Date.now();
+
+    const dir = path.dirname(job.videoPath);
+    const base = path.basename(job.videoPath, path.extname(job.videoPath));
+    let finalOut = path.join(dir, `${base}.mp4`);
+    if (path.resolve(finalOut) === path.resolve(job.videoPath)) {
+      finalOut = path.join(dir, `${base}.compat.mp4`);
+    } else if (fs.existsSync(finalOut)) {
+      finalOut = path.join(dir, `${base} (MP4).mp4`);
+    }
+    const tempOut = path.join(dir, `.converting.${Date.now()}.${base}.mp4`);
+    job.outputFilename = path.basename(finalOut);
+
+    try {
+      const hasFfmpeg = await isFfmpegInstalled();
+      if (!hasFfmpeg) {
+        throw new Error('ffmpeg nu este instalat pe server. Pe NAS326 rulează: apt-get install -y ffmpeg');
+      }
+      if (!fs.existsSync(job.videoPath)) {
+        throw new Error('Fișierul sursă nu mai există pe disc.');
+      }
+
+      const probe = await probeMediaFile(job.videoPath);
+      const canCopyVideo =
+        probe.videoCodec === 'h264' && (!probe.pixFmt || probe.pixFmt === 'yuv420p');
+      const canCopyAudio = probe.audioCodec === 'aac' || probe.audioCodec === 'mp3';
+
+      job.mode = canCopyVideo ? 'remux' : 'transcode';
+      job.status = 'converting';
+
+      const args: string[] = [
+        '-y',
+        '-i',
+        job.videoPath,
+        '-map',
+        '0:v:0',
+        '-map',
+        '0:a:0?',
+      ];
+
+      if (canCopyVideo) {
+        args.push('-c:v', 'copy');
+      } else {
+        args.push(
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-crf',
+          '23',
+          '-pix_fmt',
+          'yuv420p',
+          '-profile:v',
+          'main',
+          '-level',
+          '4.0',
+          '-maxrate',
+          '4500k',
+          '-bufsize',
+          '9000k',
+          '-threads',
+          '2',
+        );
+      }
+
+      if (canCopyAudio) {
+        args.push('-c:a', 'copy');
+      } else {
+        args.push('-c:a', 'aac', '-b:a', '160k', '-ac', '2');
+      }
+
+      args.push('-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', tempOut);
+
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        activeFfmpegChild = child;
+
+        let stderrTail = '';
+        let stdoutBuf = '';
+
+        child.stdout?.on('data', (chunk: Buffer) => {
+          stdoutBuf += chunk.toString('utf8');
+          const lines = stdoutBuf.split('\n');
+          stdoutBuf = lines.pop() || '';
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (line.startsWith('out_time_us=')) {
+              const us = Number(line.slice('out_time_us='.length));
+              if (Number.isFinite(us) && probe.durationSec > 0) {
+                const pct = Math.min(99, Math.max(0, Math.round((us / 1_000_000 / probe.durationSec) * 100)));
+                job.progress = pct;
+              }
+            } else if (line.startsWith('speed=')) {
+              const spd = line.slice('speed='.length).trim();
+              if (spd && spd !== 'N/A') job.speed = spd;
+            }
+          }
+        });
+
+        child.stderr?.on('data', (chunk: Buffer) => {
+          stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1200);
+        });
+
+        child.on('error', (err) => {
+          reject(err);
+        });
+
+        child.on('close', (code, signal) => {
+          activeFfmpegChild = null;
+          if (job.cancelRequested || signal === 'SIGTERM') {
+            reject(new Error('Conversie oprită de utilizator'));
+            return;
+          }
+          if (code === 0 && fs.existsSync(tempOut) && fs.statSync(tempOut).size > 0) {
+            resolve();
+          } else {
+            reject(new Error(stderrTail.trim().split('\n').pop() || `ffmpeg a ieșit cu codul ${code}`));
+          }
+        });
+      });
+
+      fs.renameSync(tempOut, finalOut);
+      try {
+        fs.chmodSync(finalOut, 0o666);
+      } catch {
+        // ignore chmod errors
+      }
+
+      if (job.deleteOriginal && path.resolve(finalOut) !== path.resolve(job.videoPath)) {
+        try {
+          fs.unlinkSync(job.videoPath);
+        } catch {
+          // keep original if unlink fails
+        }
+      }
+
+      job.progress = 100;
+      job.status = 'done';
+      job.finishedAt = Date.now();
+      recordHistory(job);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
+      } catch {
+        // ignore temp cleanup failure
+      }
+      if (job.cancelRequested) {
+        job.status = 'cancelled';
+      } else {
+        job.status = 'error';
+        job.error = err instanceof Error ? err.message : 'Eroare la conversie';
+      }
+      job.finishedAt = Date.now();
+      recordHistory(job);
+    } finally {
+      activeFfmpegChild = null;
+      activeConvertJob = null;
+      if (convertQueue.length > 0) {
+        void processNextConversionJob();
+      }
+    }
+  }
+
+  app.get('/api/convert/status', async (_req: Request, res: Response) => {
+    const ffmpegAvailable = await isFfmpegInstalled();
+    res.json({
+      ffmpegAvailable,
+      activeJob: toPublicJob(activeConvertJob),
+      queue: convertQueue.map((j) => toPublicJob(j)),
+      history: convertHistory.map((j) => toPublicJob(j)),
+    });
+  });
+
+  app.post('/api/convert/start', async (req: Request, res: Response) => {
+    const { videoId, onlyAvi = false, deleteOriginal = false } = req.body || {};
+    const cfg = loadConfig();
+
+    const ffmpegAvailable = await isFfmpegInstalled();
+    if (!ffmpegAvailable) {
+      res.status(400).json({
+        error: 'ffmpeg nu este instalat pe NAS. Rulează pe SSH: apt-get install -y ffmpeg',
+      });
+      return;
+    }
+
+    const enqueuePath = (itemId: string, absPath: string, title: string): boolean => {
+      if (activeConvertJob?.videoPath === absPath) return false;
+      if (convertQueue.some((j) => j.videoPath === absPath)) return false;
+      convertQueue.push({
+        id: `cvt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        videoId: itemId,
+        videoPath: absPath,
+        title,
+        sourceFilename: path.basename(absPath),
+        status: 'queued',
+        progress: 0,
+        deleteOriginal: Boolean(deleteOriginal),
+        startedAt: Date.now(),
+      });
+      return true;
+    };
+
+    let queuedCount = 0;
+    if (onlyAvi) {
+      const { items } = scanLibrary(cfg.mediaDirs);
+      for (const item of items) {
+        if (item.ext.toUpperCase() !== 'AVI') continue;
+        const absPath = decodeId(item.id);
+        if (!absPath || !isInsideAllowedDirs(absPath, cfg.mediaDirs) || !fs.existsSync(absPath)) {
+          continue;
+        }
+        const siblingMp4 = path.join(
+          path.dirname(absPath),
+          `${path.basename(absPath, path.extname(absPath))}.mp4`,
+        );
+        if (fs.existsSync(siblingMp4)) continue;
+        if (enqueuePath(item.id, absPath, item.title)) {
+          queuedCount++;
+        }
+      }
+      if (queuedCount === 0) {
+        res.status(400).json({ error: 'Nu există fișiere .avi noi fără variantă MP4.' });
+        return;
+      }
+    } else {
+      const idStr = String(videoId || '');
+      const absPath = decodeId(idStr);
+      if (!absPath || !isInsideAllowedDirs(absPath, cfg.mediaDirs) || !fs.existsSync(absPath)) {
+        res.status(400).json({ error: 'Fișier video invalid sau inexistent pe NAS.' });
+        return;
+      }
+      const ext = path.extname(absPath).toLowerCase();
+      if (!VIDEO_EXTS.has(ext)) {
+        res.status(400).json({ error: 'Fișierul selectat nu este un format video acceptat.' });
+        return;
+      }
+      const added = enqueuePath(idStr, absPath, cleanMovieTitle(path.basename(absPath)));
+      queuedCount = added ? 1 : 0;
+    }
+
+    void processNextConversionJob();
+    res.json({
+      ok: true,
+      queuedCount,
+      activeJob: toPublicJob(activeConvertJob),
+      queue: convertQueue.map((j) => toPublicJob(j)),
+    });
+  });
+
+  app.post('/api/convert/cancel', (req: Request, res: Response) => {
+    const jobId = String(req.body?.jobId || '');
+    if (!jobId) {
+      res.status(400).json({ error: 'ID conversie lipsă' });
+      return;
+    }
+    const qIdx = convertQueue.findIndex((j) => j.id === jobId);
+    if (qIdx >= 0) {
+      convertQueue.splice(qIdx, 1);
+      res.json({ ok: true });
+      return;
+    }
+    if (activeConvertJob && activeConvertJob.id === jobId) {
+      activeConvertJob.cancelRequested = true;
+      activeConvertJob.status = 'cancelled';
+      try {
+        activeFfmpegChild?.kill('SIGTERM');
+      } catch {
+        // ignore kill failure
+      }
+      res.json({ ok: true });
+      return;
+    }
+    res.status(404).json({ error: 'Conversia nu mai este activă' });
+  });
+
+  // Real-time AI Audio-to-Subtitle Generator
+  interface InternalSubtitleGenJob {
+    id: string;
+    videoId: string;
+    videoPath: string;
+    title: string;
+    lang: 'ro' | 'en';
+    startAtSec: number;
+    outputFilename: string;
+    outputSubId: string;
+    outputPath: string;
+    status: 'queued' | 'probing' | 'generating' | 'done' | 'error' | 'cancelled';
+    progress: number;
+    chunksDone: number;
+    totalChunks: number;
+    cuesCount: number;
+    latestCues: GeneratedCue[];
+    error?: string;
+    cancelRequested?: boolean;
+    startedAt: number;
+    finishedAt?: number;
+  }
+
+  let activeSubGenJob: InternalSubtitleGenJob | null = null;
+  let activeSubGenChild: ChildProcess | null = null;
+  const subGenQueue: InternalSubtitleGenJob[] = [];
+  const subGenHistory: InternalSubtitleGenJob[] = [];
+
+  function toPublicSubGenJob(job: InternalSubtitleGenJob | null) {
+    if (!job) return null;
+    return {
+      id: job.id,
+      videoId: job.videoId,
+      title: job.title,
+      lang: job.lang,
+      outputFilename: job.outputFilename,
+      outputSubId: job.outputSubId,
+      status: job.status,
+      progress: job.progress,
+      chunksDone: job.chunksDone,
+      totalChunks: job.totalChunks,
+      cuesCount: job.cuesCount,
+      latestCues: job.latestCues,
+      error: job.error,
+      startedAt: job.startedAt,
+      finishedAt: job.finishedAt,
+    };
+  }
+
+  function recordSubGenHistory(job: InternalSubtitleGenJob) {
+    subGenHistory.unshift(job);
+    if (subGenHistory.length > 12) {
+      subGenHistory.length = 12;
+    }
+  }
+
+  function extractAudioChunkMp3(
+    videoPath: string,
+    offsetSec: number,
+    durationSec: number,
+    outMp3Path: string,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const args = [
+        '-y',
+        '-ss',
+        offsetSec.toFixed(2),
+        '-i',
+        videoPath,
+        '-t',
+        durationSec.toFixed(2),
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        '-b:a',
+        '32k',
+        '-f',
+        'mp3',
+        outMp3Path,
+      ];
+      const child = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      activeSubGenChild = child;
+      let stderrTail = '';
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderrTail = (stderrTail + chunk.toString('utf8')).slice(-800);
+      });
+      child.on('error', (err) => reject(err));
+      child.on('close', (code, signal) => {
+        activeSubGenChild = null;
+        if (signal === 'SIGTERM') {
+          reject(new Error('Generare subtitrare oprită de utilizator'));
+          return;
+        }
+        if (code === 0 && fs.existsSync(outMp3Path) && fs.statSync(outMp3Path).size > 0) {
+          resolve();
+        } else {
+          reject(new Error(stderrTail.trim().split('\n').pop() || `ffmpeg audio extract cod ${code}`));
+        }
+      });
+    });
+  }
+
+  async function processNextSubGenJob(): Promise<void> {
+    if (activeSubGenJob || subGenQueue.length === 0) return;
+    const job = subGenQueue.shift();
+    if (!job) return;
+
+    activeSubGenJob = job;
+    job.status = 'probing';
+    job.startedAt = Date.now();
+    const tempChunkPath = path.join(path.dirname(job.videoPath), `.subgen.${Date.now()}.mp3`);
+
+    try {
+      getGeminiClient();
+      const hasFfmpeg = await isFfmpegInstalled();
+      if (!hasFfmpeg) {
+        throw new Error('ffmpeg nu este instalat pe NAS. Rulează pe SSH: apt-get install -y ffmpeg');
+      }
+      if (!fs.existsSync(job.videoPath)) {
+        throw new Error('Fișierul video nu mai există pe disc.');
+      }
+
+      const probe = await probeMediaFile(job.videoPath);
+      if (!probe.durationSec || probe.durationSec <= 0) {
+        throw new Error('Nu am putut determina durata fișierului video.');
+      }
+
+      const CHUNK_SEC = 120;
+      const totalChunks = Math.max(1, Math.ceil(probe.durationSec / CHUNK_SEC));
+      job.totalChunks = totalChunks;
+      job.status = 'generating';
+
+      const startChunk = Math.max(
+        0,
+        Math.min(totalChunks - 1, Math.floor((job.startAtSec || 0) / CHUNK_SEC)),
+      );
+      const chunkOrder: number[] = [];
+      for (let i = startChunk; i < totalChunks; i++) chunkOrder.push(i);
+      for (let i = 0; i < startChunk; i++) chunkOrder.push(i);
+
+      const allCues: GeneratedCue[] = [];
+
+      for (const chunkIdx of chunkOrder) {
+        if (job.cancelRequested) {
+          throw new Error('Generare subtitrare oprită de utilizator');
+        }
+        const offsetSec = chunkIdx * CHUNK_SEC;
+        const remainingSec = Math.max(1, probe.durationSec - offsetSec);
+        const clipSec = Math.min(CHUNK_SEC, remainingSec);
+
+        await extractAudioChunkMp3(job.videoPath, offsetSec, clipSec, tempChunkPath);
+        if (job.cancelRequested) {
+          throw new Error('Generare subtitrare oprită de utilizator');
+        }
+
+        const mp3Buf = fs.readFileSync(tempChunkPath);
+        const chunkCues = await transcribeAudioChunkWithGemini(
+          mp3Buf.toString('base64'),
+          'audio/mp3',
+          clipSec,
+          offsetSec,
+          job.lang,
+        );
+
+        if (chunkCues.length > 0) {
+          allCues.push(...chunkCues);
+          job.cuesCount = allCues.length;
+          job.latestCues = chunkCues.slice(-4);
+          const srtContent = cuesToSrt(allCues);
+          fs.writeFileSync(job.outputPath, srtContent, 'utf8');
+          try {
+            fs.chmodSync(job.outputPath, 0o666);
+          } catch {
+            // ignore chmod errors
+          }
+        }
+
+        job.chunksDone++;
+        job.progress = Math.min(99, Math.round((job.chunksDone / totalChunks) * 100));
+      }
+
+      if (!fs.existsSync(job.outputPath)) {
+        fs.writeFileSync(job.outputPath, cuesToSrt(allCues), 'utf8');
+      }
+      job.progress = 100;
+      job.status = 'done';
+      job.finishedAt = Date.now();
+      recordSubGenHistory(job);
+    } catch (err) {
+      if (job.cancelRequested) {
+        job.status = 'cancelled';
+      } else {
+        job.status = 'error';
+        job.error = err instanceof Error ? err.message : 'Eroare la generarea subtitrării din sunet';
+      }
+      job.finishedAt = Date.now();
+      recordSubGenHistory(job);
+    } finally {
+      try {
+        if (fs.existsSync(tempChunkPath)) fs.unlinkSync(tempChunkPath);
+      } catch {
+        // ignore temp cleanup
+      }
+      activeSubGenChild = null;
+      activeSubGenJob = null;
+      if (subGenQueue.length > 0) {
+        void processNextSubGenJob();
+      }
+    }
+  }
+
+  app.get('/api/subtitle/generate/status', async (_req: Request, res: Response) => {
+    const ffmpegAvailable = await isFfmpegInstalled();
+    res.json({
+      aiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      ffmpegAvailable,
+      activeJob: toPublicSubGenJob(activeSubGenJob),
+      queue: subGenQueue.map((j) => toPublicSubGenJob(j)),
+      history: subGenHistory.map((j) => toPublicSubGenJob(j)),
+    });
+  });
+
+  app.post('/api/subtitle/generate/start', async (req: Request, res: Response) => {
+    const { videoId, lang = 'ro', startAtSec = 0 } = req.body || {};
+    const cfg = loadConfig();
+
+    if (!process.env.GEMINI_API_KEY?.trim()) {
+      res.status(400).json({
+        error: 'Transcrierea automată din sunet este activă doar când serverul rulează cu serviciul AI conectat. Folosește descărcarea online gratuită sau încarcă un .srt.',
+      });
+      return;
+    }
+
+    const ffmpegAvailable = await isFfmpegInstalled();
+    if (!ffmpegAvailable) {
+      res.status(400).json({
+        error: 'ffmpeg nu este instalat pe NAS. Rulează pe SSH: apt-get install -y ffmpeg',
+      });
+      return;
+    }
+
+    const idStr = String(videoId || '');
+    const absPath = decodeId(idStr);
+    if (!absPath || !isInsideAllowedDirs(absPath, cfg.mediaDirs) || !fs.existsSync(absPath)) {
+      res.status(400).json({ error: 'Fișier video invalid sau inexistent pe NAS.' });
+      return;
+    }
+
+    if (activeSubGenJob?.videoPath === absPath || subGenQueue.some((j) => j.videoPath === absPath)) {
+      res.json({
+        ok: true,
+        alreadyQueued: true,
+        activeJob: toPublicSubGenJob(activeSubGenJob),
+        queue: subGenQueue.map((j) => toPublicSubGenJob(j)),
+      });
+      return;
+    }
+
+    const cleanLang: 'ro' | 'en' = lang === 'en' ? 'en' : 'ro';
+    const dir = path.dirname(absPath);
+    const base = path.basename(absPath, path.extname(absPath));
+    const standardPath = path.join(dir, `${base}.${cleanLang}.srt`);
+    const outputPath = fs.existsSync(standardPath)
+      ? path.join(dir, `${base}.ai.${cleanLang}.srt`)
+      : standardPath;
+
+    const job: InternalSubtitleGenJob = {
+      id: `subgen-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      videoId: idStr,
+      videoPath: absPath,
+      title: cleanMovieTitle(path.basename(absPath)),
+      lang: cleanLang,
+      startAtSec: Math.max(0, Number(startAtSec) || 0),
+      outputFilename: path.basename(outputPath),
+      outputSubId: encodeId(outputPath),
+      outputPath,
+      status: 'queued',
+      progress: 0,
+      chunksDone: 0,
+      totalChunks: 0,
+      cuesCount: 0,
+      latestCues: [],
+      startedAt: Date.now(),
+    };
+
+    subGenQueue.push(job);
+    void processNextSubGenJob();
+
+    res.json({
+      ok: true,
+      job: toPublicSubGenJob(job),
+      activeJob: toPublicSubGenJob(activeSubGenJob),
+      queue: subGenQueue.map((j) => toPublicSubGenJob(j)),
+    });
+  });
+
+  app.post('/api/subtitle/generate/cancel', (req: Request, res: Response) => {
+    const jobId = String(req.body?.jobId || '');
+    if (!jobId) {
+      res.status(400).json({ error: 'ID generare lipsă' });
+      return;
+    }
+    const qIdx = subGenQueue.findIndex((j) => j.id === jobId);
+    if (qIdx >= 0) {
+      subGenQueue.splice(qIdx, 1);
+      res.json({ ok: true });
+      return;
+    }
+    if (activeSubGenJob && activeSubGenJob.id === jobId) {
+      activeSubGenJob.cancelRequested = true;
+      activeSubGenJob.status = 'cancelled';
+      try {
+        activeSubGenChild?.kill('SIGTERM');
+      } catch {
+        // ignore kill error
+      }
+      res.json({ ok: true });
+      return;
+    }
+    res.status(404).json({ error: 'Procesul de generare nu mai este activ' });
+  });
+
+  app.post('/api/subtitle/generate-chunk', async (req: Request, res: Response) => {
+    const { audioBase64, mimeType = 'audio/webm', chunkDurationSec = 12, offsetSec = 0, lang = 'ro' } = req.body || {};
+    if (!audioBase64 || typeof audioBase64 !== 'string') {
+      res.status(400).json({ error: 'Lipsește segmentul audio' });
+      return;
+    }
+    try {
+      const cleanLang: 'ro' | 'en' = lang === 'en' ? 'en' : 'ro';
+      const cues = await transcribeAudioChunkWithGemini(
+        audioBase64,
+        String(mimeType || 'audio/webm'),
+        Math.max(1, Number(chunkDurationSec) || 12),
+        Math.max(0, Number(offsetSec) || 0),
+        cleanLang,
+      );
+      res.json({ ok: true, cues });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Eroare la transcrierea segmentului audio',
+      });
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('/{*path}', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const port = Number(process.env.PORT || 3000);
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`CineNAS server running on http://0.0.0.0:${port}`);
+  });
+}
+
+startServer();
