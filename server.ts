@@ -17,6 +17,7 @@ const __dirname = path.dirname(__filename);
 const DATA_DIR = path.resolve(__dirname, 'data');
 const CONFIG_FILE = path.join(DATA_DIR, 'cinenas-config.json');
 const METADATA_FILE = path.join(DATA_DIR, 'media-metadata.json');
+const POSTER_CACHE_DIR = path.join(DATA_DIR, 'posters');
 
 const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.webm', '.avi', '.mov', '.m4v']);
 const BROWSER_PLAYABLE_EXTS = new Set(['.mp4', '.webm', '.m4v', '.mov']);
@@ -26,8 +27,13 @@ const IGNORED_DIRS = new Set(['Downloads', '.PKG', '.system', '.media', 'lost+fo
 
 const GENRE_RO_MAP: Record<string, string> = {
   action: 'Acțiune',
+  'action & adventure': 'Acțiune',
   adventure: 'Aventură',
   animation: 'Animație',
+  anime: 'Animație',
+  cartoons: 'Animație',
+  children: 'Animație',
+  kids: 'Animație',
   biography: 'Biografie',
   comedy: 'Comedie',
   crime: 'Crimă',
@@ -42,6 +48,7 @@ const GENRE_RO_MAP: Record<string, string> = {
   mystery: 'Mister',
   romance: 'Romantic',
   'sci-fi': 'SF',
+  'sci-fi & fantasy': 'SF',
   'science fiction': 'SF',
   sport: 'Sport',
   thriller: 'Thriller',
@@ -100,6 +107,124 @@ function extractYearFromText(text: string): number | undefined {
   return m ? Number(m[1]) : undefined;
 }
 
+function cleanSeriesTitleServer(raw: string): string {
+  return raw
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\((?:19|20)\d{2}\)/g, ' ')
+    .replace(/\b(?:seasons?|sezoane(?:le)?|sezon(?:ul)?)\s*\d+(?:\s*[-–—to]+\s*\d+)?\b.*$/i, '')
+    .replace(/\bS\d{1,2}\s*[-–—]\s*S?\d{1,2}\b.*$/i, '')
+    .replace(/\b(?:complete(?:\s+series)?|integral(?:a)?)\b.*$/i, '')
+    .replace(/\b(?:19|20)\d{2}\b\s*$/i, '')
+    .replace(/^[\s\-–—:._|]+|[\s\-–—:._|]+$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function extractServerSeriesInfo(title: string, folderLabel: string): {
+  isSeries: boolean;
+  seriesTitle: string;
+  seriesKey: string;
+} {
+  const mSxxExx = title.match(
+    /^(.*?)\bS(\d{1,2})[\s._-]*E(\d{1,3})(?:[\s._-]*-?[\s._-]*E\d{1,3})?\b/i,
+  );
+  const mSeasonEp = title.match(
+    /^(.*?)\b(?:Season|Sezonul|Sezon)\s*(\d{1,2})\s*[-–—._,\s]*(?:Episode|Episodul|Episod|Ep\.?)\s*(\d{1,3})\b/i,
+  );
+  const mNxNN = title.match(/^(.*?)\b(\d{1,2})x(\d{2,3})\b/i);
+  const mEp = title.match(/^(.*?)\b(?:Episode|Episodul|Episod|Ep\.?)\s*(\d{1,3})\b/i);
+
+  let matchedBefore: string | null = null;
+  if (mSxxExx) matchedBefore = mSxxExx[1];
+  else if (mSeasonEp) matchedBefore = mSeasonEp[1];
+  else if (mNxNN && Number(mNxNN[2]) <= 40 && Number(mNxNN[3]) <= 250) matchedBefore = mNxNN[1];
+  else if (mEp && Number(mEp[2]) <= 500) matchedBefore = mEp[1];
+
+  if (matchedBefore === null) {
+    return {
+      isSeries: false,
+      seriesTitle: title,
+      seriesKey: normalizeTitleKey(title),
+    };
+  }
+
+  let seriesTitle = cleanSeriesTitleServer(matchedBefore);
+  if (!seriesTitle || seriesTitle.length < 2) {
+    const parts = folderLabel.split(/[\\/]/).map((s) => s.trim()).filter(Boolean);
+    let idx = parts.length - 1;
+    while (idx > 0 && /^(?:season|sezon(?:ul)?|s)\s*0*\d{1,2}$/i.test(parts[idx])) idx--;
+    seriesTitle = cleanSeriesTitleServer(parts[idx] || '') || title;
+  }
+  const seriesKey = normalizeTitleKey(seriesTitle.replace(/&/g, ' and ')) || seriesTitle.toLowerCase();
+  return { isSeries: true, seriesTitle, seriesKey };
+}
+
+function isReasonableTitleMatch(query: string, candidate: string): boolean {
+  const stopWords = new Set(['the', 'and', 'for', 'with', 'from', 'into', 'season', 'movie', 'film', 'part']);
+  const toTokens = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/&/g, ' and ')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((t) => t.length >= 2 && !stopWords.has(t));
+
+  const qTokens = toTokens(query);
+  const cTokens = new Set(toTokens(candidate));
+  if (qTokens.length === 0 || cTokens.size === 0) return false;
+
+  let hits = 0;
+  for (const t of qTokens) {
+    if (cTokens.has(t)) hits++;
+  }
+  if (qTokens.length === 1) return hits === 1;
+  return hits >= Math.max(1, Math.ceil(qTokens.length * 0.4));
+}
+
+function buildSearchCandidates(rawTitle: string): string[] {
+  const base = rawTitle
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/^[A-Z0-9]{2,6}\d[-_]+/i, '')
+    .replace(/\(?\b(?:19\d\d|20\d\d)\b\)?/g, ' ')
+    .replace(
+      /\b(vintage|audio|recording\d*|remastered|uncut|extended|directors?\s*cut|complete|series)\b/gi,
+      ' ',
+    )
+    .replace(/[._]+/g, ' ')
+    .replace(/[()]+/g, ' ')
+    .replace(/\s*[-–—]+\s*/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  const out: string[] = [];
+  const push = (val: string) => {
+    const clean = val.trim();
+    if (clean.length >= 2 && !out.includes(clean)) {
+      out.push(clean);
+    }
+  };
+
+  push(base);
+  push(base.replace(/^(?:i'm|i am)\s+/i, ''));
+  if (base.includes(':')) {
+    push(base.split(':')[0]);
+  }
+  const words = base.replace(/^(?:i'm|i am)\s+/i, '').split(/\s+/);
+  if (words.length >= 4) {
+    push(words.slice(0, 3).join(' '));
+  }
+  if (words.length >= 3) {
+    push(words.slice(0, 2).join(' '));
+  }
+  if (words.length >= 2 && words[0].length >= 4) {
+    push(words[0]);
+  }
+  return out;
+}
+
 async function lookupCinemetaMetadata(
   query: string,
   imdbId?: string,
@@ -138,10 +263,13 @@ async function lookupCinemetaMetadata(
         const sJson = (await sRes.json()) as {
           metas?: Array<{ imdb_id?: string; id?: string; name?: string; poster?: string; releaseInfo?: string }>;
         };
+        const matchingMetas = (sJson.metas || []).filter(
+          (m) => m.name && isReasonableTitleMatch(cleanQuery, m.name),
+        );
         const first =
           (effectiveYearHint
-            ? sJson.metas?.find((m) => String(m.releaseInfo || '').includes(String(effectiveYearHint)))
-            : undefined) || sJson.metas?.[0];
+            ? matchingMetas.find((m) => String(m.releaseInfo || '').includes(String(effectiveYearHint)))
+            : undefined) || matchingMetas[0];
         if (first) {
           targetImdb = first.imdb_id || first.id || '';
           targetType = cType;
@@ -208,12 +336,194 @@ async function lookupCinemetaMetadata(
   return null;
 }
 
+async function lookupTvMazeMetadata(query: string): Promise<StoredMovieMeta | null> {
+  try {
+    const res = await fetch(
+      `https://api.tvmaze.com/search/shows?q=${encodeURIComponent(query)}`,
+      { signal: AbortSignal.timeout(4500) },
+    );
+    if (!res.ok) return null;
+    const rows = (await res.json()) as Array<{
+      score?: number;
+      show?: {
+        name?: string;
+        genres?: string[];
+        premiered?: string;
+        rating?: { average?: number | null };
+        image?: { original?: string; medium?: string } | null;
+        summary?: string | null;
+        externals?: { imdb?: string | null };
+      };
+    }>;
+    const match = rows.find(
+      (r) =>
+        r.show?.name &&
+        isReasonableTitleMatch(query, r.show.name) &&
+        (r.show.image?.original || r.show.image?.medium),
+    ) || rows.find((r) => r.show?.name && isReasonableTitleMatch(query, r.show.name));
+
+    const show = match?.show;
+    if (!show || !show.name) return null;
+
+    const genres = Array.from(
+      new Set((show.genres || []).map(translateGenre).filter(Boolean)),
+    );
+    if (genres.length === 0) genres.push('Animație');
+    const ym = String(show.premiered || '').match(/\d{4}/);
+    const overview = show.summary
+      ? show.summary.replace(/<[^>]+>/g, ' ').replace(/\s{2,}/g, ' ').trim()
+      : undefined;
+
+    return {
+      title: show.name,
+      year: ym ? Number(ym[0]) : undefined,
+      rating:
+        typeof show.rating?.average === 'number' && show.rating.average > 0
+          ? show.rating.average
+          : undefined,
+      genres,
+      posterUrl: show.image?.original || show.image?.medium || undefined,
+      overview,
+      imdb: show.externals?.imdb || undefined,
+      updatedAt: Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function lookupItunesMetadata(
+  query: string,
+  preferSeries: boolean,
+): Promise<StoredMovieMeta | null> {
+  const entities = preferSeries ? ['tvShow', 'movie'] : ['movie', 'tvShow'];
+  for (const media of entities) {
+    try {
+      const res = await fetch(
+        `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=${media}&limit=8`,
+        { signal: AbortSignal.timeout(4500) },
+      );
+      if (!res.ok) continue;
+      const json = (await res.json()) as {
+        results?: Array<{
+          collectionName?: string;
+          trackName?: string;
+          artworkUrl100?: string;
+          primaryGenreName?: string;
+          releaseDate?: string;
+          longDescription?: string;
+          shortDescription?: string;
+        }>;
+      };
+      const row = (json.results || []).find((r) => {
+        const candidateName = r.collectionName || r.trackName || '';
+        return candidateName && r.artworkUrl100 && isReasonableTitleMatch(query, candidateName);
+      });
+      if (!row) continue;
+
+      const title = (row.collectionName || row.trackName || query)
+        .replace(/,\s*Season\s*\d+.*$/i, '')
+        .trim();
+      const ym = String(row.releaseDate || '').match(/\d{4}/);
+      const genre = row.primaryGenreName ? translateGenre(row.primaryGenreName) : '';
+      return {
+        title,
+        year: ym ? Number(ym[0]) : undefined,
+        genres: genre ? [genre] : [],
+        posterUrl: row.artworkUrl100?.replace(/100x100bb/i, '600x600bb'),
+        overview: row.longDescription || row.shortDescription || undefined,
+        updatedAt: Date.now(),
+      };
+    } catch {
+      // try next entity
+    }
+  }
+  return null;
+}
+
+async function lookupWikipediaMetadata(query: string): Promise<StoredMovieMeta | null> {
+  try {
+    const url = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(query)}&gsrlimit=6&prop=pageimages|extracts&piprop=thumbnail&pithumbsize=600&exintro=1&explaintext=1&format=json`;
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'CineNAS/1.0' },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      query?: {
+        pages?: Record<
+          string,
+          {
+            title?: string;
+            thumbnail?: { source?: string };
+            extract?: string;
+            index?: number;
+          }
+        >;
+      };
+    };
+    const pages = Object.values(json.query?.pages || {}).sort(
+      (a, b) => (a.index ?? 99) - (b.index ?? 99),
+    );
+    const match = pages.find(
+      (p) => p.title && p.thumbnail?.source && isReasonableTitleMatch(query, p.title),
+    );
+    if (!match || !match.thumbnail?.source) return null;
+
+    const ym = String(match.extract || '').match(/\b(19\d\d|20\d\d)\b/);
+    return {
+      title: match.title || query,
+      year: ym ? Number(ym[1]) : undefined,
+      genres: [],
+      posterUrl: match.thumbnail.source,
+      overview: match.extract ? match.extract.slice(0, 320) : undefined,
+      updatedAt: Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function lookupExpandedMetadata(
+  rawTitle: string,
+  preferSeries: boolean,
+  yearHint?: number,
+): Promise<StoredMovieMeta | null> {
+  const candidates = buildSearchCandidates(rawTitle);
+  for (const q of candidates) {
+    if (preferSeries) {
+      const tv = await lookupTvMazeMetadata(q);
+      if (tv?.posterUrl) return tv;
+      const cmSeries = await lookupCinemetaMetadata(q, undefined, 'series', yearHint);
+      if (cmSeries?.posterUrl) return cmSeries;
+      const itunes = await lookupItunesMetadata(q, true);
+      if (itunes?.posterUrl) return itunes;
+    } else {
+      const cm = await lookupCinemetaMetadata(q, undefined, 'all', yearHint);
+      if (cm?.posterUrl) return cm;
+      const tv = await lookupTvMazeMetadata(q);
+      if (tv?.posterUrl) return tv;
+      const itunes = await lookupItunesMetadata(q, false);
+      if (itunes?.posterUrl) return itunes;
+    }
+    const wiki = await lookupWikipediaMetadata(q);
+    if (wiki?.posterUrl) return wiki;
+  }
+  return null;
+}
+
 async function downloadPosterToFile(imageUrl: string, destPath: string): Promise<boolean> {
   try {
-    const res = await fetch(imageUrl, { signal: AbortSignal.timeout(6000) });
+    const res = await fetch(imageUrl, {
+      headers: { 'User-Agent': 'Mozilla/5.0 CineNAS/1.0' },
+      signal: AbortSignal.timeout(7000),
+    });
     if (!res.ok) return false;
+    const cType = (res.headers.get('content-type') || '').toLowerCase();
+    if (cType && !cType.startsWith('image/')) return false;
     const buf = Buffer.from(await res.arrayBuffer());
     if (buf.length < 512) return false;
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
     fs.writeFileSync(destPath, buf);
     try {
       fs.chmodSync(destPath, 0o666);
@@ -417,14 +727,18 @@ function isDedicatedMovieFolder(dirPath: string, mediaDirs: string[]): boolean {
 
   try {
     const entries = fs.readdirSync(resolved, { withFileTypes: true });
-    const distinctTitles = new Set<string>();
+    const distinctKeys = new Set<string>();
     for (const entry of entries) {
       if (!entry.isFile() || entry.name.startsWith('.')) continue;
       const ext = path.extname(entry.name).toLowerCase();
       if (!VIDEO_EXTS.has(ext)) continue;
-      const key = normalizeTitleKey(cleanMovieTitle(entry.name)) || entry.name.toLowerCase();
-      distinctTitles.add(key);
-      if (distinctTitles.size > 1) return false;
+      const cleaned = cleanMovieTitle(entry.name);
+      const sInfo = extractServerSeriesInfo(cleaned, dirBase);
+      const key = sInfo.isSeries
+        ? `series:${sInfo.seriesKey}`
+        : normalizeTitleKey(cleaned) || entry.name.toLowerCase();
+      distinctKeys.add(key);
+      if (distinctKeys.size > 1) return false;
     }
     return true;
   } catch {
@@ -432,7 +746,23 @@ function isDedicatedMovieFolder(dirPath: string, mediaDirs: string[]): boolean {
   }
 }
 
-function findLocalPosterForVideo(videoPath: string, allowFolderFallback: boolean): string | null {
+function getCachedPosterPathForKey(cacheKey: string): string | null {
+  if (!cacheKey) return null;
+  const safeName = cacheKey.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '').toLowerCase();
+  if (!safeName) return null;
+  const file = path.join(POSTER_CACHE_DIR, `${safeName}.jpg`);
+  if (fs.existsSync(file) && fs.statSync(file).size > 512) {
+    return file;
+  }
+  return null;
+}
+
+function findLocalPosterForVideo(
+  videoPath: string,
+  allowFolderFallback: boolean,
+  mediaDirs: string[],
+  cacheKeys: string[] = [],
+): string | null {
   const dir = path.dirname(videoPath);
   const videoBase = path.basename(videoPath, path.extname(videoPath));
   const candidates: string[] = [];
@@ -445,11 +775,29 @@ function findLocalPosterForVideo(videoPath: string, allowFolderFallback: boolean
         candidates.push(path.join(dir, `${base}${ext}`));
       }
     }
+    const dirName = path.basename(dir);
+    if (/^(?:season|sezon(?:ul)?|s)\s*0*\d{1,2}$/i.test(dirName)) {
+      const parentDir = path.dirname(dir);
+      if (
+        !mediaDirs.some((m) => path.resolve(m) === path.resolve(parentDir)) &&
+        !KNOWN_RO_GENRES.has(translateGenre(path.basename(parentDir)))
+      ) {
+        for (const base of ['poster', 'cover', 'folder']) {
+          for (const ext of POSTER_EXTS) {
+            candidates.push(path.join(parentDir, `${base}${ext}`));
+          }
+        }
+      }
+    }
   }
   for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).size > 512) {
       return candidate;
     }
+  }
+  for (const ck of cacheKeys) {
+    const cached = getCachedPosterPathForKey(ck);
+    if (cached) return cached;
   }
   return null;
 }
@@ -559,25 +907,50 @@ function scanLibrary(mediaDirs: string[]) {
             const folderLabel = relDir === '.' ? rootLabel : `${rootLabel}/${relDir}`;
             const cleanedTitle = cleanMovieTitle(entry.name);
             const titleKey = normalizeTitleKey(cleanedTitle);
+            const sInfo = extractServerSeriesInfo(cleanedTitle, folderLabel);
 
             const id = encodeId(full);
             const allowFolderFallback = isDedicatedMovieFolder(path.dirname(full), mediaDirs);
-            const localPoster = findLocalPosterForVideo(full, allowFolderFallback);
+            const cacheKeys = sInfo.isSeries
+              ? [`series-${sInfo.seriesKey}`, `item-${titleKey}`]
+              : [`item-${titleKey}`];
+            const localPoster = findLocalPosterForVideo(
+              full,
+              allowFolderFallback,
+              mediaDirs,
+              cacheKeys,
+            );
             const localMeta = readLocalVideoMeta(full, allowFolderFallback);
-            const stored = metaStore[id] || metaStore[titleKey] || null;
+            const stored =
+              (sInfo.isSeries ? metaStore[`series:${sInfo.seriesKey}`] : null) ||
+              metaStore[id] ||
+              metaStore[titleKey] ||
+              null;
+
+            // Ignore mismatched stored metadata from older noisy lookups
+            const matchTarget = sInfo.isSeries ? sInfo.seriesTitle : cleanedTitle;
+            const storedMatches =
+              !stored?.title || isReasonableTitleMatch(matchTarget, stored.title);
+            const validStored = storedMatches ? stored : null;
+            const validLocalMeta =
+              localMeta && (!localMeta.title || isReasonableTitleMatch(matchTarget, localMeta.title))
+                ? localMeta
+                : null;
 
             const folderGenres = inferGenreFromFolder(folderLabel);
             const mergedGenres = Array.from(
               new Set([
-                ...(localMeta?.genres || []),
-                ...(stored?.genres || []),
+                ...(validLocalMeta?.genres || []),
+                ...(validStored?.genres || []),
                 ...folderGenres,
               ]),
             );
 
             items.push({
               id,
-              title: localMeta?.title || stored?.title || cleanedTitle,
+              title: sInfo.isSeries
+                ? cleanedTitle
+                : validLocalMeta?.title || validStored?.title || cleanedTitle,
               filename: entry.name,
               relativePath: rel,
               folder: folderLabel,
@@ -588,12 +961,12 @@ function scanLibrary(mediaDirs: string[]) {
               browserPlayable: BROWSER_PLAYABLE_EXTS.has(ext),
               subtitles: collectSubtitlesForVideo(full),
               genres: mergedGenres.length > 0 ? mergedGenres : undefined,
-              year: localMeta?.year || stored?.year || extractYearFromText(entry.name),
-              rating: localMeta?.rating || stored?.rating,
+              year: validLocalMeta?.year || validStored?.year || extractYearFromText(entry.name),
+              rating: validLocalMeta?.rating || validStored?.rating,
               posterUrl: localPoster
                 ? `/api/poster?id=${encodeURIComponent(encodeId(localPoster))}`
-                : stored?.posterUrl,
-              overview: localMeta?.overview || stored?.overview,
+                : validStored?.posterUrl,
+              overview: validLocalMeta?.overview || validStored?.overview,
             });
           } catch {
             // skip unreadable
@@ -1061,7 +1434,11 @@ async function startServer() {
     const id = String(req.query.id || '');
     const cfg = loadConfig();
     const filePath = decodeId(id);
-    if (!filePath || !isInsideAllowedDirs(filePath, cfg.mediaDirs) || !fs.existsSync(filePath)) {
+    if (
+      !filePath ||
+      !isInsideAllowedDirs(filePath, [...cfg.mediaDirs, POSTER_CACHE_DIR]) ||
+      !fs.existsSync(filePath)
+    ) {
       res.status(404).end();
       return;
     }
@@ -1077,42 +1454,130 @@ async function startServer() {
     fs.createReadStream(filePath).pipe(res);
   });
 
-  app.post('/api/library/enrich', async (_req: Request, res: Response) => {
+  app.post('/api/library/enrich', async (req: Request, res: Response) => {
+    const { force = false, videoId = '', customQuery = '' } = req.body || {};
     const cfg = loadConfig();
     const { items } = scanLibrary(cfg.mediaDirs);
     const store = loadMetadataStore();
     let updated = 0;
 
+    // Group episodes of the same series so we enrich a show in 1 lookup instead of 100+
+    const groups = new Map<
+      string,
+      {
+        searchTitle: string;
+        isSeries: boolean;
+        seriesKey: string;
+        yearHint?: number;
+        items: typeof items;
+      }
+    >();
+
     for (const item of items) {
-      const needsPoster = !item.posterUrl;
-      const needsGenres = !item.genres || item.genres.length === 0;
-      if (!needsPoster && !needsGenres) continue;
-
-      const videoPath = decodeId(item.id);
-      if (!videoPath || !fs.existsSync(videoPath)) continue;
-
-      const yearHint = item.year || extractYearFromText(item.filename);
-      const meta = await lookupCinemetaMetadata(item.title, undefined, 'all', yearHint);
-      if (!meta) continue;
-
-      store[item.id] = meta;
-      const key = normalizeTitleKey(item.title);
-      if (key) store[key] = meta;
-
-      if (meta.posterUrl) {
-        const videoBase = path.basename(videoPath, path.extname(videoPath));
-        const posterDest = path.join(path.dirname(videoPath), `${videoBase}.jpg`);
-        if (!fs.existsSync(posterDest)) {
-          await downloadPosterToFile(meta.posterUrl, posterDest);
-        }
-        try {
-          const sidecarMetaPath = path.join(path.dirname(videoPath), `${videoBase}.cinenas.json`);
-          fs.writeFileSync(sidecarMetaPath, JSON.stringify(meta, null, 2), 'utf8');
-        } catch {
-          // ignore sidecar write errors
+      if (videoId && item.id !== videoId) {
+        const targetItem = items.find((i) => i.id === videoId);
+        if (!targetItem) continue;
+        const targetInfo = extractServerSeriesInfo(targetItem.title, targetItem.folder);
+        const itemInfo = extractServerSeriesInfo(item.title, item.folder);
+        if (!targetInfo.isSeries || !itemInfo.isSeries || targetInfo.seriesKey !== itemInfo.seriesKey) {
+          continue;
         }
       }
-      updated++;
+      const sInfo = extractServerSeriesInfo(item.title, item.folder);
+      const groupKey = sInfo.isSeries ? `series:${sInfo.seriesKey}` : `movie:${item.id}`;
+      let g = groups.get(groupKey);
+      if (!g) {
+        g = {
+          searchTitle: sInfo.isSeries ? sInfo.seriesTitle : item.title,
+          isSeries: sInfo.isSeries,
+          seriesKey: sInfo.seriesKey,
+          yearHint: item.year || extractYearFromText(item.filename),
+          items: [],
+        };
+        groups.set(groupKey, g);
+      }
+      g.items.push(item);
+    }
+
+    for (const group of groups.values()) {
+      const rep = group.items[0];
+      const repHasLocalPoster = Boolean(rep.posterUrl && rep.posterUrl.startsWith('/api/poster'));
+      const repHasGenres = Boolean(rep.genres && rep.genres.length > 0);
+      const storedEntry =
+        (group.isSeries ? store[`series:${group.seriesKey}`] : null) ||
+        store[rep.id] ||
+        null;
+      const storedMismatch = Boolean(
+        storedEntry?.title && !isReasonableTitleMatch(group.searchTitle, storedEntry.title),
+      );
+
+      if (!force && !customQuery && repHasLocalPoster && repHasGenres && !storedMismatch) {
+        continue;
+      }
+
+      const queryToUse =
+        typeof customQuery === 'string' && customQuery.trim()
+          ? customQuery.trim()
+          : group.searchTitle;
+
+      const meta = await lookupExpandedMetadata(queryToUse, group.isSeries, group.yearHint);
+      if (!meta) continue;
+
+      if (group.isSeries) {
+        store[`series:${group.seriesKey}`] = meta;
+      }
+
+      const cacheSlug = (
+        group.isSeries
+          ? `series-${group.seriesKey}`
+          : `item-${normalizeTitleKey(rep.title) || rep.id}`
+      )
+        .replace(/[^a-z0-9]+/gi, '-')
+        .replace(/^-|-$/g, '')
+        .toLowerCase();
+
+      let downloadedCache = false;
+      const cachePosterPath = cacheSlug ? path.join(POSTER_CACHE_DIR, `${cacheSlug}.jpg`) : '';
+      if (meta.posterUrl && cachePosterPath) {
+        if (force || customQuery || !fs.existsSync(cachePosterPath) || fs.statSync(cachePosterPath).size <= 512) {
+          downloadedCache = await downloadPosterToFile(meta.posterUrl, cachePosterPath);
+        } else {
+          downloadedCache = true;
+        }
+      }
+
+      for (const item of group.items) {
+        store[item.id] = meta;
+        const key = normalizeTitleKey(item.title);
+        if (key) store[key] = meta;
+
+        const videoPath = decodeId(item.id);
+        if (!videoPath || !fs.existsSync(videoPath)) continue;
+
+        if (meta.posterUrl && (!group.isSeries || group.items.length === 1)) {
+          const videoBase = path.basename(videoPath, path.extname(videoPath));
+          const posterDest = path.join(path.dirname(videoPath), `${videoBase}.jpg`);
+          if (force || customQuery || !fs.existsSync(posterDest)) {
+            if (downloadedCache && cachePosterPath && fs.existsSync(cachePosterPath)) {
+              try {
+                fs.copyFileSync(cachePosterPath, posterDest);
+              } catch {
+                await downloadPosterToFile(meta.posterUrl, posterDest);
+              }
+            } else {
+              await downloadPosterToFile(meta.posterUrl, posterDest);
+            }
+          }
+          try {
+            const sidecarMetaPath = path.join(path.dirname(videoPath), `${videoBase}.cinenas.json`);
+            fs.writeFileSync(sidecarMetaPath, JSON.stringify(meta, null, 2), 'utf8');
+          } catch {
+            // ignore sidecar write errors
+          }
+        }
+      }
+
+      updated += group.items.length;
     }
 
     if (updated > 0) {
@@ -2430,6 +2895,7 @@ async function startServer() {
     outputSubId: string;
     outputPath: string;
     status: 'queued' | 'probing' | 'generating' | 'done' | 'error' | 'cancelled';
+    stage?: string;
     progress: number;
     chunksDone: number;
     totalChunks: number;
@@ -2456,6 +2922,7 @@ async function startServer() {
       outputFilename: job.outputFilename,
       outputSubId: job.outputSubId,
       status: job.status,
+      stage: job.stage,
       progress: job.progress,
       chunksDone: job.chunksDone,
       totalChunks: job.totalChunks,
@@ -2635,6 +3102,13 @@ async function startServer() {
     }
   }
 
+  function parseWhisperTimestampSec(raw: string | undefined): number | null {
+    if (!raw) return null;
+    const m = raw.trim().match(/^(\d+):(\d{2}):(\d{2})[,.](\d{1,3})$/);
+    if (!m) return null;
+    return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4].padEnd(3, '0')) / 1000;
+  }
+
   async function transcribeAudioChunkWithWhisper(
     wavPath: string,
     clipDurationSec: number,
@@ -2642,16 +3116,57 @@ async function startServer() {
     targetLang: 'ro' | 'en',
     whisperBin: string,
     modelPath: string,
-  ): Promise<GeneratedCue[]> {
+    sourceLangHint?: string,
+    onProgress?: (pct: number) => void,
+    onStage?: (stageText: string) => void,
+  ): Promise<{ cues: GeneratedCue[]; detectedLang?: string }> {
     const jsonPath = `${wavPath}.json`;
+    const whisperDir = path.dirname(whisperBin);
+    const buildDir = path.resolve(whisperDir, '..');
+    const extraLibDirs = [
+      whisperDir,
+      path.join(buildDir, 'src'),
+      path.join(buildDir, 'ggml', 'src'),
+    ].filter((d) => fs.existsSync(d));
+    const ldLibraryPath = [...extraLibDirs, process.env.LD_LIBRARY_PATH].filter(Boolean).join(':');
+    const langArg = sourceLangHint && /^[a-z]{2}$/i.test(sourceLangHint) ? sourceLangHint : 'auto';
+
     try {
       await new Promise<void>((resolve, reject) => {
-        const args = ['-m', modelPath, '-f', wavPath, '-l', 'auto', '-t', '2', '-oj'];
-        const child = spawn(whisperBin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+        const args = [
+          '-m',
+          modelPath,
+          '-f',
+          wavPath,
+          '-l',
+          langArg,
+          '-t',
+          '2',
+          '-bs',
+          '1',
+          '-bo',
+          '1',
+          '-pp',
+          '-oj',
+          '-of',
+          wavPath,
+        ];
+        const child = spawn(whisperBin, args, {
+          stdio: ['ignore', 'ignore', 'pipe'],
+          env: {
+            ...process.env,
+            ...(ldLibraryPath ? { LD_LIBRARY_PATH: ldLibraryPath } : {}),
+          },
+        });
         activeSubGenChild = child;
         let stderrTail = '';
         child.stderr?.on('data', (chunk: Buffer) => {
-          stderrTail = (stderrTail + chunk.toString('utf8')).slice(-800);
+          const text = chunk.toString('utf8');
+          stderrTail = (stderrTail + text).slice(-1000);
+          const mProg = text.match(/progress\s*=\s*(\d{1,3})%/i);
+          if (mProg && onProgress) {
+            onProgress(Math.min(99, Math.max(0, Number(mProg[1]))));
+          }
         });
         child.on('error', (err) => reject(err));
         child.on('close', (code, signal) => {
@@ -2676,11 +3191,12 @@ async function startServer() {
         result?: { language?: string };
         transcription?: Array<{
           offsets?: { from?: number; to?: number };
+          timestamps?: { from?: string; to?: string };
           text?: string;
         }>;
       };
 
-      const detectedLang = (parsed.result?.language || '').toLowerCase();
+      const detectedLang = (parsed.result?.language || '').toLowerCase().trim();
       const rawSegments = Array.isArray(parsed.transcription) ? parsed.transcription : [];
       const validRows: Array<{ start: number; end: number; text: string }> = [];
 
@@ -2692,24 +3208,40 @@ async function startServer() {
         if (/^(\[.*\]|\(.*\)|♪+|thanks for watching\.?|subtitles by.*)$/i.test(text)) {
           continue;
         }
-        const relStart = Math.max(0, Math.min(clipDurationSec - 0.2, Number(seg.offsets?.from || 0) / 1000));
-        const rawEnd = Number(seg.offsets?.to || (relStart + 2) * 1000) / 1000;
+        const fromMs = seg.offsets?.from;
+        const toMs = seg.offsets?.to;
+        const rawStart =
+          typeof fromMs === 'number'
+            ? fromMs / 1000
+            : (parseWhisperTimestampSec(seg.timestamps?.from) ?? 0);
+        const relStart = Math.max(0, Math.min(clipDurationSec - 0.2, rawStart));
+        const rawEnd =
+          typeof toMs === 'number'
+            ? toMs / 1000
+            : (parseWhisperTimestampSec(seg.timestamps?.to) ?? relStart + 2);
         const relEnd = Math.max(relStart + 0.5, Math.min(clipDurationSec, rawEnd));
         if (!Number.isFinite(relStart) || !Number.isFinite(relEnd)) continue;
         validRows.push({ start: offsetSec + relStart, end: offsetSec + relEnd, text });
       }
 
-      const needsTranslate =
-        validRows.length > 0 && (!detectedLang || detectedLang !== targetLang);
+      const isSameLang =
+        detectedLang === targetLang ||
+        (targetLang === 'ro' && detectedLang.startsWith('rom')) ||
+        (targetLang === 'en' && detectedLang.startsWith('eng'));
+      const needsTranslate = validRows.length > 0 && (!detectedLang || !isSameLang);
 
       if (!needsTranslate) {
-        return validRows.map((r) => ({
-          startSec: r.start,
-          endSec: r.end,
-          text: targetLang === 'ro' ? normalizeRomanianCedillas(r.text) : r.text,
-        }));
+        return {
+          detectedLang: detectedLang || undefined,
+          cues: validRows.map((r) => ({
+            startSec: r.start,
+            endSec: r.end,
+            text: targetLang === 'ro' ? normalizeRomanianCedillas(r.text) : r.text,
+          })),
+        };
       }
 
+      onStage?.('Traducere replici în română...');
       const translatedCues: GeneratedCue[] = [];
       for (let i = 0; i < validRows.length; i += 4) {
         const batch = validRows.slice(i, i + 4);
@@ -2724,7 +3256,10 @@ async function startServer() {
           });
         });
       }
-      return translatedCues;
+      return {
+        detectedLang: detectedLang || undefined,
+        cues: translatedCues,
+      };
     } finally {
       try {
         if (fs.existsSync(jsonPath)) fs.unlinkSync(jsonPath);
@@ -2741,6 +3276,7 @@ async function startServer() {
 
     activeSubGenJob = job;
     job.status = 'probing';
+    job.stage = 'Analizare fișier video...';
     job.startedAt = Date.now();
     const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
     const whisperLocal = hasGemini ? null : resolveWhisperLocal();
@@ -2766,7 +3302,7 @@ async function startServer() {
         throw new Error('Nu am putut determina durata fișierului video.');
       }
 
-      const CHUNK_SEC = hasGemini ? 120 : 60;
+      const CHUNK_SEC = hasGemini ? 120 : 20;
       const totalChunks = Math.max(1, Math.ceil(probe.durationSec / CHUNK_SEC));
       job.totalChunks = totalChunks;
       job.status = 'generating';
@@ -2780,6 +3316,7 @@ async function startServer() {
       for (let i = 0; i < startChunk; i++) chunkOrder.push(i);
 
       const allCues: GeneratedCue[] = [];
+      let detectedSourceLang: string | undefined;
 
       for (const chunkIdx of chunkOrder) {
         if (job.cancelRequested) {
@@ -2788,13 +3325,16 @@ async function startServer() {
         const offsetSec = chunkIdx * CHUNK_SEC;
         const remainingSec = Math.max(1, probe.durationSec - offsetSec);
         const clipSec = Math.min(CHUNK_SEC, remainingSec);
+        const chunkNo = job.chunksDone + 1;
 
         let chunkCues: GeneratedCue[] = [];
         if (hasGemini) {
+          job.stage = `Extragere sunet calup ${chunkNo}/${totalChunks}...`;
           await extractAudioChunkMp3(job.videoPath, offsetSec, clipSec, tempChunkPath);
           if (job.cancelRequested) {
             throw new Error('Generare subtitrare oprită de utilizator');
           }
+          job.stage = `Transcriere AI calup ${chunkNo}/${totalChunks}...`;
           const mp3Buf = fs.readFileSync(tempChunkPath);
           chunkCues = await transcribeAudioChunkWithGemini(
             mp3Buf.toString('base64'),
@@ -2804,18 +3344,33 @@ async function startServer() {
             job.lang,
           );
         } else if (whisperLocal) {
+          job.stage = `Extragere sunet calup ${chunkNo}/${totalChunks}...`;
           await extractAudioChunkWav(job.videoPath, offsetSec, clipSec, tempChunkPath);
           if (job.cancelRequested) {
             throw new Error('Generare subtitrare oprită de utilizator');
           }
-          chunkCues = await transcribeAudioChunkWithWhisper(
+          job.stage = `Transcriere Whisper calup ${chunkNo}/${totalChunks}...`;
+          const res = await transcribeAudioChunkWithWhisper(
             tempChunkPath,
             clipSec,
             offsetSec,
             job.lang,
             whisperLocal.bin,
             whisperLocal.model,
+            detectedSourceLang,
+            (subPct) => {
+              job.stage = `Transcriere Whisper calup ${chunkNo}/${totalChunks} (${subPct}%)`;
+              const interp = ((job.chunksDone + subPct / 100) / totalChunks) * 100;
+              job.progress = Math.min(99, Math.max(job.progress, Math.round(interp)));
+            },
+            (txt) => {
+              job.stage = txt;
+            },
           );
+          chunkCues = res.cues;
+          if (!detectedSourceLang && res.detectedLang && /^[a-z]{2}$/i.test(res.detectedLang)) {
+            detectedSourceLang = res.detectedLang;
+          }
         }
 
         if (chunkCues.length > 0) {
@@ -2840,6 +3395,7 @@ async function startServer() {
       }
       job.progress = 100;
       job.status = 'done';
+      job.stage = 'Finalizat';
       job.finishedAt = Date.now();
       recordSubGenHistory(job);
     } catch (err) {

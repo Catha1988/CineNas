@@ -556,6 +556,11 @@ export function SubtitlesView({
                         style={{ width: `${Math.max(4, activeJob.progress)}%` }}
                       />
                     </div>
+                    {activeJob.stage && (
+                      <p className="text-xs font-medium text-amber-300">
+                        {activeJob.stage}
+                      </p>
+                    )}
                     <p className="font-mono-tabular text-[11px] text-slate-400">
                       Calup {activeJob.chunksDone}/{activeJob.totalChunks || '?'} ·{' '}
                       {activeJob.cuesCount} replici · {activeJob.outputFilename}

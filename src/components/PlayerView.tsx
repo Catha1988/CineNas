@@ -1005,6 +1005,11 @@ export function PlayerView({
                           style={{ width: `${Math.max(4, activeSubGenForItem.progress)}%` }}
                         />
                       </div>
+                      {activeSubGenForItem.stage && (
+                        <p className="text-xs font-medium text-amber-300">
+                          {activeSubGenForItem.stage}
+                        </p>
+                      )}
                       <p className="font-mono-tabular text-[11px] text-slate-400">
                         Calup {activeSubGenForItem.chunksDone}/{activeSubGenForItem.totalChunks || '?'} ·{' '}
                         {activeSubGenForItem.cuesCount} replici · {activeSubGenForItem.outputFilename}

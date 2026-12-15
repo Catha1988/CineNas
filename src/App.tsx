@@ -114,6 +114,9 @@ export default function App() {
   const [seriesSortMode, setSeriesSortMode] = useState<SeriesSortMode>('episode-asc');
   const [enriching, setEnriching] = useState(false);
   const [enrichMsg, setEnrichMsg] = useState<string | null>(null);
+  const [brokenPosters, setBrokenPosters] = useState<Record<string, boolean>>({});
+  const [seriesCoverInput, setSeriesCoverInput] = useState('');
+  const [showSeriesCoverSearch, setShowSeriesCoverSearch] = useState(false);
   const [torrentSearchQuery, setTorrentSearchQuery] = useState('');
   const [torrentSearchSeq, setTorrentSearchSeq] = useState(0);
 
@@ -318,18 +321,29 @@ export default function App() {
     handleSwitchTab('search');
   };
 
-  const handleEnrichLibrary = async () => {
+  const handleEnrichLibrary = async (opts?: {
+    force?: boolean;
+    videoId?: string;
+    customQuery?: string;
+  }) => {
     setEnriching(true);
     setEnrichMsg(null);
     try {
-      const res = await fetch('/api/library/enrich', { method: 'POST' });
+      const res = await fetch('/api/library/enrich', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(opts || {}),
+      });
       const json = (await res.json()) as { ok?: boolean; updated?: number; items?: MediaItem[] };
       if (res.ok && Array.isArray(json.items)) {
+        setBrokenPosters({});
         setLibrary((prev) => ({ ...prev, items: json.items || prev.items }));
         setEnrichMsg(
           json.updated && json.updated > 0
-            ? `Am actualizat coperțile și genurile pentru ${json.updated} filme.`
-            : 'Toate filmele au deja coperți și genuri.',
+            ? `Am actualizat coperțile și genurile pentru ${json.updated} ${json.updated === 1 ? 'fișier' : 'fișiere'}.`
+            : opts?.customQuery
+              ? `Nu am găsit o copertă potrivită pentru „${opts.customQuery}”.`
+              : 'Toate filmele și serialele au deja coperți și genuri.',
         );
       }
     } finally {
@@ -827,11 +841,16 @@ export default function App() {
           className="relative h-32 w-[86px] shrink-0 overflow-hidden rounded-xl sm:rounded-lg border border-amber-500/25 bg-[#0b0f17] text-left"
           title={`Deschide folderul ${series.title}`}
         >
-          {series.posterUrl ? (
+          {series.posterUrl && !brokenPosters[series.posterUrl] ? (
             <img
               src={series.posterUrl}
               alt={series.title}
               loading="lazy"
+              onError={() =>
+                setBrokenPosters((prev) =>
+                  series.posterUrl ? { ...prev, [series.posterUrl]: true } : prev,
+                )
+              }
               className="h-full w-full object-cover"
             />
           ) : (
@@ -933,11 +952,16 @@ export default function App() {
         key={item.id}
         className="flex gap-3.5 sm:gap-4 rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-3.5 sm:p-4 transition-colors hover:border-white/20"
       >
-        {item.posterUrl ? (
+        {item.posterUrl && !brokenPosters[item.posterUrl] ? (
           <img
             src={item.posterUrl}
             alt={item.title}
             loading="lazy"
+            onError={() =>
+              setBrokenPosters((prev) =>
+                item.posterUrl ? { ...prev, [item.posterUrl]: true } : prev,
+              )
+            }
             className="h-32 w-[86px] shrink-0 rounded-xl sm:rounded-lg border border-white/10 object-cover bg-[#0b0f17]"
           />
         ) : (
@@ -1299,23 +1323,74 @@ export default function App() {
                       Înapoi la bibliotecă
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() => handlePlayItem(activeSeries.resumeEpisode.item)}
-                      className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
-                    >
-                      <Play className="h-3.5 w-3.5 fill-current" />
-                      {activeSeries.resumePercent > 2 && activeSeries.resumePercent < 98
-                        ? `Continuă ${activeSeries.resumeEpisode.episodeCode} (${activeSeries.resumePercent}%)`
-                        : `Redă ${activeSeries.resumeEpisode.episodeCode}`}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={enriching}
+                        onClick={() => {
+                          setSeriesCoverInput(activeSeries.title);
+                          setShowSeriesCoverSearch((v) => !v);
+                        }}
+                        className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/15 disabled:opacity-50"
+                      >
+                        <ImagePlus className="h-3.5 w-3.5" />
+                        Caută copertă
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handlePlayItem(activeSeries.resumeEpisode.item)}
+                        className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+                      >
+                        <Play className="h-3.5 w-3.5 fill-current" />
+                        {activeSeries.resumePercent > 2 && activeSeries.resumePercent < 98
+                          ? `Continuă ${activeSeries.resumeEpisode.episodeCode} (${activeSeries.resumePercent}%)`
+                          : `Redă ${activeSeries.resumeEpisode.episodeCode}`}
+                      </button>
+                    </div>
                   </div>
 
+                  {showSeriesCoverSearch && (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const q = seriesCoverInput.trim();
+                        if (!q || !activeSeries.episodes[0]) return;
+                        void handleEnrichLibrary({
+                          force: true,
+                          videoId: activeSeries.episodes[0].item.id,
+                          customQuery: q,
+                        });
+                      }}
+                      className="flex flex-col gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] p-3 sm:flex-row sm:items-center"
+                    >
+                      <input
+                        type="text"
+                        value={seriesCoverInput}
+                        onChange={(e) => setSeriesCoverInput(e.target.value)}
+                        placeholder="Nume serial pentru copertă (ex. Captain Planet)"
+                        className="min-h-[38px] flex-1 rounded-lg border border-white/10 bg-[#121824] px-3 py-1.5 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={enriching || !seriesCoverInput.trim()}
+                        className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <Search className="h-3.5 w-3.5" />
+                        {enriching ? 'Se caută...' : 'Aplică copertă'}
+                      </button>
+                    </form>
+                  )}
+
                   <div className="flex gap-4">
-                    {activeSeries.posterUrl ? (
+                    {activeSeries.posterUrl && !brokenPosters[activeSeries.posterUrl] ? (
                       <img
                         src={activeSeries.posterUrl}
                         alt={activeSeries.title}
+                        onError={() =>
+                          setBrokenPosters((prev) =>
+                            activeSeries.posterUrl ? { ...prev, [activeSeries.posterUrl]: true } : prev,
+                          )
+                        }
                         className="h-28 w-20 shrink-0 rounded-xl sm:rounded-lg border border-white/10 object-cover bg-[#0b0f17]"
                       />
                     ) : (

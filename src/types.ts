@@ -149,6 +149,7 @@ export interface SubtitleGenJob {
   outputFilename: string;
   outputSubId: string;
   status: 'queued' | 'probing' | 'generating' | 'done' | 'error' | 'cancelled';
+  stage?: string;
   progress: number;
   chunksDone: number;
   totalChunks: number;
