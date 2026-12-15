@@ -280,7 +280,7 @@ systemctl enable --now cinenas
                 type="button"
                 disabled={updatingGit}
                 onClick={handleGitUpdate}
-                className="inline-flex min-h-[40px] items-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60 whitespace-nowrap"
+                className="inline-flex min-h-[44px] sm:min-h-[38px] w-full sm:w-auto items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60 whitespace-nowrap"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${updatingGit ? 'animate-spin' : ''}`} />
                 {updatingGit ? 'Se actualizează...' : 'Actualizează din GitHub'}
@@ -318,7 +318,7 @@ systemctl enable --now cinenas
             <button
               type="button"
               onClick={handleCopyScript}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap"
+              className="inline-flex min-h-[44px] sm:min-h-[38px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap"
             >
               {copiedBlock ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
               {copiedBlock ? 'Copiat' : 'Copiază'}
@@ -327,7 +327,7 @@ systemctl enable --now cinenas
           <p className="mt-2 text-xs sm:text-sm text-slate-400">
             Descarcă proiectul (Export → Download), urcă-l în <code className="text-slate-200">/opt/cinenas</code> și rulează comenzile de mai jos pentru serviciul systemd pe portul 8080.
           </p>
-          <pre className="font-mono-tabular mt-4 overflow-x-auto rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] p-4 text-xs leading-relaxed text-slate-300">
+          <pre className="font-mono-tabular mt-4 max-w-full overflow-x-auto rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] p-3.5 sm:p-4 text-[11px] sm:text-xs leading-relaxed text-slate-300">
             {nasDeployCommands}
           </pre>
         </div>

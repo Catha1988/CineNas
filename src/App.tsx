@@ -824,7 +824,7 @@ export default function App() {
         className="flex flex-col justify-between gap-3 rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-3.5 sm:p-4 transition-colors hover:border-white/20"
       >
         <div className="space-y-1.5">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
             <span className="font-mono-tabular text-xs font-semibold text-amber-400">
               {ep.episodeCode}
             </span>
@@ -848,11 +848,11 @@ export default function App() {
           )}
         </div>
 
-        <div className="flex items-center gap-2 border-t border-white/5 pt-2.5">
+        <div className="flex flex-wrap items-center gap-2 border-t border-white/5 pt-2.5">
           <button
             type="button"
             onClick={() => handlePlayItem(item)}
-            className="inline-flex min-h-[42px] sm:min-h-[34px] flex-1 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3 py-2 sm:py-1.5 text-xs font-semibold text-slate-950 transition-colors active:scale-[0.98] hover:bg-amber-400"
+            className="inline-flex min-h-[44px] sm:min-h-[34px] min-w-[112px] flex-1 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3 py-2 sm:py-1.5 text-xs font-semibold text-slate-950 transition-colors active:scale-[0.98] hover:bg-amber-400 whitespace-nowrap"
           >
             <Play className="h-3.5 w-3.5 fill-current" />
             {pct > 2 && pct < 98 ? `Continuă (${pct}%)` : 'Redă'}
@@ -867,7 +867,7 @@ export default function App() {
                 disabled={Boolean(activeForItem || queuedForItem)}
                 onClick={() => void handleStartConvert(item.id)}
                 title="Convertește în MP4 compatibil cu telefon, browser și Smart TV"
-                className="inline-flex min-h-[42px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#0b0f17] px-2.5 py-2 sm:py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/15 disabled:opacity-70 whitespace-nowrap"
+                className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#0b0f17] px-3 sm:px-2.5 py-2 sm:py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/15 disabled:opacity-70 whitespace-nowrap"
               >
                 <FileVideo className="h-3.5 w-3.5" />
                 {activeForItem
@@ -882,7 +882,7 @@ export default function App() {
             type="button"
             onClick={() => handleOpenItemSubtitles(item)}
             aria-label={`Subtitrări pentru ${ep.episodeCode}`}
-            className="inline-flex min-h-[42px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/5"
+            className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/5"
           >
             <Subtitles className="h-3.5 w-3.5 text-amber-400" />
             Sub
@@ -895,7 +895,7 @@ export default function App() {
             }}
             aria-label={`Șterge ${ep.episodeCode}`}
             title="Șterge episodul de pe NAS"
-            className="inline-flex min-h-[42px] min-w-[42px] sm:min-h-[34px] sm:min-w-[34px] items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] text-slate-400 transition-colors hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-300 shrink-0"
+            className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[34px] sm:min-w-[34px] items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] text-slate-400 transition-colors hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-300 shrink-0"
           >
             <Trash2 className="h-3.5 w-3.5" />
           </button>
@@ -915,12 +915,12 @@ export default function App() {
     return (
       <article
         key={series.key}
-        className="flex gap-3.5 sm:gap-4 rounded-2xl sm:rounded-xl border border-amber-500/25 bg-[#121824] p-3.5 sm:p-4 transition-colors hover:border-amber-500/50"
+        className="flex gap-3 sm:gap-4 rounded-2xl sm:rounded-xl border border-amber-500/25 bg-[#121824] p-3.5 sm:p-4 transition-colors hover:border-amber-500/50"
       >
         <button
           type="button"
           onClick={handleOpenFolder}
-          className="relative h-32 w-[86px] shrink-0 overflow-hidden rounded-xl sm:rounded-lg border border-amber-500/25 bg-[#0b0f17] text-left"
+          className="relative h-[116px] w-[78px] sm:h-32 sm:w-[86px] shrink-0 overflow-hidden rounded-xl sm:rounded-lg border border-amber-500/25 bg-[#0b0f17] text-left"
           title={`Deschide folderul ${series.title}`}
         >
           {series.posterUrl && !brokenPosters[series.posterUrl] ? (
@@ -995,11 +995,11 @@ export default function App() {
             )}
           </div>
 
-          <div className="mt-3 flex items-center gap-2 border-t border-white/5 pt-2">
+          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/5 pt-2.5">
             <button
               type="button"
               onClick={handleOpenFolder}
-              className="inline-flex min-h-[42px] sm:min-h-[34px] flex-1 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3 py-2 sm:py-1.5 text-xs font-semibold text-slate-950 transition-colors active:scale-[0.98] hover:bg-amber-400 whitespace-nowrap"
+              className="inline-flex min-h-[44px] sm:min-h-[34px] min-w-[116px] flex-1 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3 py-2 sm:py-1.5 text-xs font-semibold text-slate-950 transition-colors active:scale-[0.98] hover:bg-amber-400 whitespace-nowrap"
             >
               <FolderOpen className="h-3.5 w-3.5" />
               Deschide ({series.episodes.length})
@@ -1008,7 +1008,7 @@ export default function App() {
               type="button"
               onClick={() => handlePlayItem(series.resumeEpisode.item)}
               title={`Redă ${series.resumeEpisode.episodeCode}`}
-              className="inline-flex min-h-[42px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/5 whitespace-nowrap"
+              className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/5 whitespace-nowrap"
             >
               <Play className="h-3.5 w-3.5 fill-current text-amber-400" />
               {series.resumePercent > 2 && series.resumePercent < 98
@@ -1032,7 +1032,7 @@ export default function App() {
     return (
       <article
         key={item.id}
-        className="flex gap-3.5 sm:gap-4 rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-3.5 sm:p-4 transition-colors hover:border-white/20"
+        className="flex gap-3 sm:gap-4 rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-3.5 sm:p-4 transition-colors hover:border-white/20"
       >
         {item.posterUrl && !brokenPosters[item.posterUrl] ? (
           <img
@@ -1044,10 +1044,10 @@ export default function App() {
                 item.posterUrl ? { ...prev, [item.posterUrl]: true } : prev,
               )
             }
-            className="h-32 w-[86px] shrink-0 rounded-xl sm:rounded-lg border border-white/10 object-cover bg-[#0b0f17]"
+            className="h-[116px] w-[78px] sm:h-32 sm:w-[86px] shrink-0 rounded-xl sm:rounded-lg border border-white/10 object-cover bg-[#0b0f17]"
           />
         ) : (
-          <div className="flex h-32 w-[86px] shrink-0 items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] text-slate-600">
+          <div className="flex h-[116px] w-[78px] sm:h-32 sm:w-[86px] shrink-0 items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] text-slate-600">
             <Film className="h-7 w-7" />
           </div>
         )}
@@ -1093,11 +1093,11 @@ export default function App() {
             )}
           </div>
 
-          <div className="mt-3 flex items-center gap-2 pt-2 border-t border-white/5">
+          <div className="mt-3 flex flex-wrap items-center gap-2 pt-2.5 border-t border-white/5">
             <button
               type="button"
               onClick={() => handlePlayItem(item)}
-              className="inline-flex min-h-[42px] sm:min-h-[34px] flex-1 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3 py-2 sm:py-1.5 text-xs font-semibold text-slate-950 transition-colors active:scale-[0.98] hover:bg-amber-400"
+              className="inline-flex min-h-[44px] sm:min-h-[34px] min-w-[112px] flex-1 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3 py-2 sm:py-1.5 text-xs font-semibold text-slate-950 transition-colors active:scale-[0.98] hover:bg-amber-400 whitespace-nowrap"
             >
               <Play className="h-3.5 w-3.5 fill-current" />
               {pct > 2 && pct < 98 ? `Continuă (${pct}%)` : 'Redă'}
@@ -1112,7 +1112,7 @@ export default function App() {
                   disabled={Boolean(activeForItem || queuedForItem)}
                   onClick={() => void handleStartConvert(item.id)}
                   title="Convertește în MP4 compatibil cu telefon, browser și Smart TV"
-                  className="inline-flex min-h-[42px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#0b0f17] px-2.5 py-2 sm:py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/15 disabled:opacity-70 whitespace-nowrap"
+                  className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#0b0f17] px-3 sm:px-2.5 py-2 sm:py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/15 disabled:opacity-70 whitespace-nowrap"
                 >
                   <FileVideo className="h-3.5 w-3.5" />
                   {activeForItem
@@ -1127,7 +1127,7 @@ export default function App() {
               type="button"
               onClick={() => handleOpenItemSubtitles(item)}
               aria-label={`Subtitrări pentru ${item.title}`}
-              className="inline-flex min-h-[42px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/5"
+              className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/5"
             >
               <Subtitles className="h-3.5 w-3.5 text-amber-400" />
               Sub
@@ -1140,7 +1140,7 @@ export default function App() {
               }}
               aria-label={`Șterge ${item.title}`}
               title="Șterge filmul de pe NAS"
-              className="inline-flex min-h-[42px] min-w-[42px] sm:min-h-[34px] sm:min-w-[34px] items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] text-slate-400 transition-colors hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-300 shrink-0"
+              className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[34px] sm:min-w-[34px] items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] text-slate-400 transition-colors hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-300 shrink-0"
             >
               <Trash2 className="h-3.5 w-3.5" />
             </button>
@@ -1159,12 +1159,12 @@ export default function App() {
     <div className="min-h-screen bg-[#0b0f17] text-slate-100">
       {/* Top Bar: sticky on desktop, natural scroll on mobile so bottom bar uses minimal viewport */}
       <header className="border-b border-white/10 bg-[#0b0f17]/95 backdrop-blur md:sticky md:top-0 md:z-30">
-        <div className="mx-auto flex h-14 sm:h-16 max-w-7xl items-center justify-between gap-4 sm:gap-8 px-4 sm:px-6">
+        <div className="mx-auto flex h-14 sm:h-16 max-w-7xl items-center justify-between gap-3 sm:gap-8 px-4 sm:px-6">
           {/* Brand */}
           <button
             type="button"
             onClick={() => handleSwitchTab('library')}
-            className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0"
+            className="flex min-h-[44px] items-center gap-2.5 text-left whitespace-nowrap shrink-0"
           >
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500 text-slate-950">
               <Film className="h-4 w-4" />
@@ -1201,7 +1201,7 @@ export default function App() {
               type="button"
               onClick={() => handleSwitchTab('settings')}
               aria-label="Setări NAS"
-              className={`md:hidden inline-flex h-10 w-10 items-center justify-center rounded-xl border transition-colors ${
+              className={`md:hidden inline-flex h-11 w-11 items-center justify-center rounded-xl border transition-colors ${
                 activeTab === 'settings'
                   ? 'border-amber-500/40 bg-amber-500/15 text-amber-400'
                   : 'border-white/10 bg-[#121824] text-slate-300 hover:text-white'
@@ -1216,7 +1216,7 @@ export default function App() {
                 setModalErr(null);
                 setShowAddModal(true);
               }}
-              className="inline-flex h-10 sm:h-9 items-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 whitespace-nowrap shrink-0"
+              className="inline-flex h-11 sm:h-9 items-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 text-xs sm:text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 whitespace-nowrap shrink-0"
             >
               <Plus className="h-4 w-4" />
               <span className="hidden sm:inline">Adaugă Torrent</span>
@@ -1226,7 +1226,7 @@ export default function App() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-7xl px-4 pt-5 pb-24 sm:px-6 sm:py-8">
+      <main className="mx-auto max-w-7xl px-4 pt-5 pb-[calc(5.5rem+env(safe-area-inset-bottom))] sm:px-6 sm:pt-8 md:pb-10">
         {activeTab === 'library' && (
           <div className="space-y-5 sm:space-y-6">
             {/* Title + Storage + Refresh */}
@@ -1246,7 +1246,7 @@ export default function App() {
                 {existingStorage.map((st) => (
                   <div
                     key={st.path}
-                    className="flex items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3 py-2 text-xs"
+                    className="flex min-h-[38px] sm:min-h-[34px] items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3 py-1.5 text-xs"
                   >
                     <HardDrive className="h-3.5 w-3.5 text-amber-400 shrink-0" />
                     <span className="font-medium text-slate-200">{st.label}</span>
@@ -1261,7 +1261,7 @@ export default function App() {
                     type="button"
                     disabled={enriching}
                     onClick={() => void handleEnrichLibrary()}
-                    className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-2 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#121824] px-3.5 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/15 disabled:opacity-50 whitespace-nowrap"
+                    className="inline-flex min-h-[44px] sm:min-h-[34px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#121824] px-3.5 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/15 disabled:opacity-50 whitespace-nowrap"
                   >
                     <ImagePlus className="h-3.5 w-3.5" />
                     {enriching ? 'Se caută coperți...' : 'Coperți & Genuri'}
@@ -1270,7 +1270,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => void fetchLibrary()}
-                  className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap"
+                  className="inline-flex min-h-[44px] sm:min-h-[34px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${libraryLoading ? 'animate-spin' : ''}`} />
                   Scanează
@@ -1295,12 +1295,12 @@ export default function App() {
                         Ai {pendingAviCount} {pendingAviCount === 1 ? 'film .avi' : 'filme .avi'} care pot fi convertite în MP4 universal
                       </div>
                       {converterStatus.ffmpegAvailable ? (
-                        <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-400">
+                        <label className="inline-flex min-h-[44px] sm:min-h-0 cursor-pointer items-center gap-2 text-xs text-slate-400 select-none">
                           <input
                             type="checkbox"
                             checked={deleteOriginalAfterConvert}
                             onChange={(e) => setDeleteOriginalAfterConvert(e.target.checked)}
-                            className="h-3.5 w-3.5 rounded border-white/20 bg-[#0b0f17] accent-amber-500"
+                            className="h-4 w-4 rounded border-white/20 bg-[#0b0f17] accent-amber-500 shrink-0"
                           />
                           <span>Șterge automat fișierul .avi original după conversie</span>
                         </label>
@@ -1315,7 +1315,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => void handleConvertAllAvi()}
-                        className="inline-flex min-h-[42px] sm:min-h-[36px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 whitespace-nowrap shrink-0"
+                        className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 whitespace-nowrap shrink-0"
                       >
                         <FileVideo className="h-4 w-4" />
                         Convertește .avi → MP4 ({pendingAviCount})
@@ -1324,7 +1324,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => void fetchConvertStatus()}
-                        className="inline-flex min-h-[42px] sm:min-h-[36px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap shrink-0"
+                        className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap shrink-0"
                       >
                         <RefreshCw className="h-3.5 w-3.5 text-amber-400" />
                         Verifică ffmpeg
@@ -1340,7 +1340,7 @@ export default function App() {
                         <span className="font-semibold text-amber-400">
                           Conversie MP4 ({converterStatus.activeJob.mode === 'remux' ? 'remux rapid' : 'H.264 + AAC'}):
                         </span>{' '}
-                        <span className="font-medium text-slate-100">
+                        <span className="font-medium text-slate-100 break-all">
                           {converterStatus.activeJob.sourceFilename}
                         </span>
                       </div>
@@ -1353,7 +1353,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => void handleCancelConvert(converterStatus.activeJob!.id)}
-                          className="rounded-lg border border-white/10 px-2.5 py-1 text-xs text-slate-300 hover:bg-white/10 hover:text-white"
+                          className="min-h-[40px] sm:min-h-[30px] rounded-xl sm:rounded-lg border border-white/10 px-3 py-1 text-xs text-slate-300 hover:bg-white/10 hover:text-white"
                         >
                           Oprește
                         </button>
@@ -1392,20 +1392,20 @@ export default function App() {
               <div className="space-y-5">
                 {/* Series Folder Header */}
                 <div className="flex flex-col gap-4 rounded-2xl sm:rounded-xl border border-amber-500/25 bg-[#121824] p-4 sm:p-5">
-                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3">
+                  <div className="flex flex-col gap-2.5 border-b border-white/10 pb-3.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
                     <button
                       type="button"
                       onClick={() => {
                         setOpenSeriesKey(null);
                         setSeriesSeasonFilter('ALL');
                       }}
-                      className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/5"
+                      className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center sm:justify-start gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/5"
                     >
                       <ArrowLeft className="h-3.5 w-3.5 text-amber-400" />
                       Înapoi la bibliotecă
                     </button>
 
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
                       <button
                         type="button"
                         onClick={() => {
@@ -1413,7 +1413,7 @@ export default function App() {
                           setShowSeriesSubPanel((v) => !v);
                           setShowSeriesCoverSearch(false);
                         }}
-                        className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/15"
+                        className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/15"
                       >
                         <Subtitles className="h-3.5 w-3.5" />
                         Subtitrări serial
@@ -1426,7 +1426,7 @@ export default function App() {
                           setShowSeriesCoverSearch((v) => !v);
                           setShowSeriesSubPanel(false);
                         }}
-                        className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/15 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/5 disabled:opacity-50"
+                        className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/15 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/5 disabled:opacity-50"
                       >
                         <ImagePlus className="h-3.5 w-3.5 text-amber-400" />
                         Caută copertă
@@ -1434,7 +1434,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => handlePlayItem(activeSeries.resumeEpisode.item)}
-                        className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+                        className="col-span-2 sm:col-span-1 inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
                       >
                         <Play className="h-3.5 w-3.5 fill-current" />
                         {activeSeries.resumePercent > 2 && activeSeries.resumePercent < 98
@@ -1467,13 +1467,13 @@ export default function App() {
                           value={seriesSubSourceInput}
                           onChange={(e) => setSeriesSubSourceInput(e.target.value)}
                           placeholder="Titlu serial sau link SubtitleCat / RegieLive"
-                          className="min-h-[38px] flex-1 rounded-lg border border-white/10 bg-[#121824] px-3 py-1.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                          className="min-h-[44px] sm:min-h-[38px] flex-1 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3 py-1.5 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
                         />
                         {seriesSubActiveJob ? (
                           <button
                             type="button"
                             onClick={() => void handleCancelSeriesSubtitles(seriesSubActiveJob.id)}
-                            className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-red-500/90 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-500 whitespace-nowrap"
+                            className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-red-500/90 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-500 whitespace-nowrap"
                           >
                             <Square className="h-3.5 w-3.5 fill-current" />
                             Oprește ({seriesSubActiveJob.processedEpisodes}/{seriesSubActiveJob.totalEpisodes || '?'})
@@ -1481,7 +1481,7 @@ export default function App() {
                         ) : (
                           <button
                             type="submit"
-                            className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 whitespace-nowrap"
+                            className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 whitespace-nowrap"
                           >
                             <Download className="h-3.5 w-3.5" />
                             Descarcă & Tradu RO
@@ -1544,12 +1544,12 @@ export default function App() {
                         value={seriesCoverInput}
                         onChange={(e) => setSeriesCoverInput(e.target.value)}
                         placeholder="Nume serial pentru copertă (ex. Captain Planet)"
-                        className="min-h-[38px] flex-1 rounded-lg border border-white/10 bg-[#121824] px-3 py-1.5 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                        className="min-h-[44px] sm:min-h-[38px] flex-1 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3 py-1.5 text-base sm:text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
                       />
                       <button
                         type="submit"
                         disabled={enriching || !seriesCoverInput.trim()}
-                        className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap"
+                        className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap"
                       >
                         <Search className="h-3.5 w-3.5" />
                         {enriching ? 'Se caută...' : 'Aplică copertă'}
@@ -1557,7 +1557,7 @@ export default function App() {
                     </form>
                   )}
 
-                  <div className="flex gap-4">
+                  <div className="flex gap-3.5 sm:gap-4">
                     {activeSeries.posterUrl && !brokenPosters[activeSeries.posterUrl] ? (
                       <img
                         src={activeSeries.posterUrl}
@@ -1598,11 +1598,11 @@ export default function App() {
 
                 {/* Season tabs + Episode search & sort */}
                 <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-                  <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5 md:flex-wrap md:overflow-visible">
+                  <div className="-mx-4 px-4 sm:mx-0 sm:px-0 flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5 md:flex-wrap md:overflow-visible">
                     <button
                       type="button"
                       onClick={() => setSeriesSeasonFilter('ALL')}
-                      className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                      className={`min-h-[40px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
                         seriesSeasonFilter === 'ALL'
                           ? 'bg-amber-500 text-slate-950 font-semibold'
                           : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
@@ -1617,7 +1617,7 @@ export default function App() {
                           key={seasonNum}
                           type="button"
                           onClick={() => setSeriesSeasonFilter(seasonNum)}
-                          className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                          className={`min-h-[40px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
                             seriesSeasonFilter === seasonNum
                               ? 'bg-amber-500 text-slate-950 font-semibold'
                               : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
@@ -1630,14 +1630,14 @@ export default function App() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    <div className="relative flex-1 min-w-[180px] sm:w-56 sm:flex-none">
+                    <div className="relative flex-1 min-w-[160px] sm:w-56 sm:flex-none">
                       <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
                       <input
                         type="text"
                         value={searchQuery}
                         onChange={(e) => setSearchQuery(e.target.value)}
                         placeholder="Caută episod..."
-                        className="min-h-[40px] sm:min-h-[34px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] py-1.5 pl-9 pr-8 text-base sm:text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                        className="min-h-[44px] sm:min-h-[34px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] py-1.5 pl-9 pr-8 text-base sm:text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
                       />
                       {searchQuery && (
                         <button
@@ -1657,7 +1657,7 @@ export default function App() {
                         aria-label="Așezare episoade"
                         value={seriesSortMode}
                         onChange={(e) => setSeriesSortMode(e.target.value as SeriesSortMode)}
-                        className="min-h-[40px] sm:min-h-[34px] rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] pl-8 pr-3 py-1.5 text-base sm:text-xs font-medium text-slate-200 focus:border-amber-500 focus:outline-none"
+                        className="min-h-[44px] sm:min-h-[34px] rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] pl-8 pr-3 py-1.5 text-base sm:text-xs font-medium text-slate-200 focus:border-amber-500 focus:outline-none"
                       >
                         <option value="episode-asc">Episod: 1 → N</option>
                         <option value="episode-desc">Episod: N → 1</option>
@@ -1742,14 +1742,14 @@ export default function App() {
                       </button>
                     </form>
 
-                    <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5 md:flex-wrap md:overflow-visible">
+                    <div className="flex flex-wrap items-center gap-2">
                       {library.items.length > 0 && (
                         <>
                           {/* Type filter: Toate / Filme / Seriale */}
                           <button
                             type="button"
                             onClick={() => setTypeFilter('ALL')}
-                            className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                            className={`min-h-[42px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
                               typeFilter === 'ALL'
                                 ? 'bg-amber-500 text-slate-950 font-semibold'
                                 : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
@@ -1760,7 +1760,7 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => setTypeFilter(typeFilter === 'MOVIES' ? 'ALL' : 'MOVIES')}
-                            className={`inline-flex min-h-[38px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                            className={`inline-flex min-h-[42px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
                               typeFilter === 'MOVIES'
                                 ? 'bg-amber-500 text-slate-950 font-semibold'
                                 : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
@@ -1773,7 +1773,7 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => setTypeFilter(typeFilter === 'SERIES' ? 'ALL' : 'SERIES')}
-                              className={`inline-flex min-h-[38px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                              className={`inline-flex min-h-[42px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
                                 typeFilter === 'SERIES'
                                   ? 'bg-amber-500 text-slate-950 font-semibold'
                                   : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
@@ -1791,7 +1791,7 @@ export default function App() {
                               aria-label="Așezare bibliotecă"
                               value={sortMode}
                               onChange={(e) => setSortMode(e.target.value as LibrarySortMode)}
-                              className="min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] pl-8 pr-3 py-1.5 text-base sm:text-xs font-medium text-slate-200 focus:border-amber-500 focus:outline-none"
+                              className="min-h-[42px] sm:min-h-[34px] rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] pl-8 pr-3 py-1.5 text-base sm:text-xs font-medium text-slate-200 focus:border-amber-500 focus:outline-none"
                             >
                               <option value="name-asc">Nume: A → Z</option>
                               <option value="name-desc">Nume: Z → A</option>
@@ -1805,7 +1805,7 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => setGroupByGenre((v) => !v)}
-                              className={`inline-flex min-h-[38px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              className={`inline-flex min-h-[42px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                                 groupByGenre
                                   ? 'bg-white/10 text-amber-300'
                                   : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
@@ -1823,7 +1823,7 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => setFolderFilter('ALL')}
-                            className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                            className={`min-h-[42px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                               folderFilter === 'ALL'
                                 ? 'bg-amber-500 text-slate-950'
                                 : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
@@ -1836,7 +1836,7 @@ export default function App() {
                               key={folder}
                               type="button"
                               onClick={() => setFolderFilter(folder)}
-                              className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              className={`min-h-[42px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                                 folderFilter === folder
                                   ? 'bg-amber-500 text-slate-950'
                                   : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
@@ -1851,11 +1851,11 @@ export default function App() {
                   </div>
 
                   {(availableGenres.length > 0 || noGenreCount > 0) && (
-                    <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1 md:flex-wrap md:overflow-visible">
+                    <div className="-mx-4 px-4 sm:mx-0 sm:px-0 flex items-center gap-2 overflow-x-auto no-scrollbar pb-1 md:flex-wrap md:overflow-visible">
                       <button
                         type="button"
                         onClick={() => setGenreFilter('ALL')}
-                        className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                        className={`min-h-[40px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
                           genreFilter === 'ALL'
                             ? 'bg-amber-500 text-slate-950 font-semibold'
                             : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
@@ -1869,7 +1869,7 @@ export default function App() {
                           type="button"
                           onClick={() => setGenreFilter(genreFilter === genre ? 'ALL' : genre)}
                           aria-pressed={genreFilter === genre}
-                          className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                          className={`min-h-[40px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
                             genreFilter === genre
                               ? 'bg-amber-500 text-slate-950 font-semibold'
                               : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
@@ -1883,7 +1883,7 @@ export default function App() {
                           type="button"
                           onClick={() => setGenreFilter(genreFilter === 'NONE' ? 'ALL' : 'NONE')}
                           aria-pressed={genreFilter === 'NONE'}
-                          className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                          className={`min-h-[40px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
                             genreFilter === 'NONE'
                               ? 'bg-amber-500 text-slate-950 font-semibold'
                               : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
@@ -2139,7 +2139,7 @@ export default function App() {
         aria-label="Navigare principală mobil"
         className="fixed bottom-0 left-0 right-0 z-40 border-t border-white/10 bg-[#0b0f17]/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)] md:hidden"
       >
-        <div className="grid h-16 grid-cols-5 items-center">
+        <div className="grid h-[60px] grid-cols-5 items-center">
           {MOBILE_TABS.map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
@@ -2172,7 +2172,7 @@ export default function App() {
       {/* Add Torrent Modal / Mobile Bottom Sheet */}
       {showAddModal && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4">
-          <div className="w-full max-w-lg rounded-t-3xl border border-white/10 bg-[#121824] p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl sm:rounded-xl sm:p-6">
+          <div className="max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-t-3xl border border-white/10 bg-[#121824] p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl sm:rounded-xl sm:p-6">
             <div className="mx-auto mb-3 h-1.5 w-10 rounded-full bg-white/15 sm:hidden" />
 
             <div className="flex items-center justify-between border-b border-white/10 pb-3.5 sm:pb-4">
@@ -2255,7 +2255,7 @@ export default function App() {
       {/* Delete Movie Confirmation Modal / Mobile Bottom Sheet */}
       {deleteTarget && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4">
-          <div className="w-full max-w-md rounded-t-3xl border border-white/10 bg-[#121824] p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl sm:rounded-xl sm:p-6">
+          <div className="max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-t-3xl border border-white/10 bg-[#121824] p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl sm:rounded-xl sm:p-6">
             <div className="mx-auto mb-3 h-1.5 w-10 rounded-full bg-white/15 sm:hidden" />
 
             <div className="flex items-center justify-between border-b border-white/10 pb-3.5">

@@ -552,13 +552,13 @@ export function PlayerView({
           <button
             type="button"
             onClick={onBackToLibrary}
-            className="inline-flex min-h-[42px] sm:min-h-[36px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap shrink-0"
+            className="inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap shrink-0"
           >
             <ArrowLeft className="h-4 w-4" />
             Înapoi
           </button>
           <div className="min-w-0">
-            <h1 className="font-display truncate text-lg sm:text-xl font-semibold text-slate-100">
+            <h1 className="font-display truncate text-base sm:text-xl font-semibold text-slate-100">
               {item ? item.title : localVideoName || 'Player Video & Subtitrări'}
             </h1>
             <p className="font-mono-tabular truncate text-xs text-slate-400">
@@ -569,12 +569,12 @@ export function PlayerView({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
           {videoSrc && (
             <button
               type="button"
               onClick={handleStopPlayback}
-              className="inline-flex min-h-[40px] sm:min-h-[36px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-red-500/35 bg-[#121824] px-3.5 py-2 text-xs font-medium text-red-200 hover:bg-red-500/15 whitespace-nowrap"
+              className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-red-500/35 bg-[#121824] px-3.5 py-2 text-xs font-medium text-red-200 hover:bg-red-500/15 whitespace-nowrap"
             >
               <Square className="h-3.5 w-3.5 fill-current text-red-400" />
               Stop
@@ -584,7 +584,7 @@ export function PlayerView({
             <button
               type="button"
               onClick={handleCopyStreamUrl}
-              className="inline-flex min-h-[40px] sm:min-h-[36px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap"
+              className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap"
             >
               {copiedUrl ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5 text-amber-400" />}
               {copiedUrl ? 'Link copiat' : 'Link VLC / TV'}
@@ -593,16 +593,16 @@ export function PlayerView({
           <button
             type="button"
             onClick={onOpenSubtitlesTab}
-            className="inline-flex min-h-[40px] sm:min-h-[36px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap"
+            className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap"
           >
             <Subtitles className="h-3.5 w-3.5 text-amber-400" />
-            Manager Subtitrări
+            Subtitrări
           </button>
           {item && onDeleteItem && (
             <button
               type="button"
               onClick={() => onDeleteItem(item)}
-              className="inline-flex min-h-[40px] sm:min-h-[36px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-red-500/30 bg-[#121824] px-3.5 py-2 text-xs font-medium text-red-300 hover:bg-red-500/15 whitespace-nowrap"
+              className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-red-500/30 bg-[#121824] px-3.5 py-2 text-xs font-medium text-red-300 hover:bg-red-500/15 whitespace-nowrap"
             >
               <Trash2 className="h-3.5 w-3.5" />
               Șterge
@@ -630,12 +630,12 @@ export function PlayerView({
                   </p>
                 )}
                 {ffmpegReady && onConvertVideo && !activeForItem && !queuedForItem && (
-                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-amber-100/80">
+                  <label className="inline-flex min-h-[40px] sm:min-h-0 cursor-pointer items-center gap-2 text-xs text-amber-100/80 select-none">
                     <input
                       type="checkbox"
                       checked={deleteOrigConvert}
                       onChange={(e) => setDeleteOrigConvert(e.target.checked)}
-                      className="h-3.5 w-3.5 rounded border-white/20 bg-[#0b0f17] accent-amber-500"
+                      className="h-4 w-4 rounded border-white/20 bg-[#0b0f17] accent-amber-500 shrink-0"
                     />
                     <span>Șterge fișierul {item.ext} original după conversie</span>
                   </label>
@@ -647,7 +647,7 @@ export function PlayerView({
                     <button
                       type="button"
                       onClick={() => onCancelConvert?.(activeForItem.id)}
-                      className="inline-flex min-h-[40px] items-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-2 font-semibold text-slate-950 hover:bg-amber-400 whitespace-nowrap"
+                      className="inline-flex min-h-[44px] sm:min-h-[38px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-2 font-semibold text-slate-950 hover:bg-amber-400 whitespace-nowrap"
                     >
                       Se convertește {activeForItem.progress}% · Oprește
                     </button>
@@ -656,7 +656,7 @@ export function PlayerView({
                       type="button"
                       disabled={queuedForItem}
                       onClick={() => onConvertVideo(item.id, deleteOrigConvert)}
-                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-2 font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60 whitespace-nowrap"
+                      className="inline-flex min-h-[44px] sm:min-h-[38px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-2 font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60 whitespace-nowrap"
                     >
                       <FileVideo className="h-4 w-4" />
                       {queuedForItem ? 'În coadă pentru MP4...' : 'Convertește în MP4'}
@@ -666,7 +666,7 @@ export function PlayerView({
                 <button
                   type="button"
                   onClick={handleCopyStreamUrl}
-                  className="min-h-[40px] rounded-xl sm:rounded-lg border border-amber-400/30 bg-[#0b0f17] px-3.5 py-2 font-medium text-amber-300 hover:bg-amber-500/20 whitespace-nowrap"
+                  className="min-h-[44px] sm:min-h-[38px] flex-1 sm:flex-none rounded-xl sm:rounded-lg border border-amber-400/30 bg-[#0b0f17] px-3.5 py-2 font-medium text-amber-300 hover:bg-amber-500/20 whitespace-nowrap"
                 >
                   {copiedUrl ? 'Copiat pentru VLC' : 'Copiază URL VLC'}
                 </button>
@@ -696,7 +696,7 @@ export function PlayerView({
                     type="button"
                     onClick={onClearConvertError}
                     aria-label="Închide mesajul"
-                    className="rounded p-1 text-red-200 hover:bg-white/10"
+                    className="rounded p-1.5 text-red-200 hover:bg-white/10"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -726,7 +726,7 @@ export function PlayerView({
                 if (el && Number.isFinite(el.duration)) setDurationSec(el.duration);
               }}
               onTimeUpdate={handleTimeUpdate}
-              className="aspect-video w-full max-h-[56vh] bg-black object-contain"
+              className="aspect-video w-full max-h-[42vh] sm:max-h-[56vh] bg-black object-contain"
             >
               {trackSrc && (
                 <track
@@ -745,7 +745,7 @@ export function PlayerView({
                 <button
                   type="button"
                   onClick={handleTogglePlayPause}
-                  className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+                  className="inline-flex min-h-[44px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
                 >
                   {isPlaying ? (
                     <>
@@ -762,7 +762,7 @@ export function PlayerView({
                 <button
                   type="button"
                   onClick={handleStopPlayback}
-                  className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10 hover:text-white"
+                  className="inline-flex min-h-[44px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10 hover:text-white"
                 >
                   <Square className="h-3.5 w-3.5 fill-current text-red-400" />
                   Stop
@@ -787,14 +787,14 @@ export function PlayerView({
                   <button
                     type="button"
                     onClick={handleResumePlayback}
-                    className="min-h-[38px] flex-1 sm:flex-none rounded-lg bg-amber-500 px-3.5 py-1.5 font-semibold text-slate-950 hover:bg-amber-400"
+                    className="min-h-[44px] sm:min-h-[36px] flex-1 sm:flex-none rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-1.5 font-semibold text-slate-950 hover:bg-amber-400"
                   >
                     Reia de acolo
                   </button>
                   <button
                     type="button"
                     onClick={() => setResumePromptSec(null)}
-                    className="min-h-[38px] flex-1 sm:flex-none rounded-lg border border-white/10 px-3 py-1.5 text-slate-300 hover:text-white"
+                    className="min-h-[44px] sm:min-h-[36px] flex-1 sm:flex-none rounded-xl sm:rounded-lg border border-white/10 px-3 py-1.5 text-slate-300 hover:text-white"
                   >
                     De la început
                   </button>
@@ -803,7 +803,7 @@ export function PlayerView({
             )}
           </div>
         ) : (
-          <div className="flex aspect-video min-h-[260px] max-h-[55vh] flex-col items-center justify-center bg-[#0d131e] p-6 sm:p-8 text-center">
+          <div className="flex aspect-video min-h-[240px] max-h-[55vh] flex-col items-center justify-center bg-[#0d131e] p-5 sm:p-8 text-center">
             <FileVideo className="h-11 w-11 text-slate-500" />
             <h2 className="font-display mt-3.5 text-base sm:text-lg font-semibold text-slate-200">
               Niciun film selectat pentru redare
@@ -844,7 +844,7 @@ export function PlayerView({
                       key={m.id}
                       type="button"
                       onClick={() => onSelectItem(m)}
-                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/10 bg-[#121824] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-amber-500/40 hover:text-amber-300"
+                      className="inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-amber-500/40 hover:text-amber-300"
                     >
                       <Play className="h-3 w-3 fill-current text-amber-400" />
                       <span className="max-w-[180px] truncate">{m.title}</span>
@@ -860,13 +860,13 @@ export function PlayerView({
       {/* Controls grid */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         {/* Track + Sync + Size */}
-        <div className="space-y-4 rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-4 sm:p-5 lg:col-span-6">
+        <div className="min-w-0 space-y-4 rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-4 sm:p-5 lg:col-span-6">
           <h2 className="font-display text-sm font-semibold text-slate-100">
             Subtitrare & Sincronizare Live
           </h2>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
+            <div className="min-w-0">
               <label className="mb-1.5 block text-xs text-slate-400">Pistă activă</label>
               {item ? (
                 <div className="space-y-2">
@@ -887,7 +887,7 @@ export function PlayerView({
                       type="button"
                       disabled={busyAction !== null}
                       onClick={() => void handleTranslateActiveSubtitle()}
-                      className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+                      className="inline-flex min-h-[44px] sm:min-h-[36px] w-full items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
                     >
                       <Languages className="h-3.5 w-3.5" />
                       {busyAction === 'translate'
@@ -905,7 +905,7 @@ export function PlayerView({
               )}
             </div>
 
-            <div>
+            <div className="min-w-0">
               <label className="mb-1.5 block text-xs text-slate-400">Dimensiune text</label>
               <div className="grid grid-cols-3 gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] p-1">
                 {(['sm', 'md', 'lg'] as const).map((sz) => (
@@ -913,7 +913,7 @@ export function PlayerView({
                     key={sz}
                     type="button"
                     onClick={() => setSubSize(sz)}
-                    className={`min-h-[36px] sm:min-h-[30px] rounded-lg sm:rounded-md py-1.5 text-xs font-medium transition-colors ${
+                    className={`min-h-[40px] sm:min-h-[32px] rounded-lg sm:rounded-md py-1.5 text-xs font-medium transition-colors ${
                       subSize === sz
                         ? 'bg-amber-500 text-slate-950 font-semibold'
                         : 'text-slate-300 hover:bg-white/5'
@@ -926,18 +926,18 @@ export function PlayerView({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-3">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-3">
             <div>
               <div className="text-xs text-slate-400">Decalaj timp (Offset)</div>
               <div className="font-mono-tabular text-sm font-semibold text-amber-400">
                 {offsetSec > 0 ? `+${offsetSec.toFixed(1)}s` : `${offsetSec.toFixed(1)}s`}
               </div>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="grid grid-cols-3 gap-2 sm:flex sm:items-center">
               <button
                 type="button"
                 onClick={() => setOffsetSec((v) => Math.round((v - 0.5) * 10) / 10)}
-                className="inline-flex min-h-[42px] sm:min-h-[34px] items-center gap-1 rounded-xl sm:rounded-md border border-white/10 bg-[#121824] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10"
+                className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-md border border-white/10 bg-[#121824] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10"
               >
                 <Minus className="h-3.5 w-3.5" />
                 0.5s
@@ -945,7 +945,7 @@ export function PlayerView({
               <button
                 type="button"
                 onClick={() => setOffsetSec((v) => Math.round((v + 0.5) * 10) / 10)}
-                className="inline-flex min-h-[42px] sm:min-h-[34px] items-center gap-1 rounded-xl sm:rounded-md border border-white/10 bg-[#121824] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10"
+                className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-md border border-white/10 bg-[#121824] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10"
               >
                 <Plus className="h-3.5 w-3.5" />
                 0.5s
@@ -954,7 +954,7 @@ export function PlayerView({
                 type="button"
                 onClick={() => setOffsetSec(0)}
                 title="Resetează offset-ul"
-                className="inline-flex min-h-[42px] sm:min-h-[34px] items-center gap-1 rounded-xl sm:rounded-md border border-white/10 px-3 py-1.5 text-xs text-slate-300 hover:bg-white/5 hover:text-white"
+                className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-md border border-white/10 bg-[#121824] sm:bg-transparent px-3 py-1.5 text-xs text-slate-300 hover:bg-white/5 hover:text-white"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 Reset
@@ -964,23 +964,23 @@ export function PlayerView({
         </div>
 
         {/* Add or auto-fetch subtitles onto NAS */}
-        <div className="space-y-4 rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-4 sm:p-5 lg:col-span-6">
+        <div className="min-w-0 space-y-4 rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-4 sm:p-5 lg:col-span-6">
           <h2 className="font-display text-sm font-semibold text-slate-100">
             {item ? 'Adaugă subtitrare pe NAS lângă film' : 'Testare video locală'}
           </h2>
 
           {item ? (
             <div className="space-y-3">
-              <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5">
                 <select
                   value={uploadLang}
                   onChange={(e) => setUploadLang(e.target.value as 'ro' | 'en')}
-                  className="min-h-[42px] sm:min-h-[36px] rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-base sm:text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+                  className="min-h-[44px] sm:min-h-[36px] rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-base sm:text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
                 >
                   <option value="ro">Română (.ro.srt)</option>
                   <option value="en">Engleză (.en.srt)</option>
                 </select>
-                <label className="inline-flex min-h-[42px] sm:min-h-[36px] flex-1 sm:flex-none cursor-pointer items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5">
+                <label className="inline-flex min-h-[44px] sm:min-h-[36px] flex-1 sm:flex-none cursor-pointer items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5">
                   <Upload className="h-3.5 w-3.5 text-amber-400" />
                   <span>{busyAction === 'upload' ? 'Se încarcă...' : 'Încarcă .srt / .vtt'}</span>
                   <input
@@ -993,11 +993,11 @@ export function PlayerView({
                 </label>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5 border-t border-white/10 pt-3">
+              <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5 border-t border-white/10 pt-3">
                 <select
                   value={autoLang}
                   onChange={(e) => setAutoLang(e.target.value as 'ro' | 'en')}
-                  className="min-h-[42px] sm:min-h-[36px] rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-base sm:text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+                  className="min-h-[44px] sm:min-h-[36px] rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-base sm:text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
                 >
                   <option value="ro">Română (ron)</option>
                   <option value="en">Engleză (eng)</option>
@@ -1006,7 +1006,7 @@ export function PlayerView({
                   type="button"
                   disabled={busyAction !== null}
                   onClick={handleAutoSubliminal}
-                  className="inline-flex min-h-[42px] sm:min-h-[36px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 disabled:opacity-50"
+                  className="inline-flex min-h-[44px] sm:min-h-[36px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 disabled:opacity-50"
                 >
                   <Download className="h-3.5 w-3.5 text-amber-400" />
                   {busyAction === 'auto' ? 'Se caută online...' : 'Descarcă automat online'}
@@ -1024,7 +1024,7 @@ export function PlayerView({
                       <button
                         type="button"
                         onClick={onOpenSubtitlesTab}
-                        className="inline-flex min-h-[38px] sm:min-h-[32px] items-center gap-1.5 rounded-lg border border-amber-500/35 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/15"
+                        className="inline-flex min-h-[44px] sm:min-h-[34px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/15"
                       >
                         <AudioLines className="h-3.5 w-3.5" />
                         Activează pe NAS
@@ -1033,7 +1033,7 @@ export function PlayerView({
                       <button
                         type="button"
                         onClick={() => onCancelSubtitleGen?.(activeSubGenForItem.id)}
-                        className="inline-flex min-h-[38px] sm:min-h-[32px] items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+                        className="inline-flex min-h-[44px] sm:min-h-[34px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
                       >
                         <Square className="h-3 w-3 fill-current" />
                         Oprește ({activeSubGenForItem.progress}%)
@@ -1045,7 +1045,7 @@ export function PlayerView({
                         onClick={() =>
                           onStartSubtitleGen(item.id, autoLang, videoRef.current?.currentTime || 0)
                         }
-                        className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+                        className="inline-flex min-h-[44px] sm:min-h-[34px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
                       >
                         <AudioLines className="h-3.5 w-3.5" />
                         {queuedSubGenForItem ? 'În coadă...' : 'Generează din sunet'}

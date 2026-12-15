@@ -119,11 +119,11 @@ export function TorrentsView({
             Descărcări active și administrare Transmission direct pe NAS.
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+        <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center sm:gap-3">
           <button
             type="button"
             onClick={onOpenSearch}
-            className="inline-flex min-h-[42px] sm:min-h-[38px] items-center gap-2 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#121824] px-3.5 py-2 text-xs sm:text-sm font-medium text-amber-400 transition-colors hover:bg-amber-500/15 whitespace-nowrap shrink-0"
+            className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#121824] px-3.5 py-2 text-xs sm:text-sm font-medium text-amber-400 transition-colors hover:bg-amber-500/15 whitespace-nowrap"
           >
             <Search className="h-4 w-4" />
             Caută Filme
@@ -131,7 +131,7 @@ export function TorrentsView({
           <button
             type="button"
             onClick={onRefresh}
-            className="inline-flex min-h-[42px] sm:min-h-[38px] items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-200 transition-colors hover:bg-white/5 whitespace-nowrap shrink-0"
+            className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-200 transition-colors hover:bg-white/5 whitespace-nowrap"
           >
             <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
             Actualizează
@@ -139,7 +139,7 @@ export function TorrentsView({
           <button
             type="button"
             onClick={onOpenAddModal}
-            className="inline-flex min-h-[42px] sm:min-h-[38px] items-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-2 text-xs sm:text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 whitespace-nowrap shrink-0"
+            className="col-span-2 sm:col-span-1 inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-2 text-xs sm:text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 whitespace-nowrap"
           >
             <Plus className="h-4 w-4" />
             Adaugă Torrent
@@ -203,7 +203,7 @@ export function TorrentsView({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
-          <label className="inline-flex min-h-[40px] cursor-pointer items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-slate-300 transition-colors hover:bg-white/5">
+          <label className="inline-flex min-h-[44px] sm:min-h-[38px] flex-1 sm:flex-none cursor-pointer items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-slate-300 transition-colors hover:bg-white/5">
             <Upload className="h-3.5 w-3.5 text-amber-400" />
             <span>Încarcă fișier .torrent</span>
             <input type="file" accept=".torrent" onChange={handleTorrentFileUpload} className="hidden" />
@@ -212,11 +212,11 @@ export function TorrentsView({
           <button
             type="button"
             onClick={() => setShowDirInput((v) => !v)}
-            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-1.5 text-xs text-slate-300 hover:text-white"
+            className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-1.5 text-xs text-slate-300 hover:text-white"
           >
             <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
-            <span>Folder: {shortDir}</span>
-            {showDirInput ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+            <span className="truncate max-w-[160px] sm:max-w-none">Folder: {shortDir}</span>
+            {showDirInput ? <ChevronUp className="h-3.5 w-3.5 shrink-0" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0" />}
           </button>
         </div>
 
@@ -227,7 +227,7 @@ export function TorrentsView({
               type="text"
               value={targetDir}
               onChange={(e) => setTargetDir(e.target.value)}
-              className="font-mono-tabular min-h-[42px] w-full rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-base sm:text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+              className="font-mono-tabular min-h-[44px] sm:min-h-[40px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-base sm:text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
             />
           </div>
         )}
@@ -255,49 +255,51 @@ export function TorrentsView({
         </div>
       ) : (
         <>
-          {/* Mobile Cards View (< md) */}
-          <div className="space-y-3 md:hidden">
+          {/* Mobile & Tablet Cards View (< lg) */}
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:hidden">
             {data.torrents.map((t) => {
               const pct = Math.round(t.percentDone * 1000) / 10;
               const isRunning = t.status !== 0;
               return (
                 <article
                   key={t.id}
-                  className="space-y-3 rounded-2xl border border-white/10 bg-[#121824] p-4"
+                  className="flex flex-col justify-between space-y-3 rounded-2xl border border-white/10 bg-[#121824] p-4"
                 >
-                  <div className="flex items-start justify-between gap-3">
-                    <h3 className="line-clamp-2 text-sm font-semibold leading-snug text-slate-100">
-                      {t.name}
-                    </h3>
-                    <span className="font-mono-tabular shrink-0 text-sm font-semibold text-amber-400">
-                      {pct.toFixed(1)}%
-                    </span>
+                  <div className="space-y-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <h3 className="line-clamp-2 break-words text-sm font-semibold leading-snug text-slate-100">
+                        {t.name}
+                      </h3>
+                      <span className="font-mono-tabular shrink-0 text-sm font-semibold text-amber-400">
+                        {pct.toFixed(1)}%
+                      </span>
+                    </div>
+
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+                      <div
+                        className="h-full bg-amber-500 transition-all"
+                        style={{ width: `${Math.min(100, pct)}%` }}
+                      />
+                    </div>
+
+                    <div className="font-mono-tabular flex flex-wrap items-center gap-x-2 text-xs text-slate-400">
+                      <span className="text-slate-200">{t.statusText}</span>
+                      <span>· {formatBytes(t.sizeWhenDone)}</span>
+                      <span>· {formatSpeed(t.rateDownload)}</span>
+                      {t.eta > 0 && <span>· ETA {formatEta(t.eta)}</span>}
+                    </div>
+
+                    {t.errorString && (
+                      <div className="text-xs text-red-400">{t.errorString}</div>
+                    )}
                   </div>
 
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
-                    <div
-                      className="h-full bg-amber-500 transition-all"
-                      style={{ width: `${Math.min(100, pct)}%` }}
-                    />
-                  </div>
-
-                  <div className="font-mono-tabular flex flex-wrap items-center gap-x-2 text-xs text-slate-400">
-                    <span className="text-slate-200">{t.statusText}</span>
-                    <span>· {formatBytes(t.sizeWhenDone)}</span>
-                    <span>· {formatSpeed(t.rateDownload)}</span>
-                    {t.eta > 0 && <span>· ETA {formatEta(t.eta)}</span>}
-                  </div>
-
-                  {t.errorString && (
-                    <div className="text-xs text-red-400">{t.errorString}</div>
-                  )}
-
-                  <div className="flex items-center gap-2 pt-1 border-t border-white/5">
+                  <div className="flex items-center gap-2 pt-2 border-t border-white/5">
                     {isRunning ? (
                       <button
                         type="button"
                         onClick={() => handleAction(t.id, 'stop')}
-                        className="inline-flex min-h-[42px] flex-1 items-center justify-center gap-2 rounded-xl border border-white/10 bg-[#0b0f17] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-white/10"
+                        className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl border border-white/10 bg-[#0b0f17] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-white/10"
                       >
                         <Pause className="h-4 w-4 text-amber-400" />
                         Pauză
@@ -306,7 +308,7 @@ export function TorrentsView({
                       <button
                         type="button"
                         onClick={() => handleAction(t.id, 'start')}
-                        className="inline-flex min-h-[42px] flex-1 items-center justify-center gap-2 rounded-xl bg-amber-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+                        className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl bg-amber-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400"
                       >
                         <Play className="h-4 w-4 fill-current" />
                         Reia
@@ -316,7 +318,7 @@ export function TorrentsView({
                       type="button"
                       onClick={() => handleAction(t.id, 'remove')}
                       aria-label={`Șterge ${t.name}`}
-                      className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-[#0b0f17] px-4 py-2 text-xs font-medium text-slate-300 hover:bg-red-500/15 hover:text-red-300"
+                      className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-[#0b0f17] px-4 py-2 text-xs font-medium text-slate-300 hover:bg-red-500/15 hover:text-red-300"
                     >
                       <Trash2 className="h-4 w-4" />
                       Elimină
@@ -327,8 +329,8 @@ export function TorrentsView({
             })}
           </div>
 
-          {/* Desktop Table View (>= md) */}
-          <div className="hidden md:block overflow-x-auto rounded-xl border border-white/10 bg-[#121824]">
+          {/* Desktop Table View (>= lg) */}
+          <div className="hidden lg:block overflow-x-auto rounded-xl border border-white/10 bg-[#121824]">
             <table className="w-full text-left text-sm">
               <thead className="border-b border-white/10 text-xs text-slate-400">
                 <tr>

@@ -294,9 +294,9 @@ export function TorrentSearchView({
         {/* Compact NAS Save Preferences */}
         <div className="space-y-3 border-t border-white/10 pt-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs text-slate-300">
+            <div className="flex items-center gap-2 text-xs text-slate-300 min-w-0">
               <FolderOpen className="h-4 w-4 text-amber-400 shrink-0" />
-              <span>
+              <span className="truncate">
                 Salvare în <strong className="text-slate-100">{shortTargetName}</strong>
                 {organizeByGenre ? ' · așezate pe gen' : ''}
               </span>
@@ -305,7 +305,7 @@ export function TorrentSearchView({
             <button
               type="button"
               onClick={() => setShowFolderEditor((v) => !v)}
-              className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white"
+              className="inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-1 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white whitespace-nowrap"
             >
               <span>Schimbă folder</span>
               {showFolderEditor ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
@@ -323,7 +323,7 @@ export function TorrentSearchView({
                       key={dir}
                       type="button"
                       onClick={() => setTargetDir(dir)}
-                      className={`min-h-[38px] rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                      className={`min-h-[44px] sm:min-h-[36px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors ${
                         isSelected
                           ? 'bg-amber-500 text-slate-950 font-semibold'
                           : 'border border-white/10 bg-[#121824] text-slate-300 hover:text-slate-100'
@@ -338,12 +338,12 @@ export function TorrentSearchView({
                 type="text"
                 value={targetDir}
                 onChange={(e) => setTargetDir(e.target.value)}
-                className="font-mono-tabular min-h-[42px] w-full rounded-lg border border-white/10 bg-[#121824] px-3 py-2 text-base sm:text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+                className="font-mono-tabular min-h-[44px] sm:min-h-[40px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3 py-2 text-base sm:text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
               />
             </div>
           )}
 
-          <label className="flex min-h-[40px] cursor-pointer items-center gap-2.5 text-xs text-slate-300 select-none">
+          <label className="flex min-h-[44px] sm:min-h-[36px] cursor-pointer items-center gap-2.5 text-xs text-slate-300 select-none">
             <input
               type="checkbox"
               checked={organizeByGenre}
@@ -424,7 +424,7 @@ export function TorrentSearchView({
                 <select
                   value={sourceFilter}
                   onChange={(e) => setSourceFilter(e.target.value)}
-                  className="min-h-[38px] rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3 py-1.5 text-base sm:text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+                  className="min-h-[44px] sm:min-h-[36px] w-full sm:w-auto rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3 py-1.5 text-base sm:text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
                 >
                   <option value="ALL">Toate site-urile ({results.length})</option>
                   {availableSources.map((src) => (
@@ -435,15 +435,15 @@ export function TorrentSearchView({
                 </select>
               )}
 
-              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {(['ALL', '2160P', '1080P', '720P'] as const).map((q) => (
                   <button
                     key={q}
                     type="button"
                     onClick={() => setQualityFilter(q)}
-                    className={`min-h-[38px] rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    className={`min-h-[44px] sm:min-h-[36px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       qualityFilter === q
-                        ? 'bg-amber-500 text-slate-950'
+                        ? 'bg-amber-500 text-slate-950 font-semibold'
                         : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
                     }`}
                   >
@@ -491,7 +491,7 @@ export function TorrentSearchView({
                 key={pick.label}
                 type="button"
                 onClick={() => handleQuickPick(pick.query, pick.category)}
-                className="min-h-[40px] rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-amber-300 transition-colors hover:border-amber-500/40 hover:bg-amber-500/10"
+                className="min-h-[44px] sm:min-h-[38px] rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-amber-300 transition-colors hover:border-amber-500/40 hover:bg-amber-500/10"
               >
                 {pick.label}
               </button>
@@ -526,7 +526,7 @@ export function TorrentSearchView({
 
                   <div className="min-w-0 space-y-1">
                     <div
-                      className="line-clamp-2 sm:line-clamp-1 text-sm font-semibold leading-snug text-slate-100"
+                      className="line-clamp-2 sm:line-clamp-1 break-words text-sm font-semibold leading-snug text-slate-100"
                       title={item.title}
                     >
                       {item.title}
@@ -546,12 +546,12 @@ export function TorrentSearchView({
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-2">
+                <div className="flex w-full sm:w-auto shrink-0 items-center gap-2">
                   <button
                     type="button"
                     onClick={() => void handleCopyMagnet(item)}
                     title="Copiază link Magnet"
-                    className="inline-flex min-h-[42px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-white/5 whitespace-nowrap"
+                    className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-white/5 whitespace-nowrap"
                   >
                     {isCopied ? (
                       <Check className="h-3.5 w-3.5 text-emerald-400" />
@@ -566,7 +566,7 @@ export function TorrentSearchView({
                       type="button"
                       onClick={onGoToTorrents}
                       title={`Salvat în ${savedFolder}`}
-                      className="inline-flex min-h-[42px] sm:min-h-[36px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-emerald-500/30 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 whitespace-nowrap"
+                      className="inline-flex min-h-[44px] sm:min-h-[36px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-emerald-500/30 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 whitespace-nowrap"
                     >
                       <Check className="h-3.5 w-3.5" />
                       Salvat · Vezi în Torrente
@@ -576,7 +576,7 @@ export function TorrentSearchView({
                       type="button"
                       disabled={isAdding}
                       onClick={() => void handleSaveToNas(item)}
-                      className="inline-flex min-h-[42px] sm:min-h-[36px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap"
+                      className="inline-flex min-h-[44px] sm:min-h-[36px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap"
                     >
                       <Download className="h-3.5 w-3.5" />
                       {isAdding ? 'Se trimite...' : 'Salvează pe NAS'}

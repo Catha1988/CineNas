@@ -5,13 +5,15 @@
     color-scheme: dark;
   }
 
-  body {
+  html, body {
     background-color: #0b0f17;
     color: #e2e8f0;
     font-family: "DM Sans", system-ui, -apple-system, sans-serif;
     letter-spacing: 0.005em;
     -webkit-font-smoothing: antialiased;
     overscroll-behavior-y: contain;
+    overflow-x: clip;
+    scroll-padding-bottom: 5.5rem;
   }
 
   h1, h2, h3, .font-display {
@@ -46,15 +48,15 @@ video::cue {
 }
 
 .sub-size-sm video::cue {
-  font-size: 0.9rem;
+  font-size: clamp(0.8rem, 2.2vw, 0.95rem);
 }
 
 .sub-size-md video::cue {
-  font-size: 1.15rem;
+  font-size: clamp(0.95rem, 2.8vw, 1.2rem);
 }
 
 .sub-size-lg video::cue {
-  font-size: 1.45rem;
+  font-size: clamp(1.1rem, 3.4vw, 1.5rem);
 }
 
 @media (prefers-reduced-motion: reduce) {
