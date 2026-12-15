@@ -13,6 +13,7 @@ import {
   Settings,
   Star,
   Subtitles,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -30,7 +31,7 @@ import type {
   SubtitleGenStatusResponse,
   TorrentsResponse,
 } from './types';
-import { fileToBase64, formatBytes, getSavedProgress } from './utils/format';
+import { clearSavedProgress, fileToBase64, formatBytes, getSavedProgress } from './utils/format';
 
 const DEFAULT_CONFIG: AppConfig = {
   mediaDirs: [
@@ -123,6 +124,12 @@ export default function App() {
   const [modalDir, setModalDir] = useState(DEFAULT_CONFIG.defaultDownloadDir);
   const [modalBusy, setModalBusy] = useState(false);
   const [modalErr, setModalErr] = useState<string | null>(null);
+
+  // Delete movie confirmation state
+  const [deleteTarget, setDeleteTarget] = useState<MediaItem | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteErr, setDeleteErr] = useState<string | null>(null);
+  const [deleteFeedback, setDeleteFeedback] = useState<string | null>(null);
 
   const fetchConfig = useCallback(async () => {
     try {
@@ -376,6 +383,51 @@ export default function App() {
       void fetchSubtitleGenStatus();
     } catch {
       // ignore cancel error
+    }
+  };
+
+  const handleConfirmDeleteMovie = async () => {
+    if (!deleteTarget) return;
+    setDeleteBusy(true);
+    setDeleteErr(null);
+    setDeleteFeedback(null);
+    try {
+      const res = await fetch('/api/library/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ videoId: deleteTarget.id }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        items?: MediaItem[];
+        storage?: LibraryResponse['storage'];
+      };
+      if (!res.ok) {
+        throw new Error(json.error || 'Nu s-a putut șterge filmul');
+      }
+      clearSavedProgress(deleteTarget.id);
+      if (selectedItemId === deleteTarget.id) {
+        setSelectedItemId('');
+        if (activeTab === 'player') {
+          setActiveTab('library');
+        }
+      }
+      if (Array.isArray(json.items)) {
+        setLibrary((prev) => ({
+          ...prev,
+          items: json.items || [],
+          storage: json.storage || prev.storage,
+        }));
+      } else {
+        void fetchLibrary();
+      }
+      setDeleteFeedback(`Am șters „${deleteTarget.title}” de pe NAS.`);
+      setDeleteTarget(null);
+    } catch (err) {
+      setDeleteErr(err instanceof Error ? err.message : 'Eroare la ștergerea filmului');
+    } finally {
+      setDeleteBusy(false);
     }
   };
 
@@ -636,6 +688,18 @@ export default function App() {
               <Subtitles className="h-3.5 w-3.5 text-amber-400" />
               Sub
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDeleteErr(null);
+                setDeleteTarget(item);
+              }}
+              aria-label={`Șterge ${item.title}`}
+              title="Șterge filmul de pe NAS"
+              className="inline-flex min-h-[42px] min-w-[42px] sm:min-h-[34px] sm:min-w-[34px] items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] text-slate-400 transition-colors hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-300 shrink-0"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
           </div>
         </div>
       </article>
@@ -767,6 +831,9 @@ export default function App() {
 
             {enrichMsg && (
               <p className="text-xs font-medium text-emerald-400">{enrichMsg}</p>
+            )}
+            {deleteFeedback && (
+              <p className="text-xs font-medium text-emerald-400">{deleteFeedback}</p>
             )}
 
             {/* AVI -> MP4 Converter Banner & Live Progress */}
@@ -1142,6 +1209,10 @@ export default function App() {
             onRefreshLibrary={() => void fetchLibrary()}
             onBackToLibrary={() => handleSwitchTab('library')}
             onOpenSubtitlesTab={() => handleSwitchTab('subtitles')}
+            onDeleteItem={(movie) => {
+              setDeleteErr(null);
+              setDeleteTarget(movie);
+            }}
           />
         )}
 
@@ -1297,6 +1368,65 @@ export default function App() {
                 </div>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Movie Confirmation Modal / Mobile Bottom Sheet */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4">
+          <div className="w-full max-w-md rounded-t-3xl border border-white/10 bg-[#121824] p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl sm:rounded-xl sm:p-6">
+            <div className="mx-auto mb-3 h-1.5 w-10 rounded-full bg-white/15 sm:hidden" />
+
+            <div className="flex items-center justify-between border-b border-white/10 pb-3.5">
+              <h2 className="font-display text-base sm:text-lg font-semibold text-slate-100">
+                Șterge filmul de pe NAS
+              </h2>
+              <button
+                type="button"
+                disabled={deleteBusy}
+                onClick={() => setDeleteTarget(null)}
+                aria-label="Închide"
+                className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-400 hover:bg-white/5 hover:text-slate-100 disabled:opacity-50"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-3">
+              <p className="text-sm text-slate-200">
+                Sigur vrei să ștergi definitiv{' '}
+                <strong className="font-semibold text-white">„{deleteTarget.title}”</strong>?
+              </p>
+              <p className="font-mono-tabular break-all text-xs text-slate-400">
+                {deleteTarget.filename} · {formatBytes(deleteTarget.size)}
+              </p>
+              <p className="text-xs leading-relaxed text-slate-400">
+                Fișierul video, subtitrările și posterul asociat vor fi eliminate de pe disc pentru a elibera spațiu.
+              </p>
+
+              {deleteErr && <p className="text-xs font-medium text-red-400">{deleteErr}</p>}
+
+              <div className="flex flex-col-reverse gap-2.5 pt-2 sm:flex-row sm:justify-end">
+                <button
+                  type="button"
+                  disabled={deleteBusy}
+                  onClick={() => setDeleteTarget(null)}
+                  className="min-h-[44px] sm:min-h-[38px] rounded-xl sm:rounded-lg border border-white/10 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-white/5 disabled:opacity-50"
+                >
+                  Anulează
+                </button>
+                <button
+                  type="button"
+                  disabled={deleteBusy}
+                  onClick={() => void handleConfirmDeleteMovie()}
+                  className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-red-500 px-4 py-2 text-xs font-semibold text-white hover:bg-red-400 disabled:opacity-60"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {deleteBusy ? 'Se șterge...' : 'Șterge definitiv'}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

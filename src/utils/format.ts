@@ -77,3 +77,19 @@ export function savePlaybackProgress(id: string, time: number, duration: number)
     // ignore storage quota errors
   }
 }
+
+export function clearSavedProgress(id: string): void {
+  if (!id) return;
+  try {
+    const raw = localStorage.getItem(PROGRESS_KEY);
+    if (!raw) return;
+    const map: Record<string, PlaybackProgress> = JSON.parse(raw);
+    if (id in map) {
+      delete map[id];
+      localStorage.setItem(PROGRESS_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+

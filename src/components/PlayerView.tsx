@@ -7,10 +7,13 @@ import {
   Download,
   FileVideo,
   Minus,
+  Pause,
+  Play,
   Plus,
   RotateCcw,
   Square,
   Subtitles,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import type {
@@ -40,6 +43,7 @@ interface PlayerViewProps {
   onRefreshLibrary: () => void;
   onBackToLibrary: () => void;
   onOpenSubtitlesTab: () => void;
+  onDeleteItem?: (item: MediaItem) => void;
 }
 
 type SubSize = 'sm' | 'md' | 'lg';
@@ -78,6 +82,7 @@ export function PlayerView({
   onRefreshLibrary,
   onBackToLibrary,
   onOpenSubtitlesTab,
+  onDeleteItem,
 }: PlayerViewProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const lastSavedSecRef = useRef<number>(0);
@@ -104,12 +109,18 @@ export function PlayerView({
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [resumePromptSec, setResumePromptSec] = useState<number | null>(null);
   const [deleteOrigConvert, setDeleteOrigConvert] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTimeSec, setCurrentTimeSec] = useState(0);
+  const [durationSec, setDurationSec] = useState(0);
 
   // Pick best default subtitle when switching NAS movie
   useEffect(() => {
     setOffsetSec(0);
     setStatusMsg(null);
     setErrorMsg(null);
+    setIsPlaying(false);
+    setCurrentTimeSec(0);
+    setDurationSec(0);
     lastSavedSecRef.current = 0;
 
     if (!item) {
@@ -341,12 +352,48 @@ export function PlayerView({
 
   const handleTimeUpdate = () => {
     const el = videoRef.current;
-    if (!el || !item || !Number.isFinite(el.duration) || el.duration <= 0) return;
+    if (!el) return;
+    setCurrentTimeSec(el.currentTime || 0);
+    if (Number.isFinite(el.duration) && el.duration > 0) {
+      setDurationSec(el.duration);
+    }
+    if (!item || !Number.isFinite(el.duration) || el.duration <= 0) return;
     const sec = Math.floor(el.currentTime);
     if (Math.abs(sec - lastSavedSecRef.current) >= 3) {
       lastSavedSecRef.current = sec;
       savePlaybackProgress(item.id, el.currentTime, el.duration);
     }
+  };
+
+  const handleTogglePlayPause = () => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (el.paused || el.ended) {
+      void el.play().catch(() => {});
+    } else {
+      el.pause();
+    }
+  };
+
+  const handleStopPlayback = () => {
+    const el = videoRef.current;
+    if (el) {
+      el.pause();
+      try {
+        el.currentTime = 0;
+      } catch {
+        // ignore seek error before metadata loads
+      }
+    }
+    setIsPlaying(false);
+    setCurrentTimeSec(0);
+    setResumePromptSec(null);
+    setLiveLocalActive(false);
+    lastSavedSecRef.current = 0;
+    if (item) {
+      savePlaybackProgress(item.id, 0, durationSec || 1);
+    }
+    setStatusMsg('Redare oprită.');
   };
 
   const handleResumePlayback = () => {
@@ -493,6 +540,16 @@ export function PlayerView({
             <Subtitles className="h-3.5 w-3.5 text-amber-400" />
             Manager Subtitrări
           </button>
+          {item && onDeleteItem && (
+            <button
+              type="button"
+              onClick={() => onDeleteItem(item)}
+              className="inline-flex min-h-[40px] sm:min-h-[36px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-red-500/30 bg-[#121824] px-3.5 py-2 text-xs font-medium text-red-300 hover:bg-red-500/15 whitespace-nowrap"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Șterge
+            </button>
+          )}
         </div>
       </div>
 
@@ -585,6 +642,13 @@ export function PlayerView({
               controls
               playsInline
               crossOrigin="anonymous"
+              onPlay={() => setIsPlaying(true)}
+              onPause={() => setIsPlaying(false)}
+              onEnded={() => setIsPlaying(false)}
+              onLoadedMetadata={() => {
+                const el = videoRef.current;
+                if (el && Number.isFinite(el.duration)) setDurationSec(el.duration);
+              }}
               onTimeUpdate={handleTimeUpdate}
               className="aspect-video w-full max-h-[68vh] bg-black object-contain"
             >
@@ -599,6 +663,40 @@ export function PlayerView({
                 />
               )}
             </video>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 bg-[#121824] px-4 py-2.5">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleTogglePlayPause}
+                  className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+                >
+                  {isPlaying ? (
+                    <>
+                      <Pause className="h-3.5 w-3.5 fill-current" />
+                      Pauză
+                    </>
+                  ) : (
+                    <>
+                      <Play className="h-3.5 w-3.5 fill-current" />
+                      Redă
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleStopPlayback}
+                  className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10 hover:text-white"
+                >
+                  <Square className="h-3.5 w-3.5 fill-current text-red-400" />
+                  Stop
+                </button>
+              </div>
+              <span className="font-mono-tabular text-xs text-slate-400">
+                {formatDuration(currentTimeSec)}
+                {durationSec > 0 ? ` / ${formatDuration(durationSec)}` : ''}
+              </span>
+            </div>
 
             {resumePromptSec !== null && (
               <div className="flex flex-col gap-2.5 border-t border-white/10 bg-[#121824] px-4 py-3 text-xs sm:flex-row sm:items-center sm:justify-between">

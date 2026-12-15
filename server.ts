@@ -948,7 +948,7 @@ async function startServer() {
     const npmBin = fs.existsSync('/usr/local/bin/npm') ? '/usr/local/bin/npm' : 'npm';
     const buildEnv = {
       ...process.env,
-      NODE_OPTIONS: '--max-old-space-size=512',
+      NODE_OPTIONS: '--max-old-space-size=384',
     };
 
     try {
@@ -986,7 +986,7 @@ async function startServer() {
           { cwd: __dirname, timeout: 5000 },
         );
         if (changedFiles.split('\n').some((f) => f.trim() === 'package.json')) {
-          await execFileAsync(npmBin, ['install', '--legacy-peer-deps'], {
+          await execFileAsync(npmBin, ['install', '--legacy-peer-deps', '--no-audit', '--no-fund'], {
             cwd: __dirname,
             env: buildEnv,
             timeout: 300000,
@@ -2716,6 +2716,161 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'Eroare la transcrierea segmentului audio',
       });
     }
+  });
+
+  app.post('/api/library/delete', (req: Request, res: Response) => {
+    const { videoId } = req.body || {};
+    const cfg = loadConfig();
+    const idStr = String(videoId || '');
+    const videoPath = decodeId(idStr);
+
+    if (!videoPath || !isInsideAllowedDirs(videoPath, cfg.mediaDirs)) {
+      res.status(403).json({ error: 'Acces refuzat la fișier.' });
+      return;
+    }
+
+    const resolvedVideo = path.resolve(videoPath);
+    if (cfg.mediaDirs.some((d) => path.resolve(d) === resolvedVideo)) {
+      res.status(400).json({ error: 'Nu poți șterge folderul rădăcină al bibliotecii.' });
+      return;
+    }
+
+    if (!fs.existsSync(resolvedVideo) || !fs.statSync(resolvedVideo).isFile()) {
+      res.status(404).json({ error: 'Fișierul video nu mai există pe disc.' });
+      return;
+    }
+
+    // Cancel any queued or active converter/subtitle-gen jobs for this file before unlinking
+    for (let i = convertQueue.length - 1; i >= 0; i--) {
+      if (path.resolve(convertQueue[i].videoPath) === resolvedVideo) {
+        convertQueue.splice(i, 1);
+      }
+    }
+    if (activeConvertJob && path.resolve(activeConvertJob.videoPath) === resolvedVideo) {
+      activeConvertJob.cancelRequested = true;
+      activeConvertJob.status = 'cancelled';
+      try {
+        activeFfmpegChild?.kill('SIGTERM');
+      } catch {
+        // ignore kill error
+      }
+    }
+
+    for (let i = subGenQueue.length - 1; i >= 0; i--) {
+      if (path.resolve(subGenQueue[i].videoPath) === resolvedVideo) {
+        subGenQueue.splice(i, 1);
+      }
+    }
+    if (activeSubGenJob && path.resolve(activeSubGenJob.videoPath) === resolvedVideo) {
+      activeSubGenJob.cancelRequested = true;
+      activeSubGenJob.status = 'cancelled';
+      try {
+        activeSubGenChild?.kill('SIGTERM');
+      } catch {
+        // ignore kill error
+      }
+    }
+
+    const dir = path.dirname(resolvedVideo);
+    const videoBase = path.basename(resolvedVideo, path.extname(resolvedVideo));
+    const videoBaseLower = videoBase.toLowerCase();
+
+    try {
+      fs.unlinkSync(resolvedVideo);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? `Nu s-a putut șterge fișierul: ${err.message}` : 'Nu s-a putut șterge fișierul.',
+      });
+      return;
+    }
+
+    // Clean up same-basename sidecars (poster, metadata, subtitles)
+    try {
+      const sidecars = [path.join(dir, `${videoBase}.cinenas.json`)];
+      for (const ext of POSTER_EXTS) {
+        sidecars.push(path.join(dir, `${videoBase}${ext}`));
+      }
+      for (const s of sidecars) {
+        if (fs.existsSync(s)) fs.unlinkSync(s);
+      }
+
+      const dirEntries = fs.readdirSync(dir, { withFileTypes: true });
+      for (const entry of dirEntries) {
+        if (!entry.isFile()) continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        if (SUB_EXTS.has(ext) && entry.name.toLowerCase().startsWith(videoBaseLower)) {
+          fs.unlinkSync(path.join(dir, entry.name));
+        }
+      }
+    } catch {
+      // best-effort sidecar cleanup
+    }
+
+    // If this was inside a dedicated movie subfolder with no other videos, clean up folder metadata/empty folder
+    try {
+      const isRoot = cfg.mediaDirs.some((d) => path.resolve(d) === path.resolve(dir));
+      const isGenreFolder = KNOWN_RO_GENRES.has(translateGenre(path.basename(dir)));
+      if (!isRoot && !isGenreFolder && fs.existsSync(dir)) {
+        const hasAnyVideoRemaining = (targetDir: string, depth = 0): boolean => {
+          if (depth > 3) return true;
+          const entries = fs.readdirSync(targetDir, { withFileTypes: true });
+          for (const e of entries) {
+            if (e.isFile() && VIDEO_EXTS.has(path.extname(e.name).toLowerCase())) return true;
+            if (e.isDirectory() && hasAnyVideoRemaining(path.join(targetDir, e.name), depth + 1)) return true;
+          }
+          return false;
+        };
+
+        if (!hasAnyVideoRemaining(dir)) {
+          for (const folderFile of ['cinenas-meta.json', 'cover.jpg', 'cover.png', 'poster.jpg', 'folder.jpg']) {
+            const p = path.join(dir, folderFile);
+            if (fs.existsSync(p)) {
+              try {
+                fs.unlinkSync(p);
+              } catch {
+                // ignore
+              }
+            }
+          }
+          for (const subDirName of ['Subs', 'Subtitles']) {
+            const sd = path.join(dir, subDirName);
+            if (fs.existsSync(sd) && fs.statSync(sd).isDirectory()) {
+              const remainingSubFiles = fs.readdirSync(sd);
+              if (remainingSubFiles.length === 0) {
+                try {
+                  fs.rmdirSync(sd);
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          }
+          if (fs.readdirSync(dir).length === 0) {
+            fs.rmdirSync(dir);
+          }
+        }
+      }
+    } catch {
+      // ignore folder cleanup errors
+    }
+
+    try {
+      const store = loadMetadataStore();
+      if (idStr in store) {
+        delete store[idStr];
+        saveMetadataStore(store);
+      }
+    } catch {
+      // ignore metadata store cleanup errors
+    }
+
+    const refreshed = scanLibrary(cfg.mediaDirs);
+    res.json({
+      ok: true,
+      deletedFilename: path.basename(resolvedVideo),
+      items: refreshed.items,
+      storage: refreshed.storage,
+    });
   });
 
   if (process.env.NODE_ENV !== 'production') {
