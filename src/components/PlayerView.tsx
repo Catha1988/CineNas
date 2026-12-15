@@ -961,12 +961,18 @@ export function PlayerView({
                 <div className="space-y-2.5 border-t border-white/10 pt-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-medium text-slate-300">
-                      Generează subtitrare live din sunet (AI)
+                      Generează subtitrare live din sunet{' '}
+                      {subtitleGenStatus?.engine === 'whisper-local' ? '(Whisper NAS)' : '(AI)'}
                     </span>
                     {subtitleGenStatus?.aiConfigured === false ? (
-                      <span className="text-xs text-slate-400">
-                        Disponibil doar în modul AI Studio
-                      </span>
+                      <button
+                        type="button"
+                        onClick={onOpenSubtitlesTab}
+                        className="inline-flex min-h-[38px] sm:min-h-[32px] items-center gap-1.5 rounded-lg border border-amber-500/35 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/15"
+                      >
+                        <AudioLines className="h-3.5 w-3.5" />
+                        Activează pe NAS
+                      </button>
                     ) : activeSubGenForItem ? (
                       <button
                         type="button"

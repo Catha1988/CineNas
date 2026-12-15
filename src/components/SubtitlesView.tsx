@@ -1,11 +1,14 @@
 import { useState } from 'react';
 import {
   AudioLines,
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   FileText,
   Minus,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   Square,
@@ -23,6 +26,7 @@ interface SubtitlesViewProps {
   subtitleGenError?: string | null;
   onStartSubtitleGen?: (videoId: string, lang: 'ro' | 'en') => void;
   onCancelSubtitleGen?: (jobId: string) => void;
+  onRefreshSubGenStatus?: () => void;
   onRefreshLibrary: () => void;
   onOpenSettings: () => void;
 }
@@ -36,6 +40,7 @@ export function SubtitlesView({
   subtitleGenError,
   onStartSubtitleGen,
   onCancelSubtitleGen,
+  onRefreshSubGenStatus,
   onRefreshLibrary,
   onOpenSettings: _onOpenSettings,
 }: SubtitlesViewProps) {
@@ -60,6 +65,16 @@ export function SubtitlesView({
   const [searchErr, setSearchErr] = useState<string | null>(null);
   const [autoBusy, setAutoBusy] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [copiedWhisperCmd, setCopiedWhisperCmd] = useState(false);
+
+  const whisperInstallCmd =
+    'apt-get update && apt-get install -y build-essential cmake git curl ffmpeg && git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git /opt/whisper.cpp && cd /opt/whisper.cpp && cmake -B build -DWHISPER_BUILD_TESTS=OFF && cmake --build build -j1 --config Release --target whisper-cli && curl -fsSL -o models/ggml-tiny-q5_1.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin';
+
+  const handleCopyWhisperCmd = async () => {
+    await navigator.clipboard.writeText(whisperInstallCmd);
+    setCopiedWhisperCmd(true);
+    window.setTimeout(() => setCopiedWhisperCmd(false), 2000);
+  };
 
   const runPreviewConversion = async (base64: string, offset: number) => {
     setBusyConvert(true);
@@ -469,16 +484,24 @@ export function SubtitlesView({
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0">
                     <h3 className="font-display text-sm font-semibold text-slate-100">
-                      Generează subtitrare din sunet (AI)
+                      Generează subtitrare din sunet{' '}
+                      {subtitleGenStatus?.engine === 'whisper-local' ? '(Whisper NAS)' : '(AI)'}
                     </h3>
                     <p className="mt-0.5 text-xs text-slate-400">
                       Pentru filme vechi fără subtitrare — transcrie dialogul audio și îl salvează progresiv ca .srt în {searchLang === 'ro' ? 'română' : 'engleză'}.
                     </p>
                   </div>
                   {subtitleGenStatus?.aiConfigured === false ? (
-                    <span className="text-xs text-slate-400">
-                      Disponibil doar în modul AI Studio
-                    </span>
+                    onRefreshSubGenStatus && (
+                      <button
+                        type="button"
+                        onClick={onRefreshSubGenStatus}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5 text-amber-400" />
+                        Verifică motorul
+                      </button>
+                    )
                   ) : activeJob ? (
                     <button
                       type="button"
@@ -500,6 +523,30 @@ export function SubtitlesView({
                     </button>
                   )}
                 </div>
+
+                {subtitleGenStatus?.aiConfigured === false && (
+                  <div className="space-y-2.5 rounded-xl sm:rounded-lg border border-amber-500/25 bg-[#0b0f17] p-3.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium text-slate-200">
+                        Activează transcrierea locală direct pe NAS (Whisper offline, gratuit):
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyWhisperCmd()}
+                        className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+                      >
+                        {copiedWhisperCmd ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                        {copiedWhisperCmd ? 'Copiat' : 'Copiază comanda SSH'}
+                      </button>
+                    </div>
+                    <pre className="font-mono-tabular overflow-x-auto rounded-lg border border-white/10 bg-black/50 p-2.5 text-[11px] leading-relaxed text-slate-300">
+                      {whisperInstallCmd}
+                    </pre>
+                    <p className="text-[11px] text-slate-400">
+                      Rulează comanda o singură dată în PowerShell (SSH pe NAS), apoi apasă „Verifică motorul”.
+                    </p>
+                  </div>
+                )}
 
                 {activeJob && (
                   <div className="space-y-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] p-3">

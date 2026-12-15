@@ -161,6 +161,8 @@ export interface SubtitleGenJob {
 
 export interface SubtitleGenStatusResponse {
   aiConfigured: boolean;
+  whisperAvailable?: boolean;
+  engine?: 'gemini' | 'whisper-local' | 'none';
   ffmpegAvailable: boolean;
   activeJob: SubtitleGenJob | null;
   queue: SubtitleGenJob[];

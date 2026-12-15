@@ -2455,6 +2455,51 @@ async function startServer() {
     }
   }
 
+  function resolveWhisperLocal(): { bin: string; model: string } | null {
+    const binCandidates = [
+      '/usr/local/bin/whisper-cli',
+      '/usr/bin/whisper-cli',
+      '/opt/whisper.cpp/build/bin/whisper-cli',
+      '/opt/whisper.cpp/main',
+    ];
+    const bin = binCandidates.find((p) => fs.existsSync(p));
+    if (!bin) return null;
+
+    const modelDirs = ['/opt/whisper.cpp/models', '/opt/cinenas/models'];
+    const preferredModels = [
+      'ggml-base-q5_1.bin',
+      'ggml-base.bin',
+      'ggml-tiny-q5_1.bin',
+      'ggml-tiny.bin',
+      'ggml-tiny.en-q5_1.bin',
+      'ggml-tiny.en.bin',
+    ];
+    for (const dir of modelDirs) {
+      if (!fs.existsSync(dir)) continue;
+      for (const name of preferredModels) {
+        const candidate = path.join(dir, name);
+        if (fs.existsSync(candidate) && fs.statSync(candidate).size > 1_000_000) {
+          return { bin, model: candidate };
+        }
+      }
+      try {
+        const entries = fs.readdirSync(dir);
+        const anyBin = entries.find(
+          (f) => f.startsWith('ggml-') && f.endsWith('.bin') && !f.includes('for-tests'),
+        );
+        if (anyBin) {
+          const candidate = path.join(dir, anyBin);
+          if (fs.statSync(candidate).size > 1_000_000) {
+            return { bin, model: candidate };
+          }
+        }
+      } catch {
+        // ignore unreadable model dir
+      }
+    }
+    return null;
+  }
+
   function extractAudioChunkMp3(
     videoPath: string,
     offsetSec: number,
@@ -2503,6 +2548,173 @@ async function startServer() {
     });
   }
 
+  function extractAudioChunkWav(
+    videoPath: string,
+    offsetSec: number,
+    durationSec: number,
+    outWavPath: string,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const args = [
+        '-y',
+        '-ss',
+        offsetSec.toFixed(2),
+        '-i',
+        videoPath,
+        '-t',
+        durationSec.toFixed(2),
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        '-c:a',
+        'pcm_s16le',
+        '-f',
+        'wav',
+        outWavPath,
+      ];
+      const child = spawn(resolveFfmpegBin(), args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      activeSubGenChild = child;
+      let stderrTail = '';
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderrTail = (stderrTail + chunk.toString('utf8')).slice(-800);
+      });
+      child.on('error', (err) => reject(err));
+      child.on('close', (code, signal) => {
+        activeSubGenChild = null;
+        if (signal === 'SIGTERM') {
+          reject(new Error('Generare subtitrare oprită de utilizator'));
+          return;
+        }
+        if (code === 0 && fs.existsSync(outWavPath) && fs.statSync(outWavPath).size > 0) {
+          resolve();
+        } else {
+          reject(new Error(stderrTail.trim().split('\n').pop() || `ffmpeg wav extract cod ${code}`));
+        }
+      });
+    });
+  }
+
+  async function translateTextFree(text: string, targetLang: 'ro' | 'en'): Promise<string> {
+    const clean = text.trim();
+    if (!clean) return '';
+    try {
+      const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${targetLang}&dt=t&q=${encodeURIComponent(clean)}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      if (!res.ok) return clean;
+      const json = (await res.json()) as unknown[];
+      const parts = Array.isArray(json[0]) ? (json[0] as unknown[]) : [];
+      const translated = parts
+        .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+        .join('')
+        .trim();
+      if (!translated) return clean;
+      return targetLang === 'ro' ? normalizeRomanianCedillas(translated) : translated;
+    } catch {
+      return clean;
+    }
+  }
+
+  async function transcribeAudioChunkWithWhisper(
+    wavPath: string,
+    clipDurationSec: number,
+    offsetSec: number,
+    targetLang: 'ro' | 'en',
+    whisperBin: string,
+    modelPath: string,
+  ): Promise<GeneratedCue[]> {
+    const jsonPath = `${wavPath}.json`;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const args = ['-m', modelPath, '-f', wavPath, '-l', 'auto', '-t', '2', '-oj'];
+        const child = spawn(whisperBin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+        activeSubGenChild = child;
+        let stderrTail = '';
+        child.stderr?.on('data', (chunk: Buffer) => {
+          stderrTail = (stderrTail + chunk.toString('utf8')).slice(-800);
+        });
+        child.on('error', (err) => reject(err));
+        child.on('close', (code, signal) => {
+          activeSubGenChild = null;
+          if (signal === 'SIGTERM') {
+            reject(new Error('Generare subtitrare oprită de utilizator'));
+            return;
+          }
+          if (code === 0 && fs.existsSync(jsonPath)) {
+            resolve();
+          } else {
+            reject(
+              new Error(
+                stderrTail.trim().split('\n').pop() || `whisper-cli a ieșit cu codul ${code}`,
+              ),
+            );
+          }
+        });
+      });
+
+      const parsed = JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as {
+        result?: { language?: string };
+        transcription?: Array<{
+          offsets?: { from?: number; to?: number };
+          text?: string;
+        }>;
+      };
+
+      const detectedLang = (parsed.result?.language || '').toLowerCase();
+      const rawSegments = Array.isArray(parsed.transcription) ? parsed.transcription : [];
+      const validRows: Array<{ start: number; end: number; text: string }> = [];
+
+      for (const seg of rawSegments) {
+        const text = String(seg.text || '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!text) continue;
+        if (/^(\[.*\]|\(.*\)|♪+|thanks for watching\.?|subtitles by.*)$/i.test(text)) {
+          continue;
+        }
+        const relStart = Math.max(0, Math.min(clipDurationSec - 0.2, Number(seg.offsets?.from || 0) / 1000));
+        const rawEnd = Number(seg.offsets?.to || (relStart + 2) * 1000) / 1000;
+        const relEnd = Math.max(relStart + 0.5, Math.min(clipDurationSec, rawEnd));
+        if (!Number.isFinite(relStart) || !Number.isFinite(relEnd)) continue;
+        validRows.push({ start: offsetSec + relStart, end: offsetSec + relEnd, text });
+      }
+
+      const needsTranslate =
+        validRows.length > 0 && (!detectedLang || detectedLang !== targetLang);
+
+      if (!needsTranslate) {
+        return validRows.map((r) => ({
+          startSec: r.start,
+          endSec: r.end,
+          text: targetLang === 'ro' ? normalizeRomanianCedillas(r.text) : r.text,
+        }));
+      }
+
+      const translatedCues: GeneratedCue[] = [];
+      for (let i = 0; i < validRows.length; i += 4) {
+        const batch = validRows.slice(i, i + 4);
+        const texts = await Promise.all(
+          batch.map((row) => translateTextFree(row.text, targetLang)),
+        );
+        batch.forEach((row, idx) => {
+          translatedCues.push({
+            startSec: row.start,
+            endSec: row.end,
+            text: texts[idx] || row.text,
+          });
+        });
+      }
+      return translatedCues;
+    } finally {
+      try {
+        if (fs.existsSync(jsonPath)) fs.unlinkSync(jsonPath);
+      } catch {
+        // ignore json cleanup
+      }
+    }
+  }
+
   async function processNextSubGenJob(): Promise<void> {
     if (activeSubGenJob || subGenQueue.length === 0) return;
     const job = subGenQueue.shift();
@@ -2511,10 +2723,17 @@ async function startServer() {
     activeSubGenJob = job;
     job.status = 'probing';
     job.startedAt = Date.now();
-    const tempChunkPath = path.join(path.dirname(job.videoPath), `.subgen.${Date.now()}.mp3`);
+    const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
+    const whisperLocal = hasGemini ? null : resolveWhisperLocal();
+    const tempChunkPath = path.join(
+      path.dirname(job.videoPath),
+      hasGemini ? `.subgen.${Date.now()}.mp3` : `.subgen.${Date.now()}.wav`,
+    );
 
     try {
-      getGeminiClient();
+      if (!hasGemini && !whisperLocal) {
+        throw new Error('Instalează motorul local whisper.cpp pe NAS din tab-ul Subtitrări.');
+      }
       const hasFfmpeg = await isFfmpegInstalled();
       if (!hasFfmpeg) {
         throw new Error('ffmpeg nu este instalat pe NAS. Rulează pe SSH: apt-get install -y ffmpeg');
@@ -2528,7 +2747,7 @@ async function startServer() {
         throw new Error('Nu am putut determina durata fișierului video.');
       }
 
-      const CHUNK_SEC = 120;
+      const CHUNK_SEC = hasGemini ? 120 : 60;
       const totalChunks = Math.max(1, Math.ceil(probe.durationSec / CHUNK_SEC));
       job.totalChunks = totalChunks;
       job.status = 'generating';
@@ -2551,19 +2770,34 @@ async function startServer() {
         const remainingSec = Math.max(1, probe.durationSec - offsetSec);
         const clipSec = Math.min(CHUNK_SEC, remainingSec);
 
-        await extractAudioChunkMp3(job.videoPath, offsetSec, clipSec, tempChunkPath);
-        if (job.cancelRequested) {
-          throw new Error('Generare subtitrare oprită de utilizator');
+        let chunkCues: GeneratedCue[] = [];
+        if (hasGemini) {
+          await extractAudioChunkMp3(job.videoPath, offsetSec, clipSec, tempChunkPath);
+          if (job.cancelRequested) {
+            throw new Error('Generare subtitrare oprită de utilizator');
+          }
+          const mp3Buf = fs.readFileSync(tempChunkPath);
+          chunkCues = await transcribeAudioChunkWithGemini(
+            mp3Buf.toString('base64'),
+            'audio/mp3',
+            clipSec,
+            offsetSec,
+            job.lang,
+          );
+        } else if (whisperLocal) {
+          await extractAudioChunkWav(job.videoPath, offsetSec, clipSec, tempChunkPath);
+          if (job.cancelRequested) {
+            throw new Error('Generare subtitrare oprită de utilizator');
+          }
+          chunkCues = await transcribeAudioChunkWithWhisper(
+            tempChunkPath,
+            clipSec,
+            offsetSec,
+            job.lang,
+            whisperLocal.bin,
+            whisperLocal.model,
+          );
         }
-
-        const mp3Buf = fs.readFileSync(tempChunkPath);
-        const chunkCues = await transcribeAudioChunkWithGemini(
-          mp3Buf.toString('base64'),
-          'audio/mp3',
-          clipSec,
-          offsetSec,
-          job.lang,
-        );
 
         if (chunkCues.length > 0) {
           allCues.push(...chunkCues);
@@ -2614,8 +2848,12 @@ async function startServer() {
 
   app.get('/api/subtitle/generate/status', async (_req: Request, res: Response) => {
     const ffmpegAvailable = await isFfmpegInstalled();
+    const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
+    const whisperLocal = resolveWhisperLocal();
     res.json({
-      aiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      aiConfigured: Boolean(hasGemini || whisperLocal),
+      whisperAvailable: Boolean(whisperLocal),
+      engine: hasGemini ? 'gemini' : whisperLocal ? 'whisper-local' : 'none',
       ffmpegAvailable,
       activeJob: toPublicSubGenJob(activeSubGenJob),
       queue: subGenQueue.map((j) => toPublicSubGenJob(j)),
@@ -2626,10 +2864,12 @@ async function startServer() {
   app.post('/api/subtitle/generate/start', async (req: Request, res: Response) => {
     const { videoId, lang = 'ro', startAtSec = 0 } = req.body || {};
     const cfg = loadConfig();
+    const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
+    const whisperLocal = resolveWhisperLocal();
 
-    if (!process.env.GEMINI_API_KEY?.trim()) {
+    if (!hasGemini && !whisperLocal) {
       res.status(400).json({
-        error: 'Transcrierea automată din sunet este activă doar când serverul rulează cu serviciul AI conectat. Folosește descărcarea online gratuită sau încarcă un .srt.',
+        error: 'Motorul local whisper.cpp nu este instalat încă pe NAS. Copiază comanda de instalare din tab-ul Subtitrări.',
       });
       return;
     }

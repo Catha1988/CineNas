@@ -1274,6 +1274,7 @@ export default function App() {
             subtitleGenError={subtitleGenError}
             onStartSubtitleGen={(videoId, lang) => void handleStartSubtitleGen(videoId, lang, 0)}
             onCancelSubtitleGen={(jobId) => void handleCancelSubtitleGen(jobId)}
+            onRefreshSubGenStatus={() => void fetchSubtitleGenStatus()}
             onRefreshLibrary={() => void fetchLibrary()}
             onOpenSettings={() => handleSwitchTab('settings')}
           />
