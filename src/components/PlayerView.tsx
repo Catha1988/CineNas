@@ -24,6 +24,7 @@ import type {
   MediaItem,
   SubtitleGenStatusResponse,
 } from '../types';
+import { apiFetch, withMediaToken } from '../utils/auth';
 import {
   fileToBase64,
   formatBytes,
@@ -249,7 +250,7 @@ export function PlayerView({
             reader.onerror = () => reject(reader.error);
             reader.readAsDataURL(blob);
           });
-          const res = await fetch('/api/subtitle/generate-chunk', {
+          const res = await apiFetch('/api/subtitle/generate-chunk', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -295,7 +296,7 @@ export function PlayerView({
     let cancelled = false;
     (async () => {
       try {
-        const res = await fetch('/api/subtitle/convert-preview', {
+        const res = await apiFetch('/api/subtitle/convert-preview', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ contentBase64: localSubBase64, offsetSeconds: offsetSec }),
@@ -336,7 +337,7 @@ export function PlayerView({
   }, [item, activeSubGenForItem, selectedSubId]);
 
   const videoSrc = useMemo(() => {
-    if (item) return `/api/stream?id=${encodeURIComponent(item.id)}`;
+    if (item) return withMediaToken(`/api/stream?id=${encodeURIComponent(item.id)}`) || null;
     return localVideoUrl;
   }, [item, localVideoUrl]);
 
@@ -348,14 +349,18 @@ export function PlayerView({
   const trackSrc = useMemo(() => {
     if (item) {
       if (selectedSubId === 'none') return null;
-      return `/api/subtitle?id=${encodeURIComponent(selectedSubId)}&offset=${offsetSec.toFixed(1)}&v=${liveSubRevision}`;
+      return (
+        withMediaToken(
+          `/api/subtitle?id=${encodeURIComponent(selectedSubId)}&offset=${offsetSec.toFixed(1)}&v=${liveSubRevision}`,
+        ) || null
+      );
     }
     return localSubBlobUrl || localAiBlobUrl;
   }, [item, selectedSubId, offsetSec, liveSubRevision, localSubBlobUrl, localAiBlobUrl]);
 
   const directStreamUrl = useMemo(() => {
     if (!item || typeof window === 'undefined') return '';
-    return `${window.location.origin}/api/stream?id=${encodeURIComponent(item.id)}`;
+    return withMediaToken(`${window.location.origin}/api/stream?id=${encodeURIComponent(item.id)}`) || '';
   }, [item]);
 
   const handleTimeUpdate = () => {
@@ -445,7 +450,7 @@ export function PlayerView({
     setErrorMsg(null);
     try {
       const contentBase64 = await fileToBase64(file);
-      const res = await fetch('/api/subtitle/upload', {
+      const res = await apiFetch('/api/subtitle/upload', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -474,7 +479,7 @@ export function PlayerView({
     setStatusMsg(null);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/subtitle/auto', {
+      const res = await apiFetch('/api/subtitle/auto', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -513,7 +518,7 @@ export function PlayerView({
     setStatusMsg(null);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/subtitle/translate', {
+      const res = await apiFetch('/api/subtitle/translate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

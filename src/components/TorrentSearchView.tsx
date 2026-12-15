@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import type { TorrentSearchItem, TorrentSearchResponse } from '../types';
+import { apiFetch } from '../utils/auth';
 import { formatBytes } from '../utils/format';
 
 interface TorrentSearchViewProps {
@@ -93,7 +94,7 @@ export function TorrentSearchView({
     setQualityFilter('ALL');
     setSourceFilter('ALL');
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/torrents/search?q=${encodeURIComponent(trimmed)}&category=${encodeURIComponent(cat)}`,
       );
       const json = (await res.json()) as TorrentSearchResponse;
@@ -137,7 +138,7 @@ export function TorrentSearchView({
     setAddingId(item.id);
     setActionError(null);
     try {
-      const res = await fetch('/api/torrents/add', {
+      const res = await apiFetch('/api/torrents/add', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

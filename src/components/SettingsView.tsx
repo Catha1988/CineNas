@@ -1,10 +1,26 @@
-import { useEffect, useState } from 'react';
-import { Check, Copy, GitBranch, RefreshCw, Save, Terminal } from 'lucide-react';
-import type { AppConfig } from '../types';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Check,
+  Copy,
+  ExternalLink,
+  GitBranch,
+  Globe,
+  KeyRound,
+  Lock,
+  Power,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+  Terminal,
+} from 'lucide-react';
+import type { AppConfig, AuthStatusResponse, RemoteAccessStatus } from '../types';
+import { apiFetch } from '../utils/auth';
 
 interface SettingsViewProps {
   config: AppConfig;
   runningOnNas: boolean;
+  authStatus: AuthStatusResponse | null;
+  onAuthUpdated: (opts: { username?: string; token?: string; mediaToken?: string; cleared?: boolean }) => void;
   onSaveConfig: (next: AppConfig) => Promise<void>;
 }
 
@@ -15,7 +31,13 @@ interface GitStatusInfo {
   remoteUrl?: string;
 }
 
-export function SettingsView({ config, runningOnNas, onSaveConfig }: SettingsViewProps) {
+export function SettingsView({
+  config,
+  runningOnNas,
+  authStatus,
+  onAuthUpdated,
+  onSaveConfig,
+}: SettingsViewProps) {
   const [mediaDirsText, setMediaDirsText] = useState(config.mediaDirs.join('\n'));
   const [transmissionRpcUrl, setTransmissionRpcUrl] = useState(config.transmissionRpcUrl);
   const [transmissionUsername, setTransmissionUsername] = useState(config.transmissionUsername);
@@ -30,11 +52,50 @@ export function SettingsView({ config, runningOnNas, onSaveConfig }: SettingsVie
   const [gitMsg, setGitMsg] = useState<string | null>(null);
   const [gitErr, setGitErr] = useState<string | null>(null);
 
+  // Private account credentials state
+  const [authUsernameInput, setAuthUsernameInput] = useState(authStatus?.username || 'admin');
+  const [authPasswordInput, setAuthPasswordInput] = useState('');
+  const [savingCreds, setSavingCreds] = useState(false);
+  const [credsMsg, setCredsMsg] = useState<string | null>(null);
+  const [credsErr, setCredsErr] = useState<string | null>(null);
+
+  // Remote private access (Cloudflare Tunnel + Tailscale) state
+  const [remoteStatus, setRemoteStatus] = useState<RemoteAccessStatus | null>(null);
+  const [remoteMode, setRemoteMode] = useState<'quick' | 'token'>('quick');
+  const [tunnelTokenInput, setTunnelTokenInput] = useState('');
+  const [remoteAutoStart, setRemoteAutoStart] = useState(false);
+  const [remoteBusy, setRemoteBusy] = useState(false);
+  const [remoteErr, setRemoteErr] = useState<string | null>(null);
+  const [copiedRemoteUrl, setCopiedRemoteUrl] = useState(false);
+  const [copiedTailscaleCmd, setCopiedTailscaleCmd] = useState(false);
+  const [showRemoteLogs, setShowRemoteLogs] = useState(false);
+  const [tailscaleBusy, setTailscaleBusy] = useState(false);
+
+  useEffect(() => {
+    if (authStatus?.username) {
+      setAuthUsernameInput(authStatus.username);
+    }
+  }, [authStatus?.username]);
+
+  const fetchRemoteStatus = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/remote/status');
+      if (res.ok) {
+        const json = (await res.json()) as RemoteAccessStatus;
+        setRemoteStatus(json);
+        setRemoteMode(json.mode || 'quick');
+        setRemoteAutoStart(Boolean(json.autoStart));
+      }
+    } catch {
+      // ignore status poll errors
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     (async () => {
       try {
-        const res = await fetch('/api/system/git-status');
+        const res = await apiFetch('/api/system/git-status');
         if (res.ok && active) {
           setGitStatus((await res.json()) as GitStatusInfo);
         }
@@ -42,17 +103,187 @@ export function SettingsView({ config, runningOnNas, onSaveConfig }: SettingsVie
         // ignore
       }
     })();
+    void fetchRemoteStatus();
     return () => {
       active = false;
     };
-  }, []);
+  }, [fetchRemoteStatus]);
+
+  // Poll tunnel status while installing or starting
+  useEffect(() => {
+    if (remoteStatus?.status !== 'installing' && remoteStatus?.status !== 'starting') return;
+    const timer = window.setInterval(() => {
+      void fetchRemoteStatus();
+    }, 1800);
+    return () => window.clearInterval(timer);
+  }, [remoteStatus?.status, fetchRemoteStatus]);
+
+  const handleSaveCredentials = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingCreds(true);
+    setCredsMsg(null);
+    setCredsErr(null);
+    try {
+      const res = await apiFetch('/api/auth/set-credentials', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: authUsernameInput.trim(),
+          password: authPasswordInput,
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        username?: string;
+        token?: string;
+        mediaToken?: string;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(json.error || 'Nu s-a putut salva contul');
+      setAuthPasswordInput('');
+      setCredsMsg(`Cont privat activ pentru „${json.username}”. Accesul cere acum user și parolă.`);
+      onAuthUpdated({
+        username: json.username,
+        token: json.token,
+        mediaToken: json.mediaToken,
+      });
+    } catch (err) {
+      setCredsErr(err instanceof Error ? err.message : 'Eroare la salvarea contului');
+    } finally {
+      setSavingCreds(false);
+    }
+  };
+
+  const handleClearCredentials = async () => {
+    setSavingCreds(true);
+    setCredsMsg(null);
+    setCredsErr(null);
+    try {
+      const res = await apiFetch('/api/auth/set-credentials', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clear: true }),
+      });
+      const json = (await res.json()) as { error?: string };
+      if (!res.ok) throw new Error(json.error || 'Nu s-a putut dezactiva parola');
+      setCredsMsg('Parola a fost dezactivată (acces liber doar în rețeaua locală).');
+      onAuthUpdated({ cleared: true });
+    } catch (err) {
+      setCredsErr(err instanceof Error ? err.message : 'Eroare la dezactivare');
+    } finally {
+      setSavingCreds(false);
+    }
+  };
+
+  const handleStartRemoteTunnel = async () => {
+    setRemoteBusy(true);
+    setRemoteErr(null);
+    setCredsErr(null);
+    try {
+      const res = await apiFetch('/api/remote/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: remoteMode,
+          tunnelToken: remoteMode === 'token' ? tunnelTokenInput.trim() || undefined : undefined,
+          autoStart: remoteAutoStart,
+          ...(!authStatus?.passwordEnabled
+            ? {
+                setupUsername: authUsernameInput.trim(),
+                setupPassword: authPasswordInput,
+              }
+            : {}),
+        }),
+      });
+      const json = (await res.json()) as RemoteAccessStatus & {
+        error?: string;
+        status?: RemoteAccessStatus;
+        auth?: { username: string; token: string; mediaToken: string };
+      };
+      if (!res.ok) {
+        if (json.status && typeof json.status === 'object') {
+          setRemoteStatus(json.status);
+        }
+        throw new Error(json.error || 'Nu s-a putut porni tunelul');
+      }
+      setRemoteStatus(json);
+      if (json.auth) {
+        setAuthPasswordInput('');
+        setCredsMsg(`Cont privat activ pentru „${json.auth.username}”.`);
+        onAuthUpdated(json.auth);
+      }
+      if (remoteMode === 'token' && tunnelTokenInput.trim()) {
+        setTunnelTokenInput('');
+      }
+    } catch (err) {
+      setRemoteErr(err instanceof Error ? err.message : 'Eroare la pornirea accesului de oriunde');
+    } finally {
+      setRemoteBusy(false);
+    }
+  };
+
+  const handleStopRemoteTunnel = async () => {
+    setRemoteBusy(true);
+    setRemoteErr(null);
+    try {
+      const res = await apiFetch('/api/remote/stop', { method: 'POST' });
+      if (res.ok) {
+        setRemoteStatus((await res.json()) as RemoteAccessStatus);
+      }
+    } finally {
+      setRemoteBusy(false);
+    }
+  };
+
+  const handleToggleAutoStart = async (checked: boolean) => {
+    setRemoteAutoStart(checked);
+    try {
+      const res = await apiFetch('/api/remote/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoStart: checked, mode: remoteMode }),
+      });
+      if (res.ok) {
+        setRemoteStatus((await res.json()) as RemoteAccessStatus);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleClearSavedToken = async () => {
+    setRemoteErr(null);
+    const res = await apiFetch('/api/remote/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tunnelToken: '' }),
+    });
+    if (res.ok) {
+      setRemoteStatus((await res.json()) as RemoteAccessStatus);
+    }
+  };
+
+  const handleConnectTailscale = async () => {
+    setTailscaleBusy(true);
+    setRemoteErr(null);
+    try {
+      const res = await apiFetch('/api/remote/tailscale-up', { method: 'POST' });
+      const json = (await res.json()) as RemoteAccessStatus & { error?: string };
+      if (!res.ok) throw new Error(json.error || 'Nu s-a putut porni Tailscale');
+      setRemoteStatus(json);
+    } catch (err) {
+      setRemoteErr(err instanceof Error ? err.message : 'Eroare Tailscale');
+    } finally {
+      setTailscaleBusy(false);
+    }
+  };
 
   const handleGitUpdate = async () => {
     setUpdatingGit(true);
     setGitMsg(null);
     setGitErr(null);
     try {
-      const res = await fetch('/api/system/update', {
+      const res = await apiFetch('/api/system/update', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
@@ -93,6 +324,8 @@ export function SettingsView({ config, runningOnNas, onSaveConfig }: SettingsVie
       setUpdatingGit(false);
     }
   };
+
+  const tailscaleInstallCmd = 'curl -fsSL https://tailscale.com/install.sh | sh && tailscale up';
 
   const nasDeployCommands = `apt-get update && apt-get install -y curl xz-utils unzip libatomic1 ffmpeg
 apt-get install -y subliminal || true
@@ -163,6 +396,15 @@ systemctl enable --now cinenas
     setTimeout(() => setCopiedBlock(false), 2000);
   };
 
+  const tunnelActive =
+    remoteStatus?.status === 'running' ||
+    remoteStatus?.status === 'starting' ||
+    remoteStatus?.status === 'installing';
+
+  const tailscaleHttpUrl = remoteStatus?.tailscaleIp
+    ? `http://${remoteStatus.tailscaleIp}:8080`
+    : undefined;
+
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:gap-8">
       <div className="min-w-0 space-y-5 sm:space-y-6 lg:col-span-6">
@@ -173,7 +415,7 @@ systemctl enable --now cinenas
           <p className="mt-1 text-xs sm:text-sm text-slate-400">
             {runningOnNas
               ? 'CineNAS rulează direct pe NAS și scanează folderele configurate mai jos.'
-              : 'Configurează căile de pe NAS326, conexiunea Transmission RPC și cheia opțională OpenSubtitles.'}
+              : 'Configurează căile de pe NAS326, conexiunea Transmission RPC și accesul privat.'}
           </p>
         </div>
 
@@ -267,6 +509,380 @@ systemctl enable --now cinenas
       </div>
 
       <div className="min-w-0 space-y-5 lg:col-span-6">
+        {/* Private Account & Remote Access Without Router */}
+        <div className="rounded-2xl sm:rounded-xl border border-amber-500/30 bg-[#121824] p-4 sm:p-6 space-y-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <ShieldCheck className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <h2 className="font-display text-base sm:text-lg font-semibold text-slate-100">
+                  Server Privat & Acces de oriunde (fără router)
+                </h2>
+                <p className="mt-1 text-xs text-slate-400">
+                  Intri pe CineNAS de pe telefon sau orice rețea fără port forwarding și fără logare în router. Nimeni nu poate accesa fără utilizator și parolă.
+                </p>
+              </div>
+            </div>
+            <span
+              className={`font-mono-tabular shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-semibold ${
+                authStatus?.passwordEnabled
+                  ? 'border border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                  : 'border border-amber-500/30 bg-amber-500/10 text-amber-300'
+              }`}
+            >
+              {authStatus?.passwordEnabled
+                ? `Blocat (${authStatus.username || 'activ'})`
+                : 'Necesită cont'}
+            </span>
+          </div>
+
+          {/* 1. User & Password Lock */}
+          <form onSubmit={handleSaveCredentials} className="space-y-3 border-t border-white/10 pt-4">
+            <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
+              <Lock className="h-3.5 w-3.5 text-amber-400" />
+              <span>1. Cont Privat (Utilizator & Parolă)</span>
+            </div>
+
+            {authStatus?.hasEnvCredentials ? (
+              <p className="rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2.5 text-xs text-slate-300">
+                Autentificarea este activă prin variabilele de mediu{' '}
+                <code className="text-amber-300">CINENAS_USERNAME</code> /{' '}
+                <code className="text-amber-300">CINENAS_PASSWORD</code> (utilizator:{' '}
+                <strong className="text-white">{authStatus.username}</strong>).
+              </p>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-slate-400">
+                      Utilizator
+                    </label>
+                    <input
+                      type="text"
+                      value={authUsernameInput}
+                      onChange={(e) => setAuthUsernameInput(e.target.value)}
+                      placeholder="ex: catalin"
+                      autoComplete="username"
+                      className="min-h-[44px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-slate-400">
+                      {authStatus?.passwordEnabled ? 'Parolă nouă' : 'Parolă (min. 6 caractere)'}
+                    </label>
+                    <input
+                      type="password"
+                      value={authPasswordInput}
+                      onChange={(e) => setAuthPasswordInput(e.target.value)}
+                      placeholder="••••••"
+                      autoComplete="new-password"
+                      className="min-h-[44px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={savingCreds || !authUsernameInput.trim() || authPasswordInput.length < 6}
+                    className="inline-flex min-h-[44px] sm:min-h-[36px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-amber-500/40 bg-amber-500/15 px-3.5 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 disabled:opacity-50"
+                  >
+                    <KeyRound className="h-3.5 w-3.5" />
+                    {savingCreds
+                      ? 'Se salvează...'
+                      : authStatus?.passwordEnabled
+                        ? 'Actualizează user / parolă'
+                        : 'Activează user & parolă'}
+                  </button>
+
+                  {authStatus?.passwordEnabled && !tunnelActive && (
+                    <button
+                      type="button"
+                      disabled={savingCreds}
+                      onClick={() => void handleClearCredentials()}
+                      className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center rounded-xl sm:rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-400 hover:bg-white/5 hover:text-red-300 disabled:opacity-50"
+                    >
+                      Dezactivează parola
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+
+            {credsMsg && <p className="text-xs font-medium text-emerald-400">{credsMsg}</p>}
+            {credsErr && <p className="text-xs font-medium text-red-400">{credsErr}</p>}
+          </form>
+
+          {/* 2. Encrypted Cloudflare Private Tunnel */}
+          <div className="space-y-3 border-t border-white/10 pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
+                <Globe className="h-3.5 w-3.5 text-amber-400" />
+                <span>2. Tunel Privat Criptat HTTPS (Cloudflare)</span>
+              </div>
+              {remoteStatus && (
+                <span className="font-mono-tabular text-[11px] text-slate-400">
+                  {remoteStatus.cloudflaredInstalled ? 'cloudflared pregătit' : `Auto-instalare (${remoteStatus.arch})`}
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] p-1">
+              <button
+                type="button"
+                disabled={tunnelActive}
+                onClick={() => setRemoteMode('quick')}
+                className={`min-h-[40px] sm:min-h-[34px] rounded-lg sm:rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-60 ${
+                  remoteMode === 'quick'
+                    ? 'bg-amber-500 text-slate-950 font-semibold'
+                    : 'text-slate-300 hover:bg-white/5'
+                }`}
+              >
+                Link instant privat
+              </button>
+              <button
+                type="button"
+                disabled={tunnelActive}
+                onClick={() => setRemoteMode('token')}
+                className={`min-h-[40px] sm:min-h-[34px] rounded-lg sm:rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-60 ${
+                  remoteMode === 'token'
+                    ? 'bg-amber-500 text-slate-950 font-semibold'
+                    : 'text-slate-300 hover:bg-white/5'
+                }`}
+              >
+                Token propriu (Domeniu fix)
+              </button>
+            </div>
+
+            {remoteMode === 'token' ? (
+              <div className="space-y-2">
+                <input
+                  type="password"
+                  value={tunnelTokenInput}
+                  onChange={(e) => setTunnelTokenInput(e.target.value)}
+                  placeholder={
+                    remoteStatus?.hasTunnelToken
+                      ? 'Token privat salvat (lasă gol ca să îl păstrezi)'
+                      : 'Lipește tokenul Cloudflare Tunnel din contul tău...'
+                  }
+                  className="font-mono-tabular min-h-[44px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-base sm:text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                  <span>
+                    În Cloudflare Zero Trust → Tunnels → îndreaptă spre{' '}
+                    <code className="text-slate-200">http://127.0.0.1:8080</code>.
+                  </span>
+                  {remoteStatus?.hasTunnelToken && !tunnelActive && (
+                    <button
+                      type="button"
+                      onClick={() => void handleClearSavedToken()}
+                      className="text-red-300 hover:underline"
+                    >
+                      Șterge token salvat
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-slate-400">
+                Generează o adresă HTTPS unică privată, criptată cap-coadă și neindexată de Google (<code className="text-slate-300">noindex</code>), accesibilă doar cu user-ul și parola ta.
+              </p>
+            )}
+
+            <label className="inline-flex min-h-[40px] sm:min-h-0 cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
+              <input
+                type="checkbox"
+                checked={remoteAutoStart}
+                onChange={(e) => void handleToggleAutoStart(e.target.checked)}
+                className="h-4 w-4 rounded border-white/20 bg-[#0b0f17] accent-amber-500 shrink-0"
+              />
+              <span>Pornește tunelul automat când pornește NAS-ul</span>
+            </label>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              {tunnelActive ? (
+                <button
+                  type="button"
+                  disabled={remoteBusy}
+                  onClick={() => void handleStopRemoteTunnel()}
+                  className="inline-flex min-h-[44px] sm:min-h-[38px] w-full sm:w-auto items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-red-500/40 bg-red-500/15 px-4 py-2 text-xs font-semibold text-red-200 hover:bg-red-500/25 disabled:opacity-60"
+                >
+                  <Power className="h-4 w-4" />
+                  {remoteBusy ? 'Se oprește...' : 'Oprește accesul extern'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={remoteBusy}
+                  onClick={() => void handleStartRemoteTunnel()}
+                  className="inline-flex min-h-[44px] sm:min-h-[38px] w-full sm:w-auto items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60"
+                >
+                  <Globe className="h-4 w-4" />
+                  {remoteBusy ? 'Se conectează...' : 'Pornește accesul de oriunde'}
+                </button>
+              )}
+
+              {remoteStatus && remoteStatus.logs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowRemoteLogs((v) => !v)}
+                  className="min-h-[44px] sm:min-h-[38px] rounded-xl sm:rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-400 hover:bg-white/5 hover:text-slate-200"
+                >
+                  {showRemoteLogs ? 'Ascunde log tunel' : 'Detalii tehnice'}
+                </button>
+              )}
+            </div>
+
+            {remoteStatus?.status === 'installing' && (
+              <p className="text-xs font-medium text-amber-300">
+                Se descarcă binar oficial cloudflared pe NAS... durează câteva secunde.
+              </p>
+            )}
+            {remoteStatus?.status === 'starting' && (
+              <p className="text-xs font-medium text-amber-300">
+                Se inițiază conexiunea criptată Cloudflare...
+              </p>
+            )}
+
+            {remoteStatus?.status === 'running' && (
+              <div className="space-y-2 rounded-xl sm:rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3.5">
+                <div className="text-xs font-semibold text-emerald-300">
+                  Acces privat activ (protejat cu user și parolă)
+                </div>
+                {remoteStatus.publicUrl ? (
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                    <a
+                      href={remoteStatus.publicUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="font-mono-tabular inline-flex items-center gap-1.5 break-all text-xs font-medium text-white underline decoration-emerald-400/50 hover:text-emerald-200"
+                    >
+                      <span>{remoteStatus.publicUrl}</span>
+                      <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!remoteStatus.publicUrl) return;
+                        void navigator.clipboard.writeText(remoteStatus.publicUrl);
+                        setCopiedRemoteUrl(true);
+                        window.setTimeout(() => setCopiedRemoteUrl(false), 2000);
+                      }}
+                      className="inline-flex min-h-[40px] sm:min-h-[32px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-emerald-400/30 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20"
+                    >
+                      {copiedRemoteUrl ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copiedRemoteUrl ? 'Copiat' : 'Copiază link'}
+                    </button>
+                  </div>
+                ) : (
+                  <p className="text-xs text-emerald-100/90">
+                    Tunelul privat cu token este conectat. Deschide domeniul configurat în Cloudflare Zero Trust și autentifică-te cu contul tău CineNAS.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {(remoteErr || remoteStatus?.error) && (
+              <p className="text-xs font-medium text-red-400">
+                {remoteErr || remoteStatus?.error}
+              </p>
+            )}
+
+            {showRemoteLogs && remoteStatus && remoteStatus.logs.length > 0 && (
+              <pre className="font-mono-tabular max-h-40 overflow-auto rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] p-3 text-[11px] leading-relaxed text-slate-400">
+                {remoteStatus.logs.join('\n')}
+              </pre>
+            )}
+          </div>
+
+          {/* 3. Tailscale Private Mesh (0 Public Exposure) */}
+          <div className="space-y-2.5 border-t border-white/10 pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-200">
+                3. Rețea Privată Invizibilă (Tailscale VPN — doar dispozitivele tale)
+              </span>
+              <span className="font-mono-tabular text-[11px] text-slate-400">
+                {remoteStatus?.tailscaleConnected
+                  ? 'Conectat'
+                  : remoteStatus?.tailscaleInstalled
+                    ? 'Neconectat'
+                    : 'Neinstalat'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-400">
+              Alternativă 100% invizibilă pe internet: doar telefonul și laptopul tău logate în Tailscale văd NAS-ul.
+            </p>
+
+            {remoteStatus?.tailscaleConnected && tailscaleHttpUrl ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl sm:rounded-lg border border-emerald-500/30 bg-[#0b0f17] px-3.5 py-2.5">
+                <div className="font-mono-tabular text-xs text-emerald-300">
+                  {tailscaleHttpUrl}
+                  {remoteStatus.tailscaleDns ? ` · http://${remoteStatus.tailscaleDns}:8080` : ''}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(tailscaleHttpUrl);
+                    setCopiedTailscaleCmd(true);
+                    window.setTimeout(() => setCopiedTailscaleCmd(false), 2000);
+                  }}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/10 px-2.5 py-1 text-xs text-slate-200 hover:bg-white/5"
+                >
+                  {copiedTailscaleCmd ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedTailscaleCmd ? 'Copiat' : 'Copiază IP'}
+                </button>
+              </div>
+            ) : remoteStatus?.tailscaleInstalled ? (
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  disabled={tailscaleBusy}
+                  onClick={() => void handleConnectTailscale()}
+                  className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 disabled:opacity-60"
+                >
+                  {tailscaleBusy ? 'Se generează link...' : 'Conectează NAS în Tailscale'}
+                </button>
+                {remoteStatus.tailscaleAuthUrl && (
+                  <a
+                    href={remoteStatus.tailscaleAuthUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-300 underline"
+                  >
+                    Autorizează NAS-ul în Tailscale
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {remoteStatus && !remoteStatus.tunSupported && (
+                  <p className="text-[11px] text-amber-300/90">
+                    Notă: <code className="text-amber-200">/dev/net/tun</code> nu este activ pe acest sistem — folosește Tunelul Privat Cloudflare de la punctul 2.
+                  </p>
+                )}
+                <div className="flex items-center justify-between gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2">
+                  <code className="font-mono-tabular truncate text-[11px] text-slate-300">
+                    {tailscaleInstallCmd}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(tailscaleInstallCmd);
+                      setCopiedTailscaleCmd(true);
+                      window.setTimeout(() => setCopiedTailscaleCmd(false), 2000);
+                    }}
+                    className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-lg border border-white/10 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-white/5"
+                  >
+                    {copiedTailscaleCmd ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                    {copiedTailscaleCmd ? 'Copiat' : 'Copiază'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
         <div className="rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-4 sm:p-6 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -335,3 +951,4 @@ systemctl enable --now cinenas
     </div>
   );
 }
+

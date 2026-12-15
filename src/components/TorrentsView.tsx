@@ -12,6 +12,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type { TorrentsResponse } from '../types';
+import { apiFetch } from '../utils/auth';
 import { fileToBase64, formatBytes, formatEta, formatSpeed } from '../utils/format';
 
 interface TorrentsViewProps {
@@ -45,7 +46,7 @@ export function TorrentsView({
     setFeedback(null);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/torrents/add', {
+      const res = await apiFetch('/api/torrents/add', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ magnet: magnetInput.trim(), downloadDir: targetDir }),
@@ -70,7 +71,7 @@ export function TorrentsView({
     setErrorMsg(null);
     try {
       const metainfoBase64 = await fileToBase64(file);
-      const res = await fetch('/api/torrents/add', {
+      const res = await apiFetch('/api/torrents/add', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ metainfoBase64, downloadDir: targetDir }),
@@ -90,7 +91,7 @@ export function TorrentsView({
   const handleAction = async (id: number, action: 'start' | 'stop' | 'remove' | 'removeData') => {
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/torrents/action', {
+      const res = await apiFetch('/api/torrents/action', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id, action }),

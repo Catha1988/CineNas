@@ -190,3 +190,34 @@ export interface SubtitleGenStatusResponse {
   queue: SubtitleGenJob[];
   history: SubtitleGenJob[];
 }
+
+export interface AuthStatusResponse {
+  passwordEnabled: boolean;
+  username?: string;
+  hasEnvCredentials: boolean;
+  authenticated: boolean;
+  viaTunnel: boolean;
+  blockedExternalUnsecured: boolean;
+  mediaToken?: string;
+}
+
+export interface RemoteAccessStatus {
+  cloudflaredInstalled: boolean;
+  cloudflaredPath?: string;
+  arch: string;
+  mode: 'quick' | 'token';
+  status: 'stopped' | 'installing' | 'starting' | 'running' | 'error';
+  publicUrl?: string;
+  error?: string;
+  autoStart: boolean;
+  hasTunnelToken: boolean;
+  tailscaleInstalled: boolean;
+  tailscaleConnected: boolean;
+  tailscaleIp?: string;
+  tailscaleDns?: string;
+  tailscaleAuthUrl?: string;
+  tunSupported: boolean;
+  startedAt?: number;
+  logs: string[];
+}
+

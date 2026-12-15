@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,7 +8,7 @@ import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import dotenv from 'dotenv';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 dotenv.config();
@@ -18,6 +19,8 @@ const __dirname = path.dirname(__filename);
 
 const DATA_DIR = path.resolve(__dirname, 'data');
 const CONFIG_FILE = path.join(DATA_DIR, 'cinenas-config.json');
+const AUTH_FILE = path.join(DATA_DIR, 'cinenas-auth.json');
+const BIN_DIR = path.join(DATA_DIR, 'bin');
 const METADATA_FILE = path.join(DATA_DIR, 'media-metadata.json');
 const POSTER_CACHE_DIR = path.join(DATA_DIR, 'posters');
 
@@ -546,6 +549,21 @@ interface ServerConfig {
   defaultDownloadDir: string;
   openSubtitlesApiKey: string;
   preferredSubLangs: string[];
+  remoteAutoStart?: boolean;
+  remoteMode?: 'quick' | 'token';
+  remoteTunnelToken?: string;
+}
+
+function sanitizePublicConfig(cfg: ServerConfig): Omit<ServerConfig, 'remoteTunnelToken' | 'remoteAutoStart' | 'remoteMode'> {
+  return {
+    mediaDirs: cfg.mediaDirs,
+    transmissionRpcUrl: cfg.transmissionRpcUrl,
+    transmissionUsername: cfg.transmissionUsername,
+    transmissionPassword: cfg.transmissionPassword,
+    defaultDownloadDir: cfg.defaultDownloadDir,
+    openSubtitlesApiKey: cfg.openSubtitlesApiKey,
+    preferredSubLangs: cfg.preferredSubLangs,
+  };
 }
 
 function detectNasMediaDirs(): string[] {
@@ -612,7 +630,7 @@ function loadConfig(): ServerConfig {
 
 function saveConfig(cfg: ServerConfig): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf8');
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), { encoding: 'utf8', mode: 0o600 });
 }
 
 function encodeId(absPath: string): string {
@@ -1934,12 +1952,784 @@ async function callTransmissionRpc(
   return json.arguments || {};
 }
 
+// ---- Authentication, Media Tickets & Private Remote Tunnel Access ----
+
+interface StoredAuthRecord {
+  username: string;
+  salt: string;
+  hash: string;
+  updatedAt: number;
+}
+
+const SESSION_SECRET = process.env.CINENAS_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+const MEDIA_SECRET = crypto.randomBytes(32).toString('hex');
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MEDIA_TICKET_TTL_MS = 12 * 60 * 60 * 1000;
+const activeSessions = new Map<string, { username: string; expiresAt: number }>();
+const loginFailures = new Map<string, { count: number; lockedUntil: number }>();
+
+function getEnvCredentials(): { username: string; password: string } | null {
+  const password = process.env.CINENAS_PASSWORD?.trim() || '';
+  if (!password) return null;
+  const username = process.env.CINENAS_USERNAME?.trim() || 'admin';
+  return { username, password };
+}
+
+function loadAuthRecord(): StoredAuthRecord | null {
+  try {
+    if (!fs.existsSync(AUTH_FILE)) return null;
+    const raw = JSON.parse(fs.readFileSync(AUTH_FILE, 'utf8')) as Partial<StoredAuthRecord>;
+    if (
+      typeof raw.username === 'string' &&
+      raw.username.trim() &&
+      typeof raw.salt === 'string' &&
+      typeof raw.hash === 'string'
+    ) {
+      return {
+        username: raw.username.trim(),
+        salt: raw.salt,
+        hash: raw.hash,
+        updatedAt: Number(raw.updatedAt) || Date.now(),
+      };
+    }
+  } catch {
+    // ignore corrupt auth file
+  }
+  return null;
+}
+
+function saveAuthRecord(username: string, password: string): StoredAuthRecord {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  const record: StoredAuthRecord = {
+    username: username.trim(),
+    salt,
+    hash,
+    updatedAt: Date.now(),
+  };
+  fs.writeFileSync(AUTH_FILE, JSON.stringify(record, null, 2), { encoding: 'utf8', mode: 0o600 });
+  return record;
+}
+
+function clearAuthRecord(): void {
+  if (fs.existsSync(AUTH_FILE)) {
+    fs.unlinkSync(AUTH_FILE);
+  }
+  activeSessions.clear();
+}
+
+function isPasswordConfigured(): boolean {
+  return Boolean(getEnvCredentials() || loadAuthRecord());
+}
+
+function getConfiguredUsername(): string | undefined {
+  const envCreds = getEnvCredentials();
+  if (envCreds) return envCreds.username;
+  return loadAuthRecord()?.username;
+}
+
+function timingSafeEqualText(a: string, b: string): boolean {
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+function verifyCredentials(usernameInput: string, passwordInput: string): string | null {
+  const cleanUser = usernameInput.trim();
+  const envCreds = getEnvCredentials();
+  if (envCreds) {
+    const userOk = timingSafeEqualText(cleanUser.toLowerCase(), envCreds.username.toLowerCase());
+    const passOk = timingSafeEqualText(passwordInput, envCreds.password);
+    return userOk && passOk ? envCreds.username : null;
+  }
+
+  const record = loadAuthRecord();
+  if (!record) return null;
+  const userOk = timingSafeEqualText(cleanUser.toLowerCase(), record.username.toLowerCase());
+  const derived = crypto.scryptSync(passwordInput, record.salt, 64);
+  const stored = Buffer.from(record.hash, 'hex');
+  const passOk = stored.length === derived.length && crypto.timingSafeEqual(derived, stored);
+  return userOk && passOk ? record.username : null;
+}
+
+function createSessionToken(username: string): string {
+  const raw = crypto.randomBytes(32).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(raw).digest('base64url').slice(0, 16);
+  const token = `${raw}.${sig}`;
+  activeSessions.set(token, { username, expiresAt: Date.now() + SESSION_TTL_MS });
+  return token;
+}
+
+function getBearerToken(req: Request): string {
+  const authHeader = String(req.headers.authorization || '');
+  if (!authHeader.toLowerCase().startsWith('bearer ')) return '';
+  return authHeader.slice(7).trim();
+}
+
+function isValidSessionToken(token: string): boolean {
+  if (!token) return false;
+  const entry = activeSessions.get(token);
+  if (!entry) return false;
+  if (entry.expiresAt < Date.now()) {
+    activeSessions.delete(token);
+    return false;
+  }
+  return true;
+}
+
+function createMediaTicket(): string {
+  const exp = Date.now() + MEDIA_TICKET_TTL_MS;
+  const payload = `${exp}.media`;
+  const sig = crypto.createHmac('sha256', MEDIA_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyMediaTicket(ticket: string): boolean {
+  if (!ticket) return false;
+  const parts = ticket.split('.');
+  if (parts.length !== 3) return false;
+  const [expStr, scope, sig] = parts;
+  if (scope !== 'media') return false;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || exp <= Date.now()) return false;
+  const expectedSig = crypto
+    .createHmac('sha256', MEDIA_SECRET)
+    .update(`${expStr}.${scope}`)
+    .digest('base64url');
+  return timingSafeEqualText(sig, expectedSig);
+}
+
+function isExternalTunnelRequest(req: Request): boolean {
+  return Boolean(req.headers['cf-ray'] || req.headers['cf-connecting-ip'] || req.headers['cf-visitor']);
+}
+
+const CLOUDFLARED_ASSETS: Record<string, string> = {
+  arm: 'cloudflared-linux-armhf',
+  arm64: 'cloudflared-linux-arm64',
+  x64: 'cloudflared-linux-amd64',
+};
+
+const TUNNEL_TOKEN_RE = /^[A-Za-z0-9._=-]{20,2048}$/;
+
+interface RemoteTunnelRuntimeState {
+  status: 'stopped' | 'installing' | 'starting' | 'running' | 'error';
+  mode: 'quick' | 'token';
+  publicUrl?: string;
+  error?: string;
+  startedAt?: number;
+  logs: string[];
+  child: ChildProcess | null;
+}
+
+const remoteTunnelState: RemoteTunnelRuntimeState = {
+  status: 'stopped',
+  mode: 'quick',
+  logs: [],
+  child: null,
+};
+
+function pushTunnelLog(line: string, redactToken?: string): void {
+  const clean = (redactToken ? line.split(redactToken).join('[TOKEN]') : line).trim();
+  if (!clean) return;
+  remoteTunnelState.logs.push(clean);
+  if (remoteTunnelState.logs.length > 30) {
+    remoteTunnelState.logs.splice(0, remoteTunnelState.logs.length - 30);
+  }
+}
+
+function detectCloudflaredBinary(): string | null {
+  const candidates = [
+    path.join(BIN_DIR, 'cloudflared'),
+    '/usr/local/bin/cloudflared',
+    '/usr/bin/cloudflared',
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+        return p;
+      }
+    } catch {
+      // ignore stat errors
+    }
+  }
+  return null;
+}
+
+async function ensureCloudflaredInstalled(): Promise<string> {
+  const existing = detectCloudflaredBinary();
+  if (existing) return existing;
+
+  if (process.platform !== 'linux') {
+    throw new Error('Tunelul Cloudflare integrat se instalează automat pe NAS Linux (Debian ARM/x64).');
+  }
+  const asset = CLOUDFLARED_ASSETS[os.arch()];
+  if (!asset) {
+    throw new Error(`Arhitectură nesuportată pentru cloudflared: ${os.arch()}`);
+  }
+
+  remoteTunnelState.status = 'installing';
+  remoteTunnelState.error = undefined;
+  pushTunnelLog(`Se descarcă ${asset} de pe GitHub Releases...`);
+
+  const downloadUrl = `https://github.com/cloudflare/cloudflared/releases/latest/download/${asset}`;
+  const res = await fetch(downloadUrl, {
+    redirect: 'follow',
+    headers: { 'User-Agent': 'CineNAS/1.0' },
+    signal: AbortSignal.timeout(120000),
+  });
+  if (!res.ok) {
+    throw new Error(`Descărcarea cloudflared a eșuat (HTTP ${res.status}).`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length < 5_000_000) {
+    throw new Error('Fișierul cloudflared descărcat este incomplet.');
+  }
+
+  fs.mkdirSync(BIN_DIR, { recursive: true });
+  const target = path.join(BIN_DIR, 'cloudflared');
+  const tmp = `${target}.tmp`;
+  fs.writeFileSync(tmp, buf, { mode: 0o755 });
+  fs.chmodSync(tmp, 0o755);
+  fs.renameSync(tmp, target);
+  pushTunnelLog(`cloudflared instalat în ${target} (${Math.round(buf.length / 1024 / 1024)} MB).`);
+  return target;
+}
+
+function stopCloudflareTunnel(): void {
+  const proc = remoteTunnelState.child;
+  remoteTunnelState.child = null;
+  if (proc && !proc.killed) {
+    try {
+      proc.kill('SIGTERM');
+      setTimeout(() => {
+        try {
+          if (!proc.killed) proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }, 1500);
+    } catch {
+      // ignore kill error
+    }
+  }
+  remoteTunnelState.status = 'stopped';
+  remoteTunnelState.publicUrl = undefined;
+  remoteTunnelState.startedAt = undefined;
+}
+
+async function startCloudflareTunnel(
+  port: number,
+  requestedMode: 'quick' | 'token',
+  tokenOverride?: string,
+): Promise<void> {
+  if (!isPasswordConfigured()) {
+    throw new Error('Setează mai întâi un utilizator și o parolă înainte de a porni accesul extern.');
+  }
+
+  const cfg = loadConfig();
+  const mode: 'quick' | 'token' = requestedMode === 'token' ? 'token' : 'quick';
+  const token = (tokenOverride ?? cfg.remoteTunnelToken ?? '').trim();
+
+  if (mode === 'token' && !TUNNEL_TOKEN_RE.test(token)) {
+    throw new Error('Tokenul Cloudflare Tunnel este invalid sau lipsește.');
+  }
+
+  if (remoteTunnelState.child) {
+    stopCloudflareTunnel();
+  }
+
+  remoteTunnelState.mode = mode;
+  remoteTunnelState.error = undefined;
+  remoteTunnelState.publicUrl = undefined;
+  remoteTunnelState.logs = [];
+
+  const binPath = await ensureCloudflaredInstalled();
+  const args =
+    mode === 'token'
+      ? ['tunnel', '--no-autoupdate', 'run', '--token', token]
+      : ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${port}`];
+
+  remoteTunnelState.status = 'starting';
+  remoteTunnelState.startedAt = Date.now();
+  pushTunnelLog(
+    mode === 'token'
+      ? 'Se pornește tunelul privat cu token Cloudflare...'
+      : `Se pornește tunelul criptat către http://127.0.0.1:${port}...`,
+  );
+
+  const child = spawn(binPath, args, {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    shell: false,
+  });
+  remoteTunnelState.child = child;
+
+  const handleChunk = (chunk: Buffer) => {
+    const text = chunk.toString('utf8');
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      pushTunnelLog(line, mode === 'token' ? token : undefined);
+
+      if (mode === 'quick') {
+        const match = line.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com\b/i);
+        if (match) {
+          remoteTunnelState.publicUrl = match[0];
+          remoteTunnelState.status = 'running';
+          remoteTunnelState.error = undefined;
+        }
+      } else if (/Registered tunnel connection/i.test(line)) {
+        remoteTunnelState.status = 'running';
+        remoteTunnelState.error = undefined;
+      }
+    }
+  };
+
+  child.stdout?.on('data', handleChunk);
+  child.stderr?.on('data', handleChunk);
+
+  child.on('error', (err) => {
+    if (remoteTunnelState.child === child) {
+      remoteTunnelState.child = null;
+      remoteTunnelState.status = 'error';
+      remoteTunnelState.error = `Eroare cloudflared: ${err.message}`;
+    }
+  });
+
+  child.on('exit', (code, signal) => {
+    if (remoteTunnelState.child === child) {
+      remoteTunnelState.child = null;
+      if (remoteTunnelState.status !== 'stopped') {
+        remoteTunnelState.status = code === 0 ? 'stopped' : 'error';
+        if (code !== 0) {
+          remoteTunnelState.error = `Tunelul s-a oprit (cod ${code ?? signal ?? 'necunoscut'}).`;
+        }
+      }
+    }
+  });
+
+  // Wait briefly (up to 10s) so first response often already includes the live URL
+  const getTunnelStatus = (): RemoteTunnelRuntimeState['status'] => remoteTunnelState.status;
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    const currentStatus = getTunnelStatus();
+    if (currentStatus === 'running' || currentStatus === 'error' || currentStatus === 'stopped') {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 350));
+  }
+}
+
+async function detectTailscaleInfo(): Promise<{
+  tailscaleInstalled: boolean;
+  tailscaleConnected: boolean;
+  tailscaleIp?: string;
+  tailscaleDns?: string;
+  tailscaleAuthUrl?: string;
+  tunSupported: boolean;
+}> {
+  const tunSupported = fs.existsSync('/dev/net/tun');
+  const candidates = ['/usr/bin/tailscale', '/usr/local/bin/tailscale'];
+  let bin = candidates.find((p) => fs.existsSync(p)) || '';
+  if (!bin && process.platform === 'linux') {
+    try {
+      const { stdout } = await execFileAsync('which', ['tailscale'], { timeout: 1500 });
+      bin = stdout.trim();
+    } catch {
+      bin = '';
+    }
+  }
+  if (!bin) {
+    return { tailscaleInstalled: false, tailscaleConnected: false, tunSupported };
+  }
+
+  try {
+    const { stdout } = await execFileAsync(bin, ['status', '--json'], { timeout: 2500 });
+    const parsed = JSON.parse(stdout) as {
+      BackendState?: string;
+      AuthURL?: string;
+      Self?: { TailscaleIPs?: string[]; DNSName?: string };
+    };
+    const ip4 = parsed.Self?.TailscaleIPs?.find((ip) => /^\d+\.\d+\.\d+\.\d+$/.test(ip));
+    const dns = parsed.Self?.DNSName ? parsed.Self.DNSName.replace(/\.$/, '') : undefined;
+    return {
+      tailscaleInstalled: true,
+      tailscaleConnected: parsed.BackendState === 'Running' && Boolean(ip4),
+      tailscaleIp: ip4,
+      tailscaleDns: dns,
+      tailscaleAuthUrl: parsed.AuthURL || undefined,
+      tunSupported,
+    };
+  } catch {
+    return { tailscaleInstalled: true, tailscaleConnected: false, tunSupported };
+  }
+}
+
+async function buildRemoteStatusPayload() {
+  const cfg = loadConfig();
+  const binPath = detectCloudflaredBinary();
+  const ts = await detectTailscaleInfo();
+  return {
+    cloudflaredInstalled: Boolean(binPath),
+    cloudflaredPath: binPath || undefined,
+    arch: `${os.platform()}/${os.arch()}`,
+    mode: remoteTunnelState.child ? remoteTunnelState.mode : cfg.remoteMode || 'quick',
+    status: remoteTunnelState.status,
+    publicUrl: remoteTunnelState.publicUrl,
+    error: remoteTunnelState.error,
+    autoStart: Boolean(cfg.remoteAutoStart),
+    hasTunnelToken: Boolean(cfg.remoteTunnelToken),
+    tailscaleInstalled: ts.tailscaleInstalled,
+    tailscaleConnected: ts.tailscaleConnected,
+    tailscaleIp: ts.tailscaleIp,
+    tailscaleDns: ts.tailscaleDns,
+    tailscaleAuthUrl: ts.tailscaleAuthUrl,
+    tunSupported: ts.tunSupported,
+    startedAt: remoteTunnelState.startedAt,
+    logs: remoteTunnelState.logs,
+  };
+}
+
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '25mb' }));
+
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+    next();
+  });
+
+  app.get('/robots.txt', (_req: Request, res: Response) => {
+    res.type('text/plain').send('User-agent: *\nDisallow: /\n');
+  });
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true });
+  });
+
+  app.get('/api/auth/status', (req: Request, res: Response) => {
+    const passwordEnabled = isPasswordConfigured();
+    const viaTunnel = isExternalTunnelRequest(req);
+    const blockedExternalUnsecured = viaTunnel && !passwordEnabled;
+    const token = getBearerToken(req);
+    const authenticated = passwordEnabled
+      ? isValidSessionToken(token)
+      : !blockedExternalUnsecured;
+
+    res.json({
+      passwordEnabled,
+      username: passwordEnabled ? getConfiguredUsername() : undefined,
+      hasEnvCredentials: Boolean(getEnvCredentials()),
+      authenticated,
+      viaTunnel,
+      blockedExternalUnsecured,
+      mediaToken: passwordEnabled && authenticated ? createMediaTicket() : undefined,
+    });
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    const passwordEnabled = isPasswordConfigured();
+    const viaTunnel = isExternalTunnelRequest(req);
+    if (viaTunnel && !passwordEnabled) {
+      res.status(403).json({
+        error: 'Accesul extern este blocat până setezi un utilizator și o parolă din rețeaua locală.',
+      });
+      return;
+    }
+
+    if (!passwordEnabled) {
+      res.json({ ok: true, authenticated: true });
+      return;
+    }
+
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const failState = loginFailures.get(clientIp);
+    if (failState && failState.lockedUntil > Date.now()) {
+      const waitSec = Math.ceil((failState.lockedUntil - Date.now()) / 1000);
+      res.status(429).json({
+        error: `Prea multe încercări eșuate. Încearcă din nou în ${waitSec} secunde.`,
+      });
+      return;
+    }
+
+    const username = typeof req.body?.username === 'string' ? req.body.username : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const verifiedUser = verifyCredentials(username, password);
+    if (!verifiedUser) {
+      const nextCount = (failState?.count || 0) + 1;
+      loginFailures.set(clientIp, {
+        count: nextCount,
+        lockedUntil: nextCount >= 5 ? Date.now() + 60_000 : 0,
+      });
+      res.status(401).json({ error: 'Utilizator sau parolă incorectă.' });
+      return;
+    }
+
+    loginFailures.delete(clientIp);
+    const token = createSessionToken(verifiedUser);
+    res.json({
+      ok: true,
+      username: verifiedUser,
+      token,
+      mediaToken: createMediaTicket(),
+    });
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    const token = getBearerToken(req);
+    if (token) activeSessions.delete(token);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/set-credentials', (req: Request, res: Response) => {
+    if (getEnvCredentials()) {
+      res.status(400).json({
+        error: 'Contul este blocat prin variabilele CINENAS_USERNAME / CINENAS_PASSWORD din systemd/.env.',
+      });
+      return;
+    }
+
+    const viaTunnel = isExternalTunnelRequest(req);
+    const configured = isPasswordConfigured();
+    if (viaTunnel && !configured) {
+      res.status(403).json({
+        error: 'Setarea inițială a contului este permisă doar din rețeaua locală.',
+      });
+      return;
+    }
+
+    if (configured && !isValidSessionToken(getBearerToken(req))) {
+      res.status(401).json({ error: 'Autentificare necesară pentru modificarea contului.' });
+      return;
+    }
+
+    const clear = Boolean(req.body?.clear);
+    if (clear) {
+      if (remoteTunnelState.status !== 'stopped') {
+        res.status(400).json({
+          error: 'Oprește mai întâi tunelul de acces extern înainte să dezactivezi parola.',
+        });
+        return;
+      }
+      clearAuthRecord();
+      res.json({ ok: true, passwordEnabled: false });
+      return;
+    }
+
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!/^[A-Za-z0-9._-]{3,40}$/.test(username)) {
+      res.status(400).json({
+        error: 'Utilizatorul trebuie să aibă între 3 și 40 caractere (litere, cifre, ., _, -).',
+      });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({
+        error: 'Parola trebuie să aibă cel puțin 6 caractere.',
+      });
+      return;
+    }
+
+    saveAuthRecord(username, password);
+    activeSessions.clear();
+    const token = createSessionToken(username);
+    res.json({
+      ok: true,
+      passwordEnabled: true,
+      username,
+      token,
+      mediaToken: createMediaTicket(),
+    });
+  });
+
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    if (req.path === '/health' || req.path.startsWith('/auth/')) {
+      next();
+      return;
+    }
+
+    const passwordEnabled = isPasswordConfigured();
+    const viaTunnel = isExternalTunnelRequest(req);
+    if (viaTunnel && !passwordEnabled) {
+      res.status(403).json({
+        error: 'Accesul extern este blocat până setezi un utilizator și o parolă din rețeaua locală.',
+      });
+      return;
+    }
+
+    if (!passwordEnabled) {
+      next();
+      return;
+    }
+
+    const bearer = getBearerToken(req);
+    if (isValidSessionToken(bearer)) {
+      next();
+      return;
+    }
+
+    const isMediaReadRoute =
+      req.method === 'GET' &&
+      (req.path === '/stream' || req.path === '/poster' || req.path === '/subtitle');
+    if (isMediaReadRoute && verifyMediaTicket(String(req.query.mt || ''))) {
+      next();
+      return;
+    }
+
+    res.status(401).json({ error: 'Autentificare necesară' });
+  });
+
+  app.get('/api/remote/status', async (_req: Request, res: Response) => {
+    res.json(await buildRemoteStatusPayload());
+  });
+
+  app.post('/api/remote/config', async (req: Request, res: Response) => {
+    const current = loadConfig();
+    const body = req.body || {};
+    const next: ServerConfig = {
+      ...current,
+      remoteAutoStart:
+        typeof body.autoStart === 'boolean' ? body.autoStart : Boolean(current.remoteAutoStart),
+      remoteMode: body.mode === 'token' || body.mode === 'quick' ? body.mode : current.remoteMode || 'quick',
+    };
+
+    if (typeof body.tunnelToken === 'string') {
+      const trimmed = body.tunnelToken.trim();
+      if (trimmed === '') {
+        next.remoteTunnelToken = undefined;
+      } else {
+        if (!TUNNEL_TOKEN_RE.test(trimmed)) {
+          res.status(400).json({ error: 'Format token Cloudflare invalid.' });
+          return;
+        }
+        next.remoteTunnelToken = trimmed;
+      }
+    }
+
+    saveConfig(next);
+    res.json(await buildRemoteStatusPayload());
+  });
+
+  app.post('/api/remote/start', async (req: Request, res: Response) => {
+    const body = req.body || {};
+    const viaTunnel = isExternalTunnelRequest(req);
+    let newlyIssuedAuth: { username: string; token: string; mediaToken: string } | null = null;
+
+    if (!isPasswordConfigured()) {
+      if (viaTunnel) {
+        res.status(403).json({
+          error: 'Configurează utilizatorul și parola din rețeaua locală înainte de accesul extern.',
+        });
+        return;
+      }
+      const setupUsername = typeof body.setupUsername === 'string' ? body.setupUsername.trim() : '';
+      const setupPassword = typeof body.setupPassword === 'string' ? body.setupPassword : '';
+      if (!setupUsername || !setupPassword) {
+        res.status(400).json({
+          error: 'Pentru protecție privată, setează mai întâi un utilizator și o parolă.',
+        });
+        return;
+      }
+      if (!/^[A-Za-z0-9._-]{3,40}$/.test(setupUsername)) {
+        res.status(400).json({
+          error: 'Utilizatorul trebuie să aibă 3–40 caractere (litere, cifre, ., _, -).',
+        });
+        return;
+      }
+      if (setupPassword.length < 6 || setupPassword.length > 128) {
+        res.status(400).json({ error: 'Parola trebuie să aibă cel puțin 6 caractere.' });
+        return;
+      }
+      saveAuthRecord(setupUsername, setupPassword);
+      activeSessions.clear();
+      newlyIssuedAuth = {
+        username: setupUsername,
+        token: createSessionToken(setupUsername),
+        mediaToken: createMediaTicket(),
+      };
+    }
+
+    const current = loadConfig();
+    const mode: 'quick' | 'token' =
+      body.mode === 'token' || body.mode === 'quick' ? body.mode : current.remoteMode || 'quick';
+    const nextCfg: ServerConfig = {
+      ...current,
+      remoteMode: mode,
+      remoteAutoStart:
+        typeof body.autoStart === 'boolean' ? body.autoStart : Boolean(current.remoteAutoStart),
+    };
+
+    if (typeof body.tunnelToken === 'string' && body.tunnelToken.trim()) {
+      const trimmedToken = body.tunnelToken.trim();
+      if (!TUNNEL_TOKEN_RE.test(trimmedToken)) {
+        res.status(400).json({ error: 'Tokenul Cloudflare introdus nu are un format valid.' });
+        return;
+      }
+      nextCfg.remoteTunnelToken = trimmedToken;
+    }
+    saveConfig(nextCfg);
+
+    try {
+      const serverPort = Number(process.env.PORT || 3000);
+      await startCloudflareTunnel(serverPort, mode, nextCfg.remoteTunnelToken);
+      const status = await buildRemoteStatusPayload();
+      res.json({
+        ...status,
+        ...(newlyIssuedAuth ? { auth: newlyIssuedAuth } : {}),
+      });
+    } catch (err) {
+      remoteTunnelState.status = 'error';
+      remoteTunnelState.error =
+        err instanceof Error ? err.message : 'Nu s-a putut porni tunelul Cloudflare.';
+      res.status(500).json({
+        error: remoteTunnelState.error,
+        status: await buildRemoteStatusPayload(),
+      });
+    }
+  });
+
+  app.post('/api/remote/stop', async (_req: Request, res: Response) => {
+    stopCloudflareTunnel();
+    res.json(await buildRemoteStatusPayload());
+  });
+
+  app.post('/api/remote/tailscale-up', async (_req: Request, res: Response) => {
+    const ts = await detectTailscaleInfo();
+    if (!ts.tailscaleInstalled) {
+      res.status(400).json({
+        error: 'Tailscale nu este instalat încă pe NAS. Folosește comanda de instalare din panou.',
+      });
+      return;
+    }
+    if (ts.tailscaleConnected) {
+      res.json(await buildRemoteStatusPayload());
+      return;
+    }
+
+    let authUrl = ts.tailscaleAuthUrl;
+    try {
+      const { stdout, stderr } = await execFileAsync('tailscale', ['up', '--timeout=5s'], {
+        timeout: 6500,
+      }).catch((e: { stdout?: string; stderr?: string }) => ({
+        stdout: String(e?.stdout || ''),
+        stderr: String(e?.stderr || ''),
+      }));
+      const combined = `${stdout}\n${stderr}`;
+      const m = combined.match(/https:\/\/login\.tailscale\.com\/\S+/i);
+      if (m) authUrl = m[0];
+    } catch {
+      // ignore timeout while waiting for user browser approval
+    }
+
+    const payload = await buildRemoteStatusPayload();
+    res.json({
+      ...payload,
+      tailscaleAuthUrl: authUrl || payload.tailscaleAuthUrl,
+    });
   });
 
   let updatingFromGit = false;
@@ -2046,6 +2836,7 @@ async function startServer() {
       });
 
       setTimeout(() => {
+        stopCloudflareTunnel();
         process.exit(0);
       }, 800);
     } catch (err) {
@@ -2058,13 +2849,14 @@ async function startServer() {
   });
 
   app.get('/api/config', (_req: Request, res: Response) => {
-    res.json(loadConfig());
+    res.json(sanitizePublicConfig(loadConfig()));
   });
 
   app.post('/api/config', (req: Request, res: Response) => {
     const current = loadConfig();
     const body = req.body || {};
     const next: ServerConfig = {
+      ...current,
       mediaDirs: Array.isArray(body.mediaDirs)
         ? body.mediaDirs.map((s: unknown) => String(s).trim()).filter(Boolean)
         : current.mediaDirs,
@@ -2080,7 +2872,7 @@ async function startServer() {
       preferredSubLangs: Array.isArray(body.preferredSubLangs) ? body.preferredSubLangs : current.preferredSubLangs,
     };
     saveConfig(next);
-    res.json(next);
+    res.json(sanitizePublicConfig(next));
   });
 
   app.get('/api/library', (_req: Request, res: Response) => {
@@ -2115,7 +2907,7 @@ async function startServer() {
           ? 'image/webp'
           : 'image/jpeg';
     res.setHeader('Content-Type', mime);
-    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Cache-Control', isPasswordConfigured() ? 'private, max-age=86400' : 'public, max-age=86400');
     fs.createReadStream(filePath).pipe(res);
   });
 
@@ -4994,7 +5786,24 @@ async function startServer() {
   const port = Number(process.env.PORT || 3000);
   app.listen(port, '0.0.0.0', () => {
     console.log(`CineNAS server running on http://0.0.0.0:${port}`);
+
+    const bootCfg = loadConfig();
+    if (bootCfg.remoteAutoStart && isPasswordConfigured()) {
+      const bootMode = bootCfg.remoteMode === 'token' ? 'token' : 'quick';
+      void startCloudflareTunnel(port, bootMode, bootCfg.remoteTunnelToken).catch((err) => {
+        remoteTunnelState.status = 'error';
+        remoteTunnelState.error =
+          err instanceof Error ? err.message : 'Auto-start tunel eșuat.';
+      });
+    }
   });
+
+  const handleShutdownSignal = () => {
+    stopCloudflareTunnel();
+    process.exit(0);
+  };
+  process.once('SIGTERM', handleShutdownSignal);
+  process.once('SIGINT', handleShutdownSignal);
 }
 
 startServer();

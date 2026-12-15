@@ -9,11 +9,14 @@ import {
   HardDrive,
   ImagePlus,
   Layers,
+  Lock,
+  LogOut,
   Play,
   Plus,
   RefreshCw,
   Search,
   Settings,
+  ShieldAlert,
   Square,
   Star,
   Subtitles,
@@ -29,6 +32,7 @@ import { TorrentSearchView } from './components/TorrentSearchView';
 import { TorrentsView } from './components/TorrentsView';
 import type {
   AppConfig,
+  AuthStatusResponse,
   ConverterStatusResponse,
   LibraryResponse,
   MediaItem,
@@ -37,6 +41,13 @@ import type {
   SubtitleGenStatusResponse,
   TorrentsResponse,
 } from './types';
+import {
+  apiFetch,
+  clearAuthTokens,
+  setAuthTokens,
+  setUnauthorizedHandler,
+  withMediaToken,
+} from './utils/auth';
 import { clearSavedProgress, fileToBase64, formatBytes, getSavedProgress } from './utils/format';
 import {
   buildLibraryEntries,
@@ -87,6 +98,13 @@ const MOBILE_TABS: Array<{
 ];
 
 export default function App() {
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [loginUsername, setLoginUsername] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginErr, setLoginErr] = useState<string | null>(null);
+
   const [activeTab, setActiveTab] = useState<NavTab>('library');
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [library, setLibrary] = useState<LibraryResponse>({
@@ -168,7 +186,7 @@ export default function App() {
 
   const fetchConfig = useCallback(async () => {
     try {
-      const res = await fetch('/api/config');
+      const res = await apiFetch('/api/config');
       if (res.ok) {
         const json = (await res.json()) as AppConfig;
         setConfig(json);
@@ -182,7 +200,7 @@ export default function App() {
   const fetchLibrary = useCallback(async () => {
     setLibraryLoading(true);
     try {
-      const res = await fetch('/api/library');
+      const res = await apiFetch('/api/library');
       if (res.ok) {
         const json = (await res.json()) as LibraryResponse;
         setLibrary(json);
@@ -195,7 +213,7 @@ export default function App() {
   const fetchTorrents = useCallback(async (quiet = false) => {
     if (!quiet) setTorrentsLoading(true);
     try {
-      const res = await fetch('/api/torrents');
+      const res = await apiFetch('/api/torrents');
       if (res.ok) {
         const json = (await res.json()) as TorrentsResponse;
         setTorrents(json);
@@ -207,7 +225,7 @@ export default function App() {
 
   const fetchConvertStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/convert/status');
+      const res = await apiFetch('/api/convert/status');
       if (res.ok) {
         const json = (await res.json()) as ConverterStatusResponse;
         setConverterStatus(json);
@@ -228,7 +246,7 @@ export default function App() {
 
   const fetchSubtitleGenStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/subtitle/generate/status');
+      const res = await apiFetch('/api/subtitle/generate/status');
       if (res.ok) {
         const json = (await res.json()) as SubtitleGenStatusResponse;
         setSubtitleGenStatus(json);
@@ -252,7 +270,7 @@ export default function App() {
 
   const fetchSeriesSubStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/series/subtitles/status');
+      const res = await apiFetch('/api/series/subtitles/status');
       if (res.ok) {
         const json = (await res.json()) as {
           activeJob: SeriesSubtitleBatchJob | null;
@@ -273,54 +291,180 @@ export default function App() {
     }
   }, [fetchLibrary]);
 
+  const checkAuthStatus = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/auth/status');
+      if (res.ok) {
+        const json = (await res.json()) as AuthStatusResponse;
+        setAuthStatus(json);
+        if (json.username) {
+          setLoginUsername((prev) => prev || json.username || '');
+        }
+      }
+    } finally {
+      setAuthChecking(false);
+    }
+  }, []);
+
   useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthStatus((prev) =>
+        prev ? { ...prev, authenticated: false, mediaToken: undefined } : prev,
+      );
+    });
+    void checkAuthStatus();
+    return () => setUnauthorizedHandler(null);
+  }, [checkAuthStatus]);
+
+  useEffect(() => {
+    if (!authStatus?.authenticated || authStatus.blockedExternalUnsecured) return;
     void fetchConfig();
     void fetchLibrary();
     void fetchTorrents();
     void fetchConvertStatus();
     void fetchSubtitleGenStatus();
     void fetchSeriesSubStatus();
-  }, [fetchConfig, fetchLibrary, fetchTorrents, fetchConvertStatus, fetchSubtitleGenStatus, fetchSeriesSubStatus]);
+  }, [
+    authStatus?.authenticated,
+    authStatus?.blockedExternalUnsecured,
+    fetchConfig,
+    fetchLibrary,
+    fetchTorrents,
+    fetchConvertStatus,
+    fetchSubtitleGenStatus,
+    fetchSeriesSubStatus,
+  ]);
 
   // Poll Transmission RPC every 3s while user views Torrents tab
   useEffect(() => {
-    if (activeTab !== 'torrents') return;
+    if (!authStatus?.authenticated || activeTab !== 'torrents') return;
     void fetchTorrents(true);
     const timer = window.setInterval(() => {
       void fetchTorrents(true);
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [activeTab, fetchTorrents]);
+  }, [authStatus?.authenticated, activeTab, fetchTorrents]);
 
   // Poll video converter progress while active or queued
   useEffect(() => {
-    if (!converterStatus.activeJob && converterStatus.queue.length === 0) return;
+    if (!authStatus?.authenticated || (!converterStatus.activeJob && converterStatus.queue.length === 0)) return;
     const timer = window.setInterval(() => {
       void fetchConvertStatus();
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [converterStatus.activeJob, converterStatus.queue.length, fetchConvertStatus]);
+  }, [authStatus?.authenticated, converterStatus.activeJob, converterStatus.queue.length, fetchConvertStatus]);
 
   // Poll subtitle generator progress while active or queued
   useEffect(() => {
-    if (!subtitleGenStatus.activeJob && subtitleGenStatus.queue.length === 0) return;
+    if (!authStatus?.authenticated || (!subtitleGenStatus.activeJob && subtitleGenStatus.queue.length === 0)) return;
     const timer = window.setInterval(() => {
       void fetchSubtitleGenStatus();
     }, 2500);
     return () => window.clearInterval(timer);
-  }, [subtitleGenStatus.activeJob, subtitleGenStatus.queue.length, fetchSubtitleGenStatus]);
+  }, [authStatus?.authenticated, subtitleGenStatus.activeJob, subtitleGenStatus.queue.length, fetchSubtitleGenStatus]);
 
   // Poll series batch subtitle downloader while active
   useEffect(() => {
-    if (!seriesSubActiveJob) return;
+    if (!authStatus?.authenticated || !seriesSubActiveJob) return;
     const timer = window.setInterval(() => {
       void fetchSeriesSubStatus();
     }, 2500);
     return () => window.clearInterval(timer);
-  }, [seriesSubActiveJob, fetchSeriesSubStatus]);
+  }, [authStatus?.authenticated, seriesSubActiveJob, fetchSeriesSubStatus]);
+
+  const handleLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginBusy(true);
+    setLoginErr(null);
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: loginUsername.trim(),
+          password: loginPassword,
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        username?: string;
+        token?: string;
+        mediaToken?: string;
+        error?: string;
+      };
+      if (!res.ok || !json.token) {
+        throw new Error(json.error || 'Autentificare eșuată');
+      }
+      setAuthTokens(json.token, json.mediaToken || '');
+      setLoginPassword('');
+      setAuthStatus((prev) => ({
+        passwordEnabled: true,
+        username: json.username || prev?.username,
+        hasEnvCredentials: prev?.hasEnvCredentials || false,
+        authenticated: true,
+        viaTunnel: prev?.viaTunnel || false,
+        blockedExternalUnsecured: false,
+        mediaToken: json.mediaToken,
+      }));
+    } catch (err) {
+      setLoginErr(err instanceof Error ? err.message : 'Eroare la autentificare');
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore
+    }
+    clearAuthTokens();
+    setAuthStatus((prev) =>
+      prev ? { ...prev, authenticated: false, mediaToken: undefined } : prev,
+    );
+  };
+
+  const handleAuthUpdated = (opts: {
+    username?: string;
+    token?: string;
+    mediaToken?: string;
+    cleared?: boolean;
+  }) => {
+    if (opts.cleared) {
+      clearAuthTokens();
+      setAuthStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              passwordEnabled: false,
+              username: undefined,
+              authenticated: !prev.blockedExternalUnsecured,
+              mediaToken: undefined,
+            }
+          : prev,
+      );
+      return;
+    }
+    if (opts.token) {
+      setAuthTokens(opts.token, opts.mediaToken || '');
+    }
+    setAuthStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            passwordEnabled: true,
+            username: opts.username || prev.username,
+            authenticated: true,
+            blockedExternalUnsecured: false,
+            mediaToken: opts.mediaToken || prev.mediaToken,
+          }
+        : prev,
+    );
+  };
 
   const handleSaveConfig = async (next: AppConfig) => {
-    const res = await fetch('/api/config', {
+    const res = await apiFetch('/api/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(next),
@@ -372,7 +516,7 @@ export default function App() {
     setEnriching(true);
     setEnrichMsg(null);
     try {
-      const res = await fetch('/api/library/enrich', {
+      const res = await apiFetch('/api/library/enrich', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(opts || {}),
@@ -402,7 +546,7 @@ export default function App() {
     setSeriesSubError(null);
     lastSeriesSubCountRef.current = 0;
     try {
-      const res = await fetch('/api/series/subtitles/start', {
+      const res = await apiFetch('/api/series/subtitles/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -422,7 +566,7 @@ export default function App() {
 
   const handleCancelSeriesSubtitles = async (jobId: string) => {
     try {
-      await fetch('/api/series/subtitles/cancel', {
+      await apiFetch('/api/series/subtitles/cancel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ jobId }),
@@ -437,7 +581,7 @@ export default function App() {
     setConvertError(null);
     setConvertFeedback(null);
     try {
-      const res = await fetch('/api/convert/start', {
+      const res = await apiFetch('/api/convert/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ videoId, deleteOriginal: deleteOrig }),
@@ -455,7 +599,7 @@ export default function App() {
     setConvertError(null);
     setConvertFeedback(null);
     try {
-      const res = await fetch('/api/convert/start', {
+      const res = await apiFetch('/api/convert/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ onlyAvi: true, deleteOriginal: deleteOriginalAfterConvert }),
@@ -471,7 +615,7 @@ export default function App() {
 
   const handleCancelConvert = async (jobId: string) => {
     try {
-      await fetch('/api/convert/cancel', {
+      await apiFetch('/api/convert/cancel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ jobId }),
@@ -485,7 +629,7 @@ export default function App() {
   const handleStartSubtitleGen = async (videoId: string, lang: 'ro' | 'en', startAtSec = 0) => {
     setSubtitleGenError(null);
     try {
-      const res = await fetch('/api/subtitle/generate/start', {
+      const res = await apiFetch('/api/subtitle/generate/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ videoId, lang, startAtSec }),
@@ -500,7 +644,7 @@ export default function App() {
 
   const handleCancelSubtitleGen = async (jobId: string) => {
     try {
-      await fetch('/api/subtitle/generate/cancel', {
+      await apiFetch('/api/subtitle/generate/cancel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ jobId }),
@@ -517,7 +661,7 @@ export default function App() {
     setDeleteErr(null);
     setDeleteFeedback(null);
     try {
-      const res = await fetch('/api/library/delete', {
+      const res = await apiFetch('/api/library/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ videoId: deleteTarget.id }),
@@ -763,7 +907,7 @@ export default function App() {
     setModalBusy(true);
     setModalErr(null);
     try {
-      const res = await fetch('/api/torrents/add', {
+      const res = await apiFetch('/api/torrents/add', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ magnet: modalMagnet.trim(), downloadDir: modalDir }),
@@ -788,7 +932,7 @@ export default function App() {
     setModalErr(null);
     try {
       const metainfoBase64 = await fileToBase64(file);
-      const res = await fetch('/api/torrents/add', {
+      const res = await apiFetch('/api/torrents/add', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ metainfoBase64, downloadDir: modalDir }),
@@ -925,7 +1069,7 @@ export default function App() {
         >
           {series.posterUrl && !brokenPosters[series.posterUrl] ? (
             <img
-              src={series.posterUrl}
+              src={withMediaToken(series.posterUrl)}
               alt={series.title}
               loading="lazy"
               onError={() =>
@@ -1036,7 +1180,7 @@ export default function App() {
       >
         {item.posterUrl && !brokenPosters[item.posterUrl] ? (
           <img
-            src={item.posterUrl}
+            src={withMediaToken(item.posterUrl)}
             alt={item.title}
             loading="lazy"
             onError={() =>
@@ -1155,6 +1299,108 @@ export default function App() {
       ? renderSeriesCard(entry)
       : renderMovieCard(entry.item, showFolderInMeta);
 
+  if (authChecking) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0b0f17] text-slate-300">
+        <div className="flex items-center gap-2.5 text-sm">
+          <RefreshCw className="h-4 w-4 animate-spin text-amber-400" />
+          <span>Se verifică accesul privat CineNAS...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (authStatus?.blockedExternalUnsecured) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0b0f17] px-4 text-slate-100">
+        <div className="w-full max-w-md space-y-4 rounded-2xl border border-amber-500/30 bg-[#121824] p-6 text-center shadow-2xl">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400">
+            <ShieldAlert className="h-6 w-6" />
+          </div>
+          <h1 className="font-display text-xl font-semibold text-slate-100">
+            Acces extern blocat temporar
+          </h1>
+          <p className="text-sm leading-relaxed text-slate-300">
+            Pentru siguranța NAS-ului tău, accesul din exterior este blocat până setezi un{' '}
+            <strong className="text-white">utilizator și o parolă</strong> din rețeaua locală de acasă (Setări → Server Privat).
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (authStatus?.passwordEnabled && !authStatus.authenticated) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0b0f17] px-4 text-slate-100">
+        <form
+          onSubmit={handleLoginSubmit}
+          className="w-full max-w-sm space-y-5 rounded-2xl border border-white/10 bg-[#121824] p-6 shadow-2xl"
+        >
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500 text-slate-950 shrink-0">
+              <Lock className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="font-display text-lg font-bold tracking-tight text-slate-100">
+                CineNAS Privat
+              </h1>
+              <p className="text-xs text-slate-400">
+                Introdu utilizatorul și parola pentru a intra pe server.
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                Utilizator
+              </label>
+              <input
+                type="text"
+                value={loginUsername}
+                onChange={(e) => setLoginUsername(e.target.value)}
+                autoComplete="username"
+                placeholder="ex: catalin"
+                required
+                className="min-h-[44px] w-full rounded-xl border border-white/10 bg-[#0b0f17] px-3.5 py-2.5 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                Parolă
+              </label>
+              <input
+                type="password"
+                value={loginPassword}
+                onChange={(e) => setLoginPassword(e.target.value)}
+                autoComplete="current-password"
+                placeholder="••••••"
+                required
+                className="min-h-[44px] w-full rounded-xl border border-white/10 bg-[#0b0f17] px-3.5 py-2.5 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          {loginErr && (
+            <p className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs font-medium text-red-300">
+              {loginErr}
+            </p>
+          )}
+
+          <button
+            type="submit"
+            disabled={loginBusy || !loginUsername.trim() || !loginPassword}
+            className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-50"
+          >
+            <Lock className="h-4 w-4" />
+            {loginBusy ? 'Se verifică...' : 'Intră în CineNAS'}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#0b0f17] text-slate-100">
       {/* Top Bar: sticky on desktop, natural scroll on mobile so bottom bar uses minimal viewport */}
@@ -1195,8 +1441,21 @@ export default function App() {
             })}
           </nav>
 
-          {/* Right actions: mobile Settings shortcut + primary CTA */}
+          {/* Right actions: lock/logout + mobile Settings shortcut + primary CTA */}
           <div className="flex items-center gap-2 shrink-0">
+            {authStatus?.passwordEnabled && (
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                aria-label="Blochează / Deconectare"
+                title="Blochează CineNAS"
+                className="inline-flex h-11 sm:h-9 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3 text-xs font-medium text-slate-300 hover:bg-white/5 hover:text-white whitespace-nowrap"
+              >
+                <LogOut className="h-4 w-4 text-amber-400" />
+                <span className="hidden sm:inline">Ieșire</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => handleSwitchTab('settings')}
@@ -1560,7 +1819,7 @@ export default function App() {
                   <div className="flex gap-3.5 sm:gap-4">
                     {activeSeries.posterUrl && !brokenPosters[activeSeries.posterUrl] ? (
                       <img
-                        src={activeSeries.posterUrl}
+                        src={withMediaToken(activeSeries.posterUrl)}
                         alt={activeSeries.title}
                         onError={() =>
                           setBrokenPosters((prev) =>
@@ -2129,6 +2388,8 @@ export default function App() {
           <SettingsView
             config={config}
             runningOnNas={library.runningOnNas}
+            authStatus={authStatus}
+            onAuthUpdated={handleAuthUpdated}
             onSaveConfig={handleSaveConfig}
           />
         )}

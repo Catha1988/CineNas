@@ -16,6 +16,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type { MediaItem, SubtitleGenStatusResponse, SubtitleSearchResult } from '../types';
+import { apiFetch } from '../utils/auth';
 import { fileToBase64 } from '../utils/format';
 
 interface SubtitlesViewProps {
@@ -84,7 +85,7 @@ export function SubtitlesView({
     setBusyConvert(true);
     setConverterErr(null);
     try {
-      const res = await fetch('/api/subtitle/convert-preview', {
+      const res = await apiFetch('/api/subtitle/convert-preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ contentBase64: base64, offsetSeconds: offset }),
@@ -137,7 +138,7 @@ export function SubtitlesView({
     setConverterMsg(null);
     setConverterErr(null);
     try {
-      const res = await fetch('/api/subtitle/upload', {
+      const res = await apiFetch('/api/subtitle/upload', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -165,7 +166,7 @@ export function SubtitlesView({
     setSearchErr(null);
     setSearchHint(null);
     try {
-      const res = await fetch('/api/subtitle/search', {
+      const res = await apiFetch('/api/subtitle/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: searchQuery.trim(), lang: searchLang }),
@@ -187,7 +188,7 @@ export function SubtitlesView({
     setConverterMsg(null);
     setConverterErr(null);
     try {
-      const res = await fetch('/api/subtitle/translate', {
+      const res = await apiFetch('/api/subtitle/translate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -217,7 +218,7 @@ export function SubtitlesView({
     setSearchErr(null);
     setSearchHint(null);
     try {
-      const res = await fetch('/api/subtitle/translate', {
+      const res = await apiFetch('/api/subtitle/translate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -243,7 +244,7 @@ export function SubtitlesView({
     setSearchErr(null);
     setSearchHint(null);
     try {
-      const res = await fetch('/api/subtitle/download-opensubtitles', {
+      const res = await apiFetch('/api/subtitle/download-opensubtitles', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -278,7 +279,7 @@ export function SubtitlesView({
     setSearchErr(null);
     setSearchHint(null);
     try {
-      const res = await fetch('/api/subtitle/auto', {
+      const res = await apiFetch('/api/subtitle/auto', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
