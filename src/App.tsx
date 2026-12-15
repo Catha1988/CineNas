@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  ArrowUpDown,
   Download,
   FileVideo,
   Film,
+  FolderOpen,
   HardDrive,
   ImagePlus,
   Layers,
@@ -14,6 +17,7 @@ import {
   Star,
   Subtitles,
   Trash2,
+  Tv,
   Upload,
   X,
 } from 'lucide-react';
@@ -32,6 +36,19 @@ import type {
   TorrentsResponse,
 } from './types';
 import { clearSavedProgress, fileToBase64, formatBytes, getSavedProgress } from './utils/format';
+import {
+  buildLibraryEntries,
+  compareNamesRo,
+  getEntryGenres,
+  sortLibraryEntries,
+  sortSeriesEpisodes,
+  type LibraryEntry,
+  type LibrarySortMode,
+  type LibraryTypeFilter,
+  type SeriesEpisode,
+  type SeriesFolder,
+  type SeriesSortMode,
+} from './utils/series';
 
 const DEFAULT_CONFIG: AppConfig = {
   mediaDirs: [
@@ -88,8 +105,13 @@ export default function App() {
   const [selectedItemId, setSelectedItemId] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
   const [folderFilter, setFolderFilter] = useState<string>('ALL');
+  const [typeFilter, setTypeFilter] = useState<LibraryTypeFilter>('ALL');
   const [genreFilter, setGenreFilter] = useState<string>('ALL');
+  const [sortMode, setSortMode] = useState<LibrarySortMode>('name-asc');
   const [groupByGenre, setGroupByGenre] = useState<boolean>(true);
+  const [openSeriesKey, setOpenSeriesKey] = useState<string | null>(null);
+  const [seriesSeasonFilter, setSeriesSeasonFilter] = useState<number | 'ALL'>('ALL');
+  const [seriesSortMode, setSeriesSortMode] = useState<SeriesSortMode>('episode-asc');
   const [enriching, setEnriching] = useState(false);
   const [enrichMsg, setEnrichMsg] = useState<string | null>(null);
   const [torrentSearchQuery, setTorrentSearchQuery] = useState('');
@@ -279,6 +301,10 @@ export default function App() {
   };
 
   const handleSwitchTab = (tab: NavTab) => {
+    if (tab === 'library' && activeTab === 'library') {
+      setOpenSeriesKey(null);
+      setSeriesSeasonFilter('ALL');
+    }
     setActiveTab(tab);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -434,6 +460,11 @@ export default function App() {
     }
   };
 
+  const sortedLibraryItems = useMemo(
+    () => [...library.items].sort((a, b) => compareNamesRo(a.title, b.title)),
+    [library.items],
+  );
+
   const selectedItem = useMemo(
     () => library.items.find((item) => item.id === selectedItemId) || null,
     [library.items, selectedItemId],
@@ -447,74 +478,170 @@ export default function App() {
     return Array.from(unique);
   }, [library.items]);
 
+  const folderScopedItems = useMemo(
+    () =>
+      folderFilter === 'ALL'
+        ? library.items
+        : library.items.filter((item) => item.rootLabel === folderFilter),
+    [library.items, folderFilter],
+  );
+
+  const folderEntries = useMemo(
+    () => buildLibraryEntries(folderScopedItems),
+    [folderScopedItems],
+  );
+
+  const seriesCount = useMemo(
+    () => folderEntries.filter((e) => e.kind === 'series').length,
+    [folderEntries],
+  );
+
+  const moviesCount = useMemo(
+    () => folderEntries.filter((e) => e.kind === 'movie').length,
+    [folderEntries],
+  );
+
+  const typeScopedEntries = useMemo(() => {
+    if (typeFilter === 'MOVIES') return folderEntries.filter((e) => e.kind === 'movie');
+    if (typeFilter === 'SERIES') return folderEntries.filter((e) => e.kind === 'series');
+    return folderEntries;
+  }, [folderEntries, typeFilter]);
+
   const availableGenres = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const item of library.items) {
-      if (folderFilter !== 'ALL' && item.rootLabel !== folderFilter) continue;
-      for (const g of item.genres || []) {
+    for (const entry of typeScopedEntries) {
+      for (const g of getEntryGenres(entry)) {
         counts.set(g, (counts.get(g) || 0) + 1);
       }
     }
     return Array.from(counts.entries())
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .sort((a, b) => b[1] - a[1] || compareNamesRo(a[0], b[0]))
       .map(([genre, count]) => ({ genre, count }));
-  }, [library.items, folderFilter]);
+  }, [typeScopedEntries]);
 
   const noGenreCount = useMemo(
-    () =>
-      library.items.filter(
-        (item) =>
-          (folderFilter === 'ALL' || item.rootLabel === folderFilter) &&
-          (!item.genres || item.genres.length === 0),
-      ).length,
-    [library.items, folderFilter],
+    () => typeScopedEntries.filter((entry) => getEntryGenres(entry).length === 0).length,
+    [typeScopedEntries],
   );
 
-  const folderTotalCount = useMemo(
-    () =>
-      folderFilter === 'ALL'
-        ? library.items.length
-        : library.items.filter((i) => i.rootLabel === folderFilter).length,
-    [library.items, folderFilter],
-  );
-
-  const filteredItems = useMemo(() => {
+  const filteredEntries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return library.items.filter((item) => {
-      if (folderFilter !== 'ALL' && item.rootLabel !== folderFilter) return false;
+    const matched = typeScopedEntries.filter((entry) => {
+      const genres = getEntryGenres(entry);
       if (genreFilter !== 'ALL') {
         if (genreFilter === 'NONE') {
-          if (item.genres && item.genres.length > 0) return false;
-        } else if (!item.genres?.includes(genreFilter)) {
+          if (genres.length > 0) return false;
+        } else if (!genres.includes(genreFilter)) {
           return false;
         }
       }
       if (!q) return true;
+      if (entry.kind === 'movie') {
+        const item = entry.item;
+        return (
+          item.title.toLowerCase().includes(q) ||
+          item.filename.toLowerCase().includes(q) ||
+          item.folder.toLowerCase().includes(q) ||
+          genres.some((g) => g.toLowerCase().includes(q))
+        );
+      }
       return (
-        item.title.toLowerCase().includes(q) ||
-        item.filename.toLowerCase().includes(q) ||
-        item.folder.toLowerCase().includes(q) ||
-        (item.genres || []).some((g) => g.toLowerCase().includes(q))
+        entry.title.toLowerCase().includes(q) ||
+        genres.some((g) => g.toLowerCase().includes(q)) ||
+        entry.episodes.some(
+          (ep) =>
+            ep.item.title.toLowerCase().includes(q) ||
+            ep.episodeTitle.toLowerCase().includes(q) ||
+            ep.episodeCode.toLowerCase().includes(q) ||
+            ep.item.filename.toLowerCase().includes(q),
+        )
       );
     });
-  }, [library.items, folderFilter, genreFilter, searchQuery]);
+    return sortLibraryEntries(matched, sortMode);
+  }, [typeScopedEntries, genreFilter, searchQuery, sortMode]);
 
   const groupedSections = useMemo(() => {
-    const map = new Map<string, MediaItem[]>();
-    for (const item of filteredItems) {
-      const primaryGenre = item.genres && item.genres.length > 0 ? item.genres[0] : 'Alte filme';
-      const list = map.get(primaryGenre) || [];
-      list.push(item);
-      map.set(primaryGenre, list);
+    const seriesEntries: SeriesFolder[] = [];
+    const genreMap = new Map<string, LibraryEntry[]>();
+
+    for (const entry of filteredEntries) {
+      if (entry.kind === 'series' && typeFilter === 'ALL') {
+        seriesEntries.push(entry);
+        continue;
+      }
+      const genres = getEntryGenres(entry);
+      const primaryGenre = genres.length > 0 ? genres[0] : 'Alte filme';
+      const list = genreMap.get(primaryGenre) || [];
+      list.push(entry);
+      genreMap.set(primaryGenre, list);
     }
-    const entries = Array.from(map.entries());
-    entries.sort((a, b) => {
+
+    const entries: Array<{ title: string; isSeriesSection?: boolean; items: LibraryEntry[] }> = [];
+    if (seriesEntries.length > 0) {
+      entries.push({
+        title: 'Seriale',
+        isSeriesSection: true,
+        items: seriesEntries,
+      });
+    }
+
+    const genrePairs = Array.from(genreMap.entries()).sort((a, b) => {
       if (a[0] === 'Alte filme') return 1;
       if (b[0] === 'Alte filme') return -1;
-      return b[1].length - a[1].length || a[0].localeCompare(b[0]);
+      return b[1].length - a[1].length || compareNamesRo(a[0], b[0]);
     });
+
+    for (const [title, items] of genrePairs) {
+      entries.push({ title, items });
+    }
     return entries;
-  }, [filteredItems]);
+  }, [filteredEntries, typeFilter]);
+
+  const activeSeries = useMemo(
+    () =>
+      openSeriesKey
+        ? (folderEntries.find(
+            (e): e is SeriesFolder => e.kind === 'series' && e.key === openSeriesKey,
+          ) || null)
+        : null,
+    [folderEntries, openSeriesKey],
+  );
+
+  useEffect(() => {
+    if (openSeriesKey && !activeSeries) {
+      setOpenSeriesKey(null);
+      setSeriesSeasonFilter('ALL');
+    }
+  }, [openSeriesKey, activeSeries]);
+
+  const activeSeriesEpisodes = useMemo(() => {
+    if (!activeSeries) return [];
+    const q = searchQuery.trim().toLowerCase();
+    const scoped = activeSeries.episodes.filter((ep) => {
+      if (seriesSeasonFilter !== 'ALL' && ep.season !== seriesSeasonFilter) return false;
+      if (!q) return true;
+      return (
+        ep.item.title.toLowerCase().includes(q) ||
+        ep.episodeTitle.toLowerCase().includes(q) ||
+        ep.episodeCode.toLowerCase().includes(q) ||
+        ep.item.filename.toLowerCase().includes(q)
+      );
+    });
+    return sortSeriesEpisodes(scoped, seriesSortMode);
+  }, [activeSeries, seriesSeasonFilter, seriesSortMode, searchQuery]);
+
+  const activeSeriesBySeason = useMemo(() => {
+    if (seriesSeasonFilter !== 'ALL' || (seriesSortMode !== 'episode-asc' && seriesSortMode !== 'episode-desc')) {
+      return null;
+    }
+    const groups = new Map<number, SeriesEpisode[]>();
+    for (const ep of activeSeriesEpisodes) {
+      const list = groups.get(ep.season) || [];
+      list.push(ep);
+      groups.set(ep.season, list);
+    }
+    return Array.from(groups.entries());
+  }, [activeSeriesEpisodes, seriesSeasonFilter, seriesSortMode]);
 
   const activeTorrentsCount = useMemo(
     () => torrents.torrents.filter((t) => t.status === 4).length,
@@ -584,6 +711,214 @@ export default function App() {
   };
 
   const existingStorage = library.storage.filter((s) => s.exists && s.totalBytes > 0);
+
+  const renderEpisodeCard = (ep: SeriesEpisode) => {
+    const { item } = ep;
+    const prog = getSavedProgress(item.id);
+    const pct =
+      prog && prog.duration > 0
+        ? Math.min(100, Math.round((prog.time / prog.duration) * 100))
+        : 0;
+    const langs = Array.from(new Set(item.subtitles.map((s) => s.lang.toUpperCase())));
+    const displayTitle = ep.episodeTitle || item.title;
+
+    return (
+      <article
+        key={item.id}
+        className="flex flex-col justify-between gap-3 rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-3.5 sm:p-4 transition-colors hover:border-white/20"
+      >
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono-tabular text-xs font-semibold text-amber-400">
+              {ep.episodeCode}
+            </span>
+            <span className="font-mono-tabular text-[11px] text-slate-400">
+              {item.ext} · {formatBytes(item.size)}
+              {langs.length > 0 ? ` · SUB ${langs.join('/')}` : ' · Fără sub'}
+            </span>
+          </div>
+          <h3
+            className="font-display line-clamp-2 text-[15px] font-semibold leading-snug text-slate-100"
+            title={item.filename}
+          >
+            {displayTitle}
+          </h3>
+          {pct > 2 && pct < 98 && (
+            <div className="pt-1">
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                <div className="h-full bg-amber-500" style={{ width: `${pct}%` }} />
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 border-t border-white/5 pt-2.5">
+          <button
+            type="button"
+            onClick={() => handlePlayItem(item)}
+            className="inline-flex min-h-[42px] sm:min-h-[34px] flex-1 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3 py-2 sm:py-1.5 text-xs font-semibold text-slate-950 transition-colors active:scale-[0.98] hover:bg-amber-400"
+          >
+            <Play className="h-3.5 w-3.5 fill-current" />
+            {pct > 2 && pct < 98 ? `Continuă (${pct}%)` : 'Redă'}
+          </button>
+          {!item.browserPlayable && converterStatus.ffmpegAvailable && (() => {
+            const activeForItem =
+              converterStatus.activeJob?.videoId === item.id ? converterStatus.activeJob : null;
+            const queuedForItem = converterStatus.queue.some((q) => q.videoId === item.id);
+            return (
+              <button
+                type="button"
+                disabled={Boolean(activeForItem || queuedForItem)}
+                onClick={() => void handleStartConvert(item.id)}
+                title="Convertește în MP4 compatibil cu telefon, browser și Smart TV"
+                className="inline-flex min-h-[42px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#0b0f17] px-2.5 py-2 sm:py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/15 disabled:opacity-70 whitespace-nowrap"
+              >
+                <FileVideo className="h-3.5 w-3.5" />
+                {activeForItem
+                  ? `${activeForItem.progress}%`
+                  : queuedForItem
+                    ? 'Coadă'
+                    : 'MP4'}
+              </button>
+            );
+          })()}
+          <button
+            type="button"
+            onClick={() => handleOpenItemSubtitles(item)}
+            aria-label={`Subtitrări pentru ${ep.episodeCode}`}
+            className="inline-flex min-h-[42px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/5"
+          >
+            <Subtitles className="h-3.5 w-3.5 text-amber-400" />
+            Sub
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setDeleteErr(null);
+              setDeleteTarget(item);
+            }}
+            aria-label={`Șterge ${ep.episodeCode}`}
+            title="Șterge episodul de pe NAS"
+            className="inline-flex min-h-[42px] min-w-[42px] sm:min-h-[34px] sm:min-w-[34px] items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] text-slate-400 transition-colors hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-300 shrink-0"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </article>
+    );
+  };
+
+  const renderSeriesCard = (series: SeriesFolder) => {
+    const handleOpenFolder = () => {
+      setOpenSeriesKey(series.key);
+      setSeriesSeasonFilter('ALL');
+      setSeriesSortMode('episode-asc');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    };
+
+    return (
+      <article
+        key={series.key}
+        className="flex gap-3.5 sm:gap-4 rounded-2xl sm:rounded-xl border border-amber-500/25 bg-[#121824] p-3.5 sm:p-4 transition-colors hover:border-amber-500/50"
+      >
+        <button
+          type="button"
+          onClick={handleOpenFolder}
+          className="relative h-32 w-[86px] shrink-0 overflow-hidden rounded-xl sm:rounded-lg border border-amber-500/25 bg-[#0b0f17] text-left"
+          title={`Deschide folderul ${series.title}`}
+        >
+          {series.posterUrl ? (
+            <img
+              src={series.posterUrl}
+              alt={series.title}
+              loading="lazy"
+              className="h-full w-full object-cover"
+            />
+          ) : (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-1 text-amber-400/80">
+              <FolderOpen className="h-7 w-7" />
+              <span className="font-mono-tabular text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Serial
+              </span>
+            </div>
+          )}
+        </button>
+
+        <div className="flex min-w-0 flex-1 flex-col justify-between">
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-amber-400">
+              <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">
+                Folder Serial · {series.seasons.length}{' '}
+                {series.seasons.length === 1 ? 'sezon' : 'sezoane'} · {series.episodes.length}{' '}
+                {series.episodes.length === 1 ? 'episod' : 'episoade'}
+              </span>
+            </div>
+            <h3
+              onClick={handleOpenFolder}
+              className="font-display cursor-pointer line-clamp-2 text-[15px] sm:text-base font-semibold leading-snug text-slate-100 hover:text-amber-300"
+            >
+              {series.title}
+            </h3>
+            {(series.year || series.rating || series.genres.length > 0) && (
+              <p className="truncate text-xs text-amber-300/90">
+                {[
+                  series.year ? String(series.year) : '',
+                  series.genres.slice(0, 3).join(', ') || '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+                {typeof series.rating === 'number' && series.rating > 0 && (
+                  <span className="font-mono-tabular ml-1.5 inline-flex items-center gap-0.5 text-slate-300">
+                    · <Star className="h-3 w-3 fill-amber-400 text-amber-400" />{' '}
+                    {series.rating.toFixed(1)}
+                  </span>
+                )}
+              </p>
+            )}
+            <p className="font-mono-tabular truncate text-xs text-slate-400">
+              {formatBytes(series.totalSize)}
+              {series.subtitledCount > 0
+                ? ` · ${series.subtitledCount}/${series.episodes.length} cu sub`
+                : ' · Fără sub'}
+            </p>
+            {series.resumePercent > 2 && series.resumePercent < 98 && (
+              <div className="pt-1">
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                  <div
+                    className="h-full bg-amber-500"
+                    style={{ width: `${series.resumePercent}%` }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="mt-3 flex items-center gap-2 border-t border-white/5 pt-2">
+            <button
+              type="button"
+              onClick={handleOpenFolder}
+              className="inline-flex min-h-[42px] sm:min-h-[34px] flex-1 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3 py-2 sm:py-1.5 text-xs font-semibold text-slate-950 transition-colors active:scale-[0.98] hover:bg-amber-400 whitespace-nowrap"
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              Deschide ({series.episodes.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => handlePlayItem(series.resumeEpisode.item)}
+              title={`Redă ${series.resumeEpisode.episodeCode}`}
+              className="inline-flex min-h-[42px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/5 whitespace-nowrap"
+            >
+              <Play className="h-3.5 w-3.5 fill-current text-amber-400" />
+              {series.resumePercent > 2 && series.resumePercent < 98
+                ? `${series.resumeEpisode.episodeCode} (${series.resumePercent}%)`
+                : series.resumeEpisode.episodeCode}
+            </button>
+          </div>
+        </div>
+      </article>
+    );
+  };
 
   const renderMovieCard = (item: MediaItem, showFolderInMeta = false) => {
     const prog = getSavedProgress(item.id);
@@ -708,6 +1043,11 @@ export default function App() {
       </article>
     );
   };
+
+  const renderLibraryEntry = (entry: LibraryEntry, showFolderInMeta = false) =>
+    entry.kind === 'series'
+      ? renderSeriesCard(entry)
+      : renderMovieCard(entry.item, showFolderInMeta);
 
   return (
     <div className="min-h-screen bg-[#0b0f17] text-slate-100">
@@ -941,274 +1281,528 @@ export default function App() {
               </div>
             )}
 
-            {/* Search, Folder & Genre filters */}
-            <div className="space-y-3">
-              <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (library.items.length === 0 || (searchQuery.trim() && filteredItems.length === 0)) {
-                      handleTriggerTorrentSearch(searchQuery);
-                    }
-                  }}
-                  className="flex flex-1 max-w-xl items-center gap-2"
-                >
-                  <div className="relative flex-1 min-w-0">
-                    <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
-                    <input
-                      type="text"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Caută în bibliotecă..."
-                      className="min-h-[44px] sm:min-h-[38px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] py-2 pl-10 pr-9 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
-                    />
-                    {searchQuery && (
-                      <button
-                        type="button"
-                        onClick={() => setSearchQuery('')}
-                        aria-label="Șterge căutarea"
-                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-slate-400 hover:text-slate-100"
-                      >
-                        <X className="h-4 w-4" />
-                      </button>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleTriggerTorrentSearch(searchQuery)}
-                    className="inline-flex min-h-[44px] sm:min-h-[38px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#121824] px-3.5 py-2 text-xs font-semibold text-amber-400 transition-colors hover:bg-amber-500/15 whitespace-nowrap shrink-0"
-                  >
-                    <Search className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">Caută pe Torrent</span>
-                    <span className="sm:hidden">Pe Torrent</span>
-                  </button>
-                </form>
-
-                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5 md:flex-wrap md:overflow-visible">
-                  {library.items.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setGroupByGenre((v) => !v)}
-                      className={`inline-flex min-h-[38px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                        groupByGenre
-                          ? 'bg-white/10 text-amber-300'
-                          : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
-                      }`}
-                    >
-                      <Layers className="h-3.5 w-3.5" />
-                      {groupByGenre ? 'Pe genuri' : 'Grilă simplă'}
-                    </button>
-                  )}
-
-                  {rootFolders.length > 1 && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => setFolderFilter('ALL')}
-                        className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                          folderFilter === 'ALL'
-                            ? 'bg-amber-500 text-slate-950'
-                            : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
-                        }`}
-                      >
-                        Toate
-                      </button>
-                      {rootFolders.map((folder) => (
-                        <button
-                          key={folder}
-                          type="button"
-                          onClick={() => setFolderFilter(folder)}
-                          className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                            folderFilter === folder
-                              ? 'bg-amber-500 text-slate-950'
-                              : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
-                          }`}
-                        >
-                          {folder}
-                        </button>
-                      ))}
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {(availableGenres.length > 0 || noGenreCount > 0) && (
-                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1 md:flex-wrap md:overflow-visible">
-                  <button
-                    type="button"
-                    onClick={() => setGenreFilter('ALL')}
-                    className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
-                      genreFilter === 'ALL'
-                        ? 'bg-amber-500 text-slate-950 font-semibold'
-                        : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
-                    }`}
-                  >
-                    Toate genurile ({folderTotalCount})
-                  </button>
-                  {availableGenres.map(({ genre, count }) => (
-                    <button
-                      key={genre}
-                      type="button"
-                      onClick={() => setGenreFilter(genreFilter === genre ? 'ALL' : genre)}
-                      aria-pressed={genreFilter === genre}
-                      className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
-                        genreFilter === genre
-                          ? 'bg-amber-500 text-slate-950 font-semibold'
-                          : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
-                      }`}
-                    >
-                      {genre} ({count})
-                    </button>
-                  ))}
-                  {noGenreCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setGenreFilter(genreFilter === 'NONE' ? 'ALL' : 'NONE')}
-                      aria-pressed={genreFilter === 'NONE'}
-                      className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
-                        genreFilter === 'NONE'
-                          ? 'bg-amber-500 text-slate-950 font-semibold'
-                          : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
-                      }`}
-                    >
-                      Fără gen ({noGenreCount})
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* Loading / Empty / Grid states */}
-            {libraryLoading && library.items.length === 0 ? (
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-                {[1, 2, 3].map((n) => (
-                  <div
-                    key={n}
-                    className="h-40 animate-pulse rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824]"
-                  />
-                ))}
-              </div>
-            ) : library.items.length === 0 ? (
-              <div className="rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-6 sm:p-10">
-                <div className="max-w-2xl space-y-4">
-                  <h2 className="font-display text-lg sm:text-xl font-semibold text-slate-100">
-                    {library.runningOnNas
-                      ? 'Nu am găsit încă fișiere video în folderele NAS'
-                      : 'Previzualizare aplicație CineNAS (neconectată încă la discurile NAS326)'}
-                  </h2>
-                  <p className="text-sm leading-relaxed text-slate-400">
-                    {library.runningOnNas
-                      ? 'Adaugă un film în /Cinema sau descarcă unul din tab-ul Caută, apoi apasă „Scanează”.'
-                      : 'În mediul de previzualizare nu sunt montate discurile /srv/dev-disk-by-uuid-... de pe Zyxel NAS326. Poți testa Player-ul și subtitrările local sau poți căuta filme pe torrent.'}
-                  </p>
-                  <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-3 pt-2">
-                    <button
-                      type="button"
-                      onClick={() => handleSwitchTab('search')}
-                      className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-amber-400"
-                    >
-                      <Search className="h-4 w-4" />
-                      Caută Filme & Desene
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSwitchTab('player')}
-                      className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-white/5"
-                    >
-                      <Play className="h-4 w-4 text-amber-400" />
-                      Testează Player local
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSwitchTab('settings')}
-                      className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-white/5"
-                    >
-                      <Settings className="h-4 w-4 text-amber-400" />
-                      Setări NAS326
-                    </button>
-                  </div>
-                </div>
-              </div>
-            ) : filteredItems.length === 0 ? (
-              <div className="rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-8 sm:p-10 text-center space-y-4">
-                <p className="text-sm text-slate-300">
-                  {searchQuery.trim()
-                    ? `Niciun film în bibliotecă pentru „${searchQuery.trim()}”.`
-                    : 'Niciun film în bibliotecă pentru filtrul selectat.'}
-                </p>
-                <div className="flex flex-wrap items-center justify-center gap-3">
-                  {(genreFilter !== 'ALL' || folderFilter !== 'ALL' || searchQuery.trim()) && (
+            {/* Active Series Folder View OR Library Overview */}
+            {activeSeries ? (
+              <div className="space-y-5">
+                {/* Series Folder Header */}
+                <div className="flex flex-col gap-4 rounded-2xl sm:rounded-xl border border-amber-500/25 bg-[#121824] p-4 sm:p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3">
                     <button
                       type="button"
                       onClick={() => {
-                        setGenreFilter('ALL');
-                        setFolderFilter('ALL');
-                        setSearchQuery('');
+                        setOpenSeriesKey(null);
+                        setSeriesSeasonFilter('ALL');
                       }}
-                      className="inline-flex min-h-[44px] items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2.5 text-xs font-medium text-slate-200 hover:bg-white/5"
+                      className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/5"
                     >
-                      Resetează filtrele
+                      <ArrowLeft className="h-3.5 w-3.5 text-amber-400" />
+                      Înapoi la bibliotecă
                     </button>
-                  )}
-                  {searchQuery.trim() && (
+
                     <button
                       type="button"
-                      onClick={() => handleTriggerTorrentSearch(searchQuery)}
-                      className="inline-flex min-h-[44px] items-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+                      onClick={() => handlePlayItem(activeSeries.resumeEpisode.item)}
+                      className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
                     >
-                      <Search className="h-4 w-4" />
-                      Caută „{searchQuery.trim()}” pe Torrent
+                      <Play className="h-3.5 w-3.5 fill-current" />
+                      {activeSeries.resumePercent > 2 && activeSeries.resumePercent < 98
+                        ? `Continuă ${activeSeries.resumeEpisode.episodeCode} (${activeSeries.resumePercent}%)`
+                        : `Redă ${activeSeries.resumeEpisode.episodeCode}`}
                     </button>
-                  )}
-                </div>
-              </div>
-            ) : groupByGenre && genreFilter === 'ALL' && groupedSections.length > 0 ? (
-              <div className="space-y-7 sm:space-y-8">
-                {groupedSections.map(([sectionGenre, sectionItems]) => (
-                  <section key={sectionGenre} className="space-y-3">
-                    <div className="flex items-baseline justify-between border-b border-white/10 pb-2">
-                      <h2 className="font-display text-base sm:text-lg font-semibold text-slate-100">
-                        {sectionGenre}
+                  </div>
+
+                  <div className="flex gap-4">
+                    {activeSeries.posterUrl ? (
+                      <img
+                        src={activeSeries.posterUrl}
+                        alt={activeSeries.title}
+                        className="h-28 w-20 shrink-0 rounded-xl sm:rounded-lg border border-white/10 object-cover bg-[#0b0f17]"
+                      />
+                    ) : (
+                      <div className="flex h-28 w-20 shrink-0 items-center justify-center rounded-xl sm:rounded-lg border border-amber-500/25 bg-[#0b0f17] text-amber-400">
+                        <FolderOpen className="h-7 w-7" />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex items-center gap-1.5 text-xs font-medium text-amber-400">
+                        <Tv className="h-3.5 w-3.5 shrink-0" />
+                        <span>Folder Serial</span>
+                      </div>
+                      <h2 className="font-display text-lg sm:text-xl font-semibold text-slate-100">
+                        {activeSeries.title}
                       </h2>
-                      <span className="font-mono-tabular text-xs text-slate-400">
-                        {sectionItems.length} {sectionItems.length === 1 ? 'film' : 'filme'}
-                      </span>
+                      <p className="font-mono-tabular text-xs text-slate-400">
+                        {activeSeries.seasons.length}{' '}
+                        {activeSeries.seasons.length === 1 ? 'sezon' : 'sezoane'} ·{' '}
+                        {activeSeries.episodes.length}{' '}
+                        {activeSeries.episodes.length === 1 ? 'episod' : 'episoade'} ·{' '}
+                        {formatBytes(activeSeries.totalSize)}
+                        {activeSeries.genres.length > 0
+                          ? ` · ${activeSeries.genres.slice(0, 3).join(', ')}`
+                          : ''}
+                      </p>
                     </div>
-                    <div className="grid grid-cols-1 gap-3.5 sm:gap-4 md:grid-cols-2 xl:grid-cols-3">
-                      {sectionItems.map((item) => renderMovieCard(item, false))}
+                  </div>
+                </div>
+
+                {/* Season tabs + Episode search & sort */}
+                <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+                  <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5 md:flex-wrap md:overflow-visible">
+                    <button
+                      type="button"
+                      onClick={() => setSeriesSeasonFilter('ALL')}
+                      className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                        seriesSeasonFilter === 'ALL'
+                          ? 'bg-amber-500 text-slate-950 font-semibold'
+                          : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                      }`}
+                    >
+                      Toate sezoanele ({activeSeries.episodes.length})
+                    </button>
+                    {activeSeries.seasons.map((seasonNum) => {
+                      const count = activeSeries.episodes.filter((e) => e.season === seasonNum).length;
+                      return (
+                        <button
+                          key={seasonNum}
+                          type="button"
+                          onClick={() => setSeriesSeasonFilter(seasonNum)}
+                          className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                            seriesSeasonFilter === seasonNum
+                              ? 'bg-amber-500 text-slate-950 font-semibold'
+                              : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                          }`}
+                        >
+                          Sezon {seasonNum} ({count})
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative flex-1 min-w-[180px] sm:w-56 sm:flex-none">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+                      <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="Caută episod..."
+                        className="min-h-[40px] sm:min-h-[34px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] py-1.5 pl-9 pr-8 text-base sm:text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                      />
+                      {searchQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setSearchQuery('')}
+                          aria-label="Șterge căutarea"
+                          className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-slate-400 hover:text-slate-100"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                     </div>
-                  </section>
-                ))}
+
+                    <div className="relative inline-flex items-center">
+                      <ArrowUpDown className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-amber-400" />
+                      <select
+                        aria-label="Așezare episoade"
+                        value={seriesSortMode}
+                        onChange={(e) => setSeriesSortMode(e.target.value as SeriesSortMode)}
+                        className="min-h-[40px] sm:min-h-[34px] rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] pl-8 pr-3 py-1.5 text-base sm:text-xs font-medium text-slate-200 focus:border-amber-500 focus:outline-none"
+                      >
+                        <option value="episode-asc">Episod: 1 → N</option>
+                        <option value="episode-desc">Episod: N → 1</option>
+                        <option value="name-asc">Nume: A → Z</option>
+                        <option value="name-desc">Nume: Z → A</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Episodes grid (grouped by season or flat) */}
+                {activeSeriesEpisodes.length === 0 ? (
+                  <div className="rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-8 text-center text-sm text-slate-400">
+                    Niciun episod nu corespunde filtrului curent.
+                  </div>
+                ) : activeSeriesBySeason ? (
+                  <div className="space-y-7">
+                    {activeSeriesBySeason.map(([seasonNum, eps]) => (
+                      <section key={seasonNum} className="space-y-3">
+                        <div className="flex items-baseline justify-between border-b border-white/10 pb-2">
+                          <h3 className="font-display text-base font-semibold text-slate-100">
+                            Sezonul {seasonNum}
+                          </h3>
+                          <span className="font-mono-tabular text-xs text-slate-400">
+                            {eps.length} {eps.length === 1 ? 'episod' : 'episoade'}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 gap-3.5 sm:gap-4 md:grid-cols-2 xl:grid-cols-3">
+                          {eps.map((ep) => renderEpisodeCard(ep))}
+                        </div>
+                      </section>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-3.5 sm:gap-4 md:grid-cols-2 xl:grid-cols-3">
+                    {activeSeriesEpisodes.map((ep) => renderEpisodeCard(ep))}
+                  </div>
+                )}
               </div>
             ) : (
-              <section className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2">
-                  <div className="flex items-baseline gap-2.5">
-                    <h2 className="font-display text-base sm:text-lg font-semibold text-slate-100">
-                      {genreFilter === 'ALL'
-                        ? 'Toate filmele'
-                        : genreFilter === 'NONE'
-                          ? 'Fără gen asociat'
-                          : `Gen: ${genreFilter}`}
-                    </h2>
-                    <span className="font-mono-tabular text-xs text-slate-400">
-                      {filteredItems.length} {filteredItems.length === 1 ? 'film' : 'filme'}
-                    </span>
-                  </div>
-                  {genreFilter !== 'ALL' && (
-                    <button
-                      type="button"
-                      onClick={() => setGenreFilter('ALL')}
-                      className="text-xs font-medium text-amber-400 hover:text-amber-300"
+              <>
+                {/* Search, Type, Sort, Folder & Genre filters */}
+                <div className="space-y-3">
+                  <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (library.items.length === 0 || (searchQuery.trim() && filteredEntries.length === 0)) {
+                          handleTriggerTorrentSearch(searchQuery);
+                        }
+                      }}
+                      className="flex flex-1 max-w-xl items-center gap-2"
                     >
-                      Arată toate genurile
-                    </button>
+                      <div className="relative flex-1 min-w-0">
+                        <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                        <input
+                          type="text"
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          placeholder="Caută film, serial sau episod..."
+                          className="min-h-[44px] sm:min-h-[38px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] py-2 pl-10 pr-9 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                        />
+                        {searchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setSearchQuery('')}
+                            aria-label="Șterge căutarea"
+                            className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-slate-400 hover:text-slate-100"
+                          >
+                            <X className="h-4 w-4" />
+                          </button>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleTriggerTorrentSearch(searchQuery)}
+                        className="inline-flex min-h-[44px] sm:min-h-[38px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#121824] px-3.5 py-2 text-xs font-semibold text-amber-400 transition-colors hover:bg-amber-500/15 whitespace-nowrap shrink-0"
+                      >
+                        <Search className="h-3.5 w-3.5" />
+                        <span className="hidden sm:inline">Caută pe Torrent</span>
+                        <span className="sm:hidden">Pe Torrent</span>
+                      </button>
+                    </form>
+
+                    <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5 md:flex-wrap md:overflow-visible">
+                      {library.items.length > 0 && (
+                        <>
+                          {/* Type filter: Toate / Filme / Seriale */}
+                          <button
+                            type="button"
+                            onClick={() => setTypeFilter('ALL')}
+                            className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                              typeFilter === 'ALL'
+                                ? 'bg-amber-500 text-slate-950 font-semibold'
+                                : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                            }`}
+                          >
+                            Toate ({folderEntries.length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setTypeFilter(typeFilter === 'MOVIES' ? 'ALL' : 'MOVIES')}
+                            className={`inline-flex min-h-[38px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                              typeFilter === 'MOVIES'
+                                ? 'bg-amber-500 text-slate-950 font-semibold'
+                                : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                            }`}
+                          >
+                            <Film className="h-3.5 w-3.5" />
+                            Filme ({moviesCount})
+                          </button>
+                          {seriesCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setTypeFilter(typeFilter === 'SERIES' ? 'ALL' : 'SERIES')}
+                              className={`inline-flex min-h-[38px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                                typeFilter === 'SERIES'
+                                  ? 'bg-amber-500 text-slate-950 font-semibold'
+                                  : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                              }`}
+                            >
+                              <Tv className="h-3.5 w-3.5" />
+                              Seriale ({seriesCount})
+                            </button>
+                          )}
+
+                          {/* Sort selector: Nume A->Z, Z->A, Noi, Mărime */}
+                          <div className="relative inline-flex items-center shrink-0">
+                            <ArrowUpDown className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-amber-400" />
+                            <select
+                              aria-label="Așezare bibliotecă"
+                              value={sortMode}
+                              onChange={(e) => setSortMode(e.target.value as LibrarySortMode)}
+                              className="min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] pl-8 pr-3 py-1.5 text-base sm:text-xs font-medium text-slate-200 focus:border-amber-500 focus:outline-none"
+                            >
+                              <option value="name-asc">Nume: A → Z</option>
+                              <option value="name-desc">Nume: Z → A</option>
+                              <option value="newest">Cele mai noi</option>
+                              <option value="size-desc">Mărime: mare → mic</option>
+                              <option value="size-asc">Mărime: mic → mare</option>
+                            </select>
+                          </div>
+
+                          {typeFilter !== 'SERIES' && (
+                            <button
+                              type="button"
+                              onClick={() => setGroupByGenre((v) => !v)}
+                              className={`inline-flex min-h-[38px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                                groupByGenre
+                                  ? 'bg-white/10 text-amber-300'
+                                  : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                              }`}
+                            >
+                              <Layers className="h-3.5 w-3.5" />
+                              {groupByGenre ? 'Pe genuri' : 'Grilă simplă'}
+                            </button>
+                          )}
+                        </>
+                      )}
+
+                      {rootFolders.length > 1 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setFolderFilter('ALL')}
+                            className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              folderFilter === 'ALL'
+                                ? 'bg-amber-500 text-slate-950'
+                                : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                            }`}
+                          >
+                            Toate discurile
+                          </button>
+                          {rootFolders.map((folder) => (
+                            <button
+                              key={folder}
+                              type="button"
+                              onClick={() => setFolderFilter(folder)}
+                              className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                                folderFilter === folder
+                                  ? 'bg-amber-500 text-slate-950'
+                                  : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                              }`}
+                            >
+                              {folder}
+                            </button>
+                          ))}
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {(availableGenres.length > 0 || noGenreCount > 0) && (
+                    <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1 md:flex-wrap md:overflow-visible">
+                      <button
+                        type="button"
+                        onClick={() => setGenreFilter('ALL')}
+                        className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                          genreFilter === 'ALL'
+                            ? 'bg-amber-500 text-slate-950 font-semibold'
+                            : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                        }`}
+                      >
+                        Toate genurile ({typeScopedEntries.length})
+                      </button>
+                      {availableGenres.map(({ genre, count }) => (
+                        <button
+                          key={genre}
+                          type="button"
+                          onClick={() => setGenreFilter(genreFilter === genre ? 'ALL' : genre)}
+                          aria-pressed={genreFilter === genre}
+                          className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                            genreFilter === genre
+                              ? 'bg-amber-500 text-slate-950 font-semibold'
+                              : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                          }`}
+                        >
+                          {genre} ({count})
+                        </button>
+                      ))}
+                      {noGenreCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setGenreFilter(genreFilter === 'NONE' ? 'ALL' : 'NONE')}
+                          aria-pressed={genreFilter === 'NONE'}
+                          className={`min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
+                            genreFilter === 'NONE'
+                              ? 'bg-amber-500 text-slate-950 font-semibold'
+                              : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                          }`}
+                        >
+                          Fără gen ({noGenreCount})
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
-                <div className="grid grid-cols-1 gap-3.5 sm:gap-4 md:grid-cols-2 xl:grid-cols-3">
-                  {filteredItems.map((item) => renderMovieCard(item, true))}
-                </div>
-              </section>
+
+                {/* Loading / Empty / Grid states */}
+                {libraryLoading && library.items.length === 0 ? (
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                    {[1, 2, 3].map((n) => (
+                      <div
+                        key={n}
+                        className="h-40 animate-pulse rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824]"
+                      />
+                    ))}
+                  </div>
+                ) : library.items.length === 0 ? (
+                  <div className="rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-6 sm:p-10">
+                    <div className="max-w-2xl space-y-4">
+                      <h2 className="font-display text-lg sm:text-xl font-semibold text-slate-100">
+                        {library.runningOnNas
+                          ? 'Nu am găsit încă fișiere video în folderele NAS'
+                          : 'Previzualizare aplicație CineNAS (neconectată încă la discurile NAS326)'}
+                      </h2>
+                      <p className="text-sm leading-relaxed text-slate-400">
+                        {library.runningOnNas
+                          ? 'Adaugă un film în /Cinema sau descarcă unul din tab-ul Caută, apoi apasă „Scanează”.'
+                          : 'În mediul de previzualizare nu sunt montate discurile /srv/dev-disk-by-uuid-... de pe Zyxel NAS326. Poți testa Player-ul și subtitrările local sau poți căuta filme pe torrent.'}
+                      </p>
+                      <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-3 pt-2">
+                        <button
+                          type="button"
+                          onClick={() => handleSwitchTab('search')}
+                          className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-amber-400"
+                        >
+                          <Search className="h-4 w-4" />
+                          Caută Filme & Desene
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSwitchTab('player')}
+                          className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-white/5"
+                        >
+                          <Play className="h-4 w-4 text-amber-400" />
+                          Testează Player local
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSwitchTab('settings')}
+                          className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-white/5"
+                        >
+                          <Settings className="h-4 w-4 text-amber-400" />
+                          Setări NAS326
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : filteredEntries.length === 0 ? (
+                  <div className="rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-8 sm:p-10 text-center space-y-4">
+                    <p className="text-sm text-slate-300">
+                      {searchQuery.trim()
+                        ? `Niciun rezultat în bibliotecă pentru „${searchQuery.trim()}”.`
+                        : 'Niciun rezultat în bibliotecă pentru filtrul selectat.'}
+                    </p>
+                    <div className="flex flex-wrap items-center justify-center gap-3">
+                      {(genreFilter !== 'ALL' ||
+                        folderFilter !== 'ALL' ||
+                        typeFilter !== 'ALL' ||
+                        searchQuery.trim()) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setGenreFilter('ALL');
+                            setFolderFilter('ALL');
+                            setTypeFilter('ALL');
+                            setSearchQuery('');
+                          }}
+                          className="inline-flex min-h-[44px] items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2.5 text-xs font-medium text-slate-200 hover:bg-white/5"
+                        >
+                          Resetează filtrele
+                        </button>
+                      )}
+                      {searchQuery.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => handleTriggerTorrentSearch(searchQuery)}
+                          className="inline-flex min-h-[44px] items-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+                        >
+                          <Search className="h-4 w-4" />
+                          Caută „{searchQuery.trim()}” pe Torrent
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : groupByGenre &&
+                  typeFilter !== 'SERIES' &&
+                  genreFilter === 'ALL' &&
+                  groupedSections.length > 0 ? (
+                  <div className="space-y-7 sm:space-y-8">
+                    {groupedSections.map((section) => (
+                      <section key={section.title} className="space-y-3">
+                        <div className="flex items-baseline justify-between border-b border-white/10 pb-2">
+                          <h2 className="font-display text-base sm:text-lg font-semibold text-slate-100">
+                            {section.title}
+                          </h2>
+                          <span className="font-mono-tabular text-xs text-slate-400">
+                            {section.items.length}{' '}
+                            {section.isSeriesSection
+                              ? section.items.length === 1
+                                ? 'serial'
+                                : 'seriale'
+                              : section.items.length === 1
+                                ? 'film'
+                                : 'filme'}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 gap-3.5 sm:gap-4 md:grid-cols-2 xl:grid-cols-3">
+                          {section.items.map((entry) => renderLibraryEntry(entry, false))}
+                        </div>
+                      </section>
+                    ))}
+                  </div>
+                ) : (
+                  <section className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2">
+                      <div className="flex items-baseline gap-2.5">
+                        <h2 className="font-display text-base sm:text-lg font-semibold text-slate-100">
+                          {typeFilter === 'SERIES'
+                            ? 'Seriale'
+                            : genreFilter === 'ALL'
+                              ? typeFilter === 'MOVIES'
+                                ? 'Toate filmele'
+                                : 'Bibliotecă completă'
+                              : genreFilter === 'NONE'
+                                ? 'Fără gen asociat'
+                                : `Gen: ${genreFilter}`}
+                        </h2>
+                        <span className="font-mono-tabular text-xs text-slate-400">
+                          {filteredEntries.length}{' '}
+                          {typeFilter === 'SERIES'
+                            ? filteredEntries.length === 1
+                              ? 'serial'
+                              : 'seriale'
+                            : filteredEntries.length === 1
+                              ? 'titlu'
+                              : 'titluri'}
+                        </span>
+                      </div>
+                      {genreFilter !== 'ALL' && (
+                        <button
+                          type="button"
+                          onClick={() => setGenreFilter('ALL')}
+                          className="text-xs font-medium text-amber-400 hover:text-amber-300"
+                        >
+                          Arată toate genurile
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 gap-3.5 sm:gap-4 md:grid-cols-2 xl:grid-cols-3">
+                      {filteredEntries.map((entry) => renderLibraryEntry(entry, true))}
+                    </div>
+                  </section>
+                )}
+              </>
             )}
           </div>
         )}
@@ -1227,7 +1821,7 @@ export default function App() {
         {activeTab === 'player' && (
           <PlayerView
             item={selectedItem}
-            libraryItems={library.items}
+            libraryItems={sortedLibraryItems}
             onSelectItem={(movie) => setSelectedItemId(movie.id)}
             converterStatus={converterStatus}
             convertError={convertError}
@@ -1266,7 +1860,7 @@ export default function App() {
 
         {activeTab === 'subtitles' && (
           <SubtitlesView
-            items={library.items}
+            items={sortedLibraryItems}
             selectedItemId={selectedItemId}
             onSelectItemId={setSelectedItemId}
             hasOpenSubtitlesKey={Boolean(config.openSubtitlesApiKey)}

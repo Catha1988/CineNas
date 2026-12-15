@@ -2030,23 +2030,42 @@ async function startServer() {
   const convertQueue: InternalConversionJob[] = [];
   const convertHistory: InternalConversionJob[] = [];
 
+  let ffmpegVerified = false;
+
   function resolveFfmpegBin(): string {
-    for (const candidate of ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/bin/ffmpeg']) {
+    for (const candidate of [
+      '/usr/bin/ffmpeg',
+      '/usr/local/bin/ffmpeg',
+      '/bin/ffmpeg',
+      '/usr/sbin/ffmpeg',
+      '/sbin/ffmpeg',
+    ]) {
       if (fs.existsSync(candidate)) return candidate;
     }
     return 'ffmpeg';
   }
 
   function resolveFfprobeBin(): string {
-    for (const candidate of ['/usr/bin/ffprobe', '/usr/local/bin/ffprobe', '/bin/ffprobe']) {
+    for (const candidate of [
+      '/usr/bin/ffprobe',
+      '/usr/local/bin/ffprobe',
+      '/bin/ffprobe',
+      '/usr/sbin/ffprobe',
+      '/sbin/ffprobe',
+    ]) {
       if (fs.existsSync(candidate)) return candidate;
     }
     return 'ffprobe';
   }
 
   async function isFfmpegInstalled(): Promise<boolean> {
+    const bin = resolveFfmpegBin();
+    if (ffmpegVerified && (bin === 'ffmpeg' || fs.existsSync(bin))) {
+      return true;
+    }
     try {
-      await execFileAsync(resolveFfmpegBin(), ['-version'], { timeout: 2500 });
+      await execFileAsync(bin, ['-version'], { timeout: 12000 });
+      ffmpegVerified = true;
       return true;
     } catch {
       return false;
@@ -2071,7 +2090,7 @@ async function startServer() {
           'json',
           filePath,
         ],
-        { timeout: 10000 },
+        { timeout: 15000 },
       );
       const parsed = JSON.parse(stdout) as {
         format?: { duration?: string };
