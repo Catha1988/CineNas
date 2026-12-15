@@ -58,6 +58,18 @@ function trimPunctuation(text: string): string {
     .trim();
 }
 
+function cleanSeriesTitle(raw: string): string {
+  return trimPunctuation(
+    raw
+      .replace(/\[[^\]]*\]/g, ' ')
+      .replace(/\((?:19|20)\d{2}\)/g, ' ')
+      .replace(/\b(?:seasons?|sezoane(?:le)?|sezon(?:ul)?)\s*\d+(?:\s*[-–—to]+\s*\d+)?\b.*$/i, '')
+      .replace(/\bS\d{1,2}\s*[-–—]\s*S?\d{1,2}\b.*$/i, '')
+      .replace(/\b(?:complete(?:\s+series)?|integral(?:a)?)\b.*$/i, '')
+      .replace(/\b(?:19|20)\d{2}\b\s*$/i, ''),
+  );
+}
+
 function deriveSeriesTitleFromFolder(folder: string): string {
   const parts = folder
     .split(/[\\/]/)
@@ -72,11 +84,7 @@ function deriveSeriesTitleFromFolder(folder: string): string {
   ) {
     idx--;
   }
-  const candidate = parts[idx]
-    .replace(/\b(?:season|sezon(?:ul)?|complete|s\d{1,2}(?:-s\d{1,2})?)\b.*$/i, '')
-    .replace(/\[[^\]]*\]/g, ' ')
-    .replace(/\((?:19|20)\d{2}\)/g, ' ');
-  return trimPunctuation(candidate);
+  return cleanSeriesTitle(parts[idx]);
 }
 
 export function formatEpisodeCode(season: number, episode: number): string {
@@ -185,7 +193,7 @@ export function parseEpisodeInfo(item: MediaItem): ParsedEpisodeInfo {
     };
   }
 
-  let seriesTitle = trimPunctuation(match.before);
+  let seriesTitle = cleanSeriesTitle(match.before);
   if (!seriesTitle || seriesTitle.length < 2) {
     seriesTitle = deriveSeriesTitleFromFolder(item.folder) || 'Serial';
   }
@@ -195,6 +203,7 @@ export function parseEpisodeInfo(item: MediaItem): ParsedEpisodeInfo {
   const seriesKey =
     seriesTitle
       .toLowerCase()
+      .replace(/&/g, ' and ')
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '')
       .replace(/[^a-z0-9]+/g, ' ')
@@ -222,9 +231,10 @@ export function buildLibraryEntries(items: MediaItem[]): LibraryEntry[] {
       title: string;
       episodes: SeriesEpisode[];
       genreCounts: Map<string, number>;
-      posterUrl?: string;
-      year?: number;
-      rating?: number;
+      posterCounts: Map<string, number>;
+      yearCounts: Map<number, number>;
+      ratingSum: number;
+      ratingCount: number;
       rootLabels: Set<string>;
     }
   >();
@@ -247,6 +257,10 @@ export function buildLibraryEntries(items: MediaItem[]): LibraryEntry[] {
         title: parsed.seriesTitle,
         episodes: [],
         genreCounts: new Map<string, number>(),
+        posterCounts: new Map<string, number>(),
+        yearCounts: new Map<number, number>(),
+        ratingSum: 0,
+        ratingCount: 0,
         rootLabels: new Set<string>(),
       };
       seriesMap.set(parsed.seriesKey, bucket);
@@ -265,9 +279,16 @@ export function buildLibraryEntries(items: MediaItem[]): LibraryEntry[] {
       displayLabel,
     });
     bucket.rootLabels.add(item.rootLabel);
-    if (!bucket.posterUrl && item.posterUrl) bucket.posterUrl = item.posterUrl;
-    if (!bucket.year && item.year) bucket.year = item.year;
-    if (!bucket.rating && item.rating) bucket.rating = item.rating;
+    if (item.posterUrl) {
+      bucket.posterCounts.set(item.posterUrl, (bucket.posterCounts.get(item.posterUrl) || 0) + 1);
+    }
+    if (item.year) {
+      bucket.yearCounts.set(item.year, (bucket.yearCounts.get(item.year) || 0) + 1);
+    }
+    if (typeof item.rating === 'number' && item.rating > 0) {
+      bucket.ratingSum += item.rating;
+      bucket.ratingCount++;
+    }
     for (const g of item.genres || []) {
       bucket.genreCounts.set(g, (bucket.genreCounts.get(g) || 0) + 1);
     }
@@ -285,6 +306,12 @@ export function buildLibraryEntries(items: MediaItem[]): LibraryEntry[] {
     const genres = Array.from(bucket.genreCounts.entries())
       .sort((a, b) => b[1] - a[1] || compareNamesRo(a[0], b[0]))
       .map(([g]) => g);
+    const posterUrl = Array.from(bucket.posterCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0];
+    const year = Array.from(bucket.yearCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0];
+    const rating =
+      bucket.ratingCount > 0
+        ? Math.round((bucket.ratingSum / bucket.ratingCount) * 10) / 10
+        : undefined;
 
     let totalSize = 0;
     let latestMtimeMs = 0;
@@ -315,9 +342,9 @@ export function buildLibraryEntries(items: MediaItem[]): LibraryEntry[] {
       totalSize,
       latestMtimeMs,
       genres,
-      year: bucket.year,
-      rating: bucket.rating,
-      posterUrl: bucket.posterUrl,
+      year,
+      rating,
+      posterUrl,
       rootLabels: Array.from(bucket.rootLabels),
       subtitledCount,
       resumeEpisode,
