@@ -176,6 +176,9 @@ export default function App() {
       if (res.ok) {
         const json = (await res.json()) as ConverterStatusResponse;
         setConverterStatus(json);
+        if (json.ffmpegAvailable) {
+          setConvertError((prev) => (prev && prev.includes('ffmpeg') ? null : prev));
+        }
         const latestDone = json.history.find((h) => h.status === 'done');
         if (latestDone && latestDone.id !== lastCompletedJobId) {
           setLastCompletedJobId(latestDone.id);
@@ -658,7 +661,7 @@ export default function App() {
               <Play className="h-3.5 w-3.5 fill-current" />
               {pct > 2 && pct < 98 ? `Continuă (${pct}%)` : 'Redă'}
             </button>
-            {!item.browserPlayable && (() => {
+            {!item.browserPlayable && converterStatus.ffmpegAvailable && (() => {
               const activeForItem =
                 converterStatus.activeJob?.videoId === item.id ? converterStatus.activeJob : null;
               const queuedForItem = converterStatus.queue.some((q) => q.videoId === item.id);
@@ -845,24 +848,42 @@ export default function App() {
                       <div className="text-sm font-medium text-slate-100">
                         Ai {pendingAviCount} {pendingAviCount === 1 ? 'film .avi' : 'filme .avi'} care pot fi convertite în MP4 universal
                       </div>
-                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-400">
-                        <input
-                          type="checkbox"
-                          checked={deleteOriginalAfterConvert}
-                          onChange={(e) => setDeleteOriginalAfterConvert(e.target.checked)}
-                          className="h-3.5 w-3.5 rounded border-white/20 bg-[#0b0f17] accent-amber-500"
-                        />
-                        <span>Șterge automat fișierul .avi original după conversie</span>
-                      </label>
+                      {converterStatus.ffmpegAvailable ? (
+                        <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-400">
+                          <input
+                            type="checkbox"
+                            checked={deleteOriginalAfterConvert}
+                            onChange={(e) => setDeleteOriginalAfterConvert(e.target.checked)}
+                            className="h-3.5 w-3.5 rounded border-white/20 bg-[#0b0f17] accent-amber-500"
+                          />
+                          <span>Șterge automat fișierul .avi original după conversie</span>
+                        </label>
+                      ) : (
+                        <p className="text-xs text-slate-400">
+                          Pentru conversie automată pe NAS instalează o singură dată pe SSH:{' '}
+                          <code className="text-slate-200">apt-get update && apt-get install -y ffmpeg</code>
+                        </p>
+                      )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleConvertAllAvi()}
-                      className="inline-flex min-h-[42px] sm:min-h-[36px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 whitespace-nowrap shrink-0"
-                    >
-                      <FileVideo className="h-4 w-4" />
-                      Convertește .avi → MP4 ({pendingAviCount})
-                    </button>
+                    {converterStatus.ffmpegAvailable ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleConvertAllAvi()}
+                        className="inline-flex min-h-[42px] sm:min-h-[36px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 whitespace-nowrap shrink-0"
+                      >
+                        <FileVideo className="h-4 w-4" />
+                        Convertește .avi → MP4 ({pendingAviCount})
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void fetchConvertStatus()}
+                        className="inline-flex min-h-[42px] sm:min-h-[36px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap shrink-0"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5 text-amber-400" />
+                        Verifică ffmpeg
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -905,7 +926,17 @@ export default function App() {
                   <p className="text-xs font-medium text-emerald-400">{convertFeedback}</p>
                 )}
                 {convertError && (
-                  <p className="text-xs font-medium text-red-400">{convertError}</p>
+                  <div className="flex items-center justify-between gap-2 text-xs font-medium text-red-400">
+                    <span>{convertError}</span>
+                    <button
+                      type="button"
+                      onClick={() => setConvertError(null)}
+                      aria-label="Închide mesajul"
+                      className="rounded p-1 text-red-300 hover:bg-white/10"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 )}
               </div>
             )}
@@ -1196,8 +1227,11 @@ export default function App() {
         {activeTab === 'player' && (
           <PlayerView
             item={selectedItem}
+            libraryItems={library.items}
+            onSelectItem={(movie) => setSelectedItemId(movie.id)}
             converterStatus={converterStatus}
             convertError={convertError}
+            onClearConvertError={() => setConvertError(null)}
             onConvertVideo={(videoId, deleteOrig) => void handleStartConvert(videoId, deleteOrig)}
             onCancelConvert={(jobId) => void handleCancelConvert(jobId)}
             subtitleGenStatus={subtitleGenStatus}

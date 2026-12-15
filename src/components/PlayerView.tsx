@@ -15,6 +15,7 @@ import {
   Subtitles,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import type {
   ConverterStatusResponse,
@@ -32,8 +33,11 @@ import {
 
 interface PlayerViewProps {
   item: MediaItem | null;
+  libraryItems?: MediaItem[];
+  onSelectItem?: (item: MediaItem) => void;
   converterStatus?: ConverterStatusResponse;
   convertError?: string | null;
+  onClearConvertError?: () => void;
   onConvertVideo?: (videoId: string, deleteOriginal: boolean) => void;
   onCancelConvert?: (jobId: string) => void;
   subtitleGenStatus?: SubtitleGenStatusResponse;
@@ -71,8 +75,11 @@ function buildLocalVttFromCues(cues: GeneratedSubtitleCue[], offsetSec: number):
 
 export function PlayerView({
   item,
+  libraryItems,
+  onSelectItem,
   converterStatus,
   convertError,
+  onClearConvertError,
   onConvertVideo,
   onCancelConvert,
   subtitleGenStatus,
@@ -522,6 +529,16 @@ export function PlayerView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {videoSrc && (
+            <button
+              type="button"
+              onClick={handleStopPlayback}
+              className="inline-flex min-h-[40px] sm:min-h-[36px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-red-500/35 bg-[#121824] px-3.5 py-2 text-xs font-medium text-red-200 hover:bg-red-500/15 whitespace-nowrap"
+            >
+              <Square className="h-3.5 w-3.5 fill-current text-red-400" />
+              Stop
+            </button>
+          )}
           {item && (
             <button
               type="button"
@@ -558,6 +575,7 @@ export function PlayerView({
         const activeForItem =
           converterStatus?.activeJob?.videoId === item.id ? converterStatus.activeJob : null;
         const queuedForItem = converterStatus?.queue.some((q) => q.videoId === item.id) ?? false;
+        const ffmpegReady = converterStatus ? converterStatus.ffmpegAvailable : true;
         return (
           <div className="space-y-3 rounded-2xl sm:rounded-xl border border-amber-500/25 bg-amber-500/10 px-4 py-3.5 text-xs text-amber-200">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -565,7 +583,12 @@ export function PlayerView({
                 <p>
                   Fișierul este <strong className="font-semibold">{item.ext}</strong> — telefoanele și browserele nu redau întotdeauna codec-uri Xvid/AC3/DTS direct. Îl poți converti în <strong className="text-slate-100">MP4 (H.264 + AAC)</strong> ca să meargă pe toate dispozitivele sau îl poți deschide în VLC.
                 </p>
-                {onConvertVideo && !activeForItem && !queuedForItem && (
+                {!ffmpegReady && (
+                  <p className="text-xs text-amber-100/80">
+                    Pentru conversie direct pe NAS instalează o singură dată pachetul <code className="text-white">ffmpeg</code> pe SSH (<code className="text-white">apt-get update && apt-get install -y ffmpeg</code>).
+                  </p>
+                )}
+                {ffmpegReady && onConvertVideo && !activeForItem && !queuedForItem && (
                   <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-amber-100/80">
                     <input
                       type="checkbox"
@@ -578,7 +601,7 @@ export function PlayerView({
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {onConvertVideo && (
+                {onConvertVideo && ffmpegReady && (
                   activeForItem ? (
                     <button
                       type="button"
@@ -625,7 +648,19 @@ export function PlayerView({
             )}
 
             {convertError && (
-              <p className="text-xs font-medium text-red-300">{convertError}</p>
+              <div className="flex items-center justify-between gap-2 text-xs font-medium text-red-300">
+                <span>{convertError}</span>
+                {onClearConvertError && (
+                  <button
+                    type="button"
+                    onClick={onClearConvertError}
+                    aria-label="Închide mesajul"
+                    className="rounded p-1 text-red-200 hover:bg-white/10"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
             )}
           </div>
         );
@@ -650,7 +685,7 @@ export function PlayerView({
                 if (el && Number.isFinite(el.duration)) setDurationSec(el.duration);
               }}
               onTimeUpdate={handleTimeUpdate}
-              className="aspect-video w-full max-h-[68vh] bg-black object-contain"
+              className="aspect-video w-full max-h-[56vh] bg-black object-contain"
             >
               {trackSrc && (
                 <track
@@ -757,6 +792,26 @@ export function PlayerView({
                 />
               </label>
             </div>
+            {libraryItems && libraryItems.length > 0 && onSelectItem && (
+              <div className="mt-6 w-full max-w-xl border-t border-white/10 pt-4">
+                <p className="mb-2.5 text-xs font-medium text-slate-400">
+                  Sau pornește direct un film de pe NAS:
+                </p>
+                <div className="flex flex-wrap justify-center gap-2">
+                  {libraryItems.slice(0, 6).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => onSelectItem(m)}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/10 bg-[#121824] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-amber-500/40 hover:text-amber-300"
+                    >
+                      <Play className="h-3 w-3 fill-current text-amber-400" />
+                      <span className="max-w-[180px] truncate">{m.title}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

@@ -2016,9 +2016,23 @@ async function startServer() {
   const convertQueue: InternalConversionJob[] = [];
   const convertHistory: InternalConversionJob[] = [];
 
+  function resolveFfmpegBin(): string {
+    for (const candidate of ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/bin/ffmpeg']) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return 'ffmpeg';
+  }
+
+  function resolveFfprobeBin(): string {
+    for (const candidate of ['/usr/bin/ffprobe', '/usr/local/bin/ffprobe', '/bin/ffprobe']) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return 'ffprobe';
+  }
+
   async function isFfmpegInstalled(): Promise<boolean> {
     try {
-      await execFileAsync('ffmpeg', ['-version'], { timeout: 2500 });
+      await execFileAsync(resolveFfmpegBin(), ['-version'], { timeout: 2500 });
       return true;
     } catch {
       return false;
@@ -2033,7 +2047,7 @@ async function startServer() {
   }> {
     try {
       const { stdout } = await execFileAsync(
-        'ffprobe',
+        resolveFfprobeBin(),
         [
           '-v',
           'error',
@@ -2170,7 +2184,7 @@ async function startServer() {
       args.push('-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', tempOut);
 
       await new Promise<void>((resolve, reject) => {
-        const child = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        const child = spawn(resolveFfmpegBin(), args, { stdio: ['ignore', 'pipe', 'pipe'] });
         activeFfmpegChild = child;
 
         let stderrTail = '';
@@ -2453,7 +2467,7 @@ async function startServer() {
         'mp3',
         outMp3Path,
       ];
-      const child = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      const child = spawn(resolveFfmpegBin(), args, { stdio: ['ignore', 'ignore', 'pipe'] });
       activeSubGenChild = child;
       let stderrTail = '';
       child.stderr?.on('data', (chunk: Buffer) => {
