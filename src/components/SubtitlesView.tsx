@@ -6,6 +6,7 @@ import {
   Copy,
   Download,
   FileText,
+  Languages,
   Minus,
   Plus,
   RefreshCw,
@@ -64,7 +65,10 @@ export function SubtitlesView({
   const [searchHint, setSearchHint] = useState<string | null>(null);
   const [searchErr, setSearchErr] = useState<string | null>(null);
   const [autoBusy, setAutoBusy] = useState(false);
+  const [autoTranslateSearch, setAutoTranslateSearch] = useState(true);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [translatingExistingId, setTranslatingExistingId] = useState<string | null>(null);
+  const [busyTranslateUpload, setBusyTranslateUpload] = useState(false);
   const [copiedWhisperCmd, setCopiedWhisperCmd] = useState(false);
 
   const whisperInstallCmd =
@@ -177,8 +181,64 @@ export function SubtitlesView({
     }
   };
 
+  const handleTranslateUploadedSrt = async () => {
+    if (!sourceBase64) return;
+    setBusyTranslateUpload(true);
+    setConverterMsg(null);
+    setConverterErr(null);
+    try {
+      const res = await fetch('/api/subtitle/translate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contentBase64: sourceBase64,
+          targetLang,
+          videoId: selectedMovie?.id,
+          saveToNas: false,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Traducerea a eșuat');
+      if (json.translatedSrtBase64) setSourceBase64(json.translatedSrtBase64);
+      if (json.vtt) setPreviewVtt(json.vtt);
+      setConverterMsg(
+        `Subtitrarea a fost tradusă în ${targetLang === 'ro' ? 'română' : 'engleză'}. Poți să o salvezi lângă film sau să o descarci.`,
+      );
+    } catch (err) {
+      setConverterErr(err instanceof Error ? err.message : 'Eroare la traducere');
+    } finally {
+      setBusyTranslateUpload(false);
+    }
+  };
+
+  const handleTranslateExistingNasSub = async (subtitleId: string) => {
+    if (!selectedMovie) return;
+    setTranslatingExistingId(subtitleId);
+    setSearchErr(null);
+    setSearchHint(null);
+    try {
+      const res = await fetch('/api/subtitle/translate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subtitleId,
+          videoId: selectedMovie.id,
+          targetLang: 'ro',
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Traducerea a eșuat');
+      setSearchHint(`Subtitrare tradusă și salvată în română: ${json.filename}`);
+      onRefreshLibrary();
+    } catch (err) {
+      setSearchErr(err instanceof Error ? err.message : 'Eroare la traducerea subtitrării');
+    } finally {
+      setTranslatingExistingId(null);
+    }
+  };
+
   const handleDownloadOpenSubtitle = async (row: SubtitleSearchResult) => {
-    if (!selectedMovie || (!row.fileId && !row.downloadUrl)) return;
+    if (!selectedMovie || (!row.fileId && !row.downloadUrl && !row.detailUrl)) return;
     setDownloadingId(row.id);
     setSearchErr(null);
     setSearchHint(null);
@@ -190,12 +250,20 @@ export function SubtitlesView({
           videoId: selectedMovie.id,
           fileId: row.fileId,
           downloadUrl: row.downloadUrl,
+          detailUrl: row.detailUrl,
+          refererUrl: row.refererUrl,
           lang: searchLang,
+          autoTranslate: searchLang === 'ro' ? autoTranslateSearch : false,
+          needsTranslation: Boolean(row.needsTranslation),
         }),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Descărcare eșuată');
-      setSearchHint(`Subtitrare salvată lângă film: ${json.filename}`);
+      setSearchHint(
+        json.translated
+          ? `Subtitrare descărcată și tradusă în română: ${json.filename}`
+          : `Subtitrare salvată lângă film: ${json.filename}`,
+      );
       onRefreshLibrary();
     } catch (err) {
       setSearchErr(err instanceof Error ? err.message : 'Eroare descărcare');
@@ -213,11 +281,19 @@ export function SubtitlesView({
       const res = await fetch('/api/subtitle/auto', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ videoId: selectedMovie.id, lang: searchLang }),
+        body: JSON.stringify({
+          videoId: selectedMovie.id,
+          lang: searchLang,
+          autoTranslate: searchLang === 'ro',
+        }),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Nu am găsit subtitrare online');
-      setSearchHint(`Subtitrarea a fost descărcată automat pentru ${selectedMovie.title}.`);
+      setSearchHint(
+        json.translated
+          ? `Subtitrare descărcată (${json.provider || 'online'}) și tradusă automat în română: ${json.filename || selectedMovie.title}`
+          : `Subtitrarea a fost descărcată automat (${json.provider || 'online'}) pentru ${selectedMovie.title}.`,
+      );
       onRefreshLibrary();
     } catch (err) {
       setSearchErr(err instanceof Error ? err.message : 'Eroare descărcare automată');
@@ -275,9 +351,20 @@ export function SubtitlesView({
             <div className="flex min-h-[44px] flex-wrap items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs text-slate-300">
               {selectedMovie && selectedMovie.subtitles.length > 0 ? (
                 selectedMovie.subtitles.map((s) => (
-                  <span key={s.id} className="inline-flex items-center gap-1 text-emerald-400">
+                  <span key={s.id} className="inline-flex items-center gap-1.5 text-emerald-400">
                     <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                     <span className="break-all">{s.filename}</span>
+                    {s.lang !== 'ro' && (
+                      <button
+                        type="button"
+                        disabled={translatingExistingId === s.id}
+                        onClick={() => void handleTranslateExistingNasSub(s.id)}
+                        className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/25 disabled:opacity-50"
+                      >
+                        <Languages className="h-3 w-3" />
+                        {translatingExistingId === s.id ? 'Traduc...' : 'Tradu în RO'}
+                      </button>
+                    )}
                   </span>
                 ))
               ) : (
@@ -354,6 +441,17 @@ export function SubtitlesView({
             <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
               <button
                 type="button"
+                disabled={!sourceBase64 || busyConvert || busyTranslateUpload}
+                onClick={() => void handleTranslateUploadedSrt()}
+                className="inline-flex min-h-[42px] sm:min-h-[36px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/15 disabled:opacity-40"
+              >
+                <Languages className="h-3.5 w-3.5" />
+                {busyTranslateUpload
+                  ? 'Se traduce...'
+                  : `Tradu în ${targetLang === 'ro' ? 'Română' : 'Engleză'}`}
+              </button>
+              <button
+                type="button"
                 disabled={!previewVtt}
                 onClick={handleDownloadCleanedVtt}
                 className="inline-flex min-h-[42px] sm:min-h-[36px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 disabled:opacity-40"
@@ -374,7 +472,7 @@ export function SubtitlesView({
                   </select>
                   <button
                     type="button"
-                    disabled={!sourceBase64 || busyConvert}
+                    disabled={!sourceBase64 || busyConvert || busyTranslateUpload}
                     onClick={handleSaveToNasMovie}
                     className="inline-flex min-h-[42px] sm:min-h-[36px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-40"
                   >
@@ -407,32 +505,45 @@ export function SubtitlesView({
             )}
           </div>
 
-          <form onSubmit={handleSearchOpenSubtitles} className="flex flex-col gap-2 sm:flex-row">
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Nume film (ex. Dune Part Two 2024)"
-              className="min-h-[44px] sm:min-h-[38px] min-w-0 flex-1 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
-            />
-            <div className="flex gap-2">
-              <select
-                value={searchLang}
-                onChange={(e) => setSearchLang(e.target.value as 'ro' | 'en')}
-                className="min-h-[44px] sm:min-h-[38px] flex-1 sm:flex-none rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-base sm:text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
-              >
-                <option value="ro">Română</option>
-                <option value="en">Engleză</option>
-              </select>
-              <button
-                type="submit"
-                disabled={searching || !searchQuery.trim()}
-                className="inline-flex min-h-[44px] sm:min-h-[38px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 disabled:opacity-50"
-              >
-                <Search className="h-3.5 w-3.5 text-amber-400" />
-                {searching ? 'Caut...' : 'Caută'}
-              </button>
+          <form onSubmit={handleSearchOpenSubtitles} className="space-y-2.5">
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Titlu (ex. Captain Planet S01E01) sau link SubtitleCat / RegieLive"
+                className="min-h-[44px] sm:min-h-[38px] min-w-0 flex-1 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+              />
+              <div className="flex gap-2">
+                <select
+                  value={searchLang}
+                  onChange={(e) => setSearchLang(e.target.value as 'ro' | 'en')}
+                  className="min-h-[44px] sm:min-h-[38px] flex-1 sm:flex-none rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-base sm:text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+                >
+                  <option value="ro">Română</option>
+                  <option value="en">Engleză</option>
+                </select>
+                <button
+                  type="submit"
+                  disabled={searching || !searchQuery.trim()}
+                  className="inline-flex min-h-[44px] sm:min-h-[38px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 disabled:opacity-50"
+                >
+                  <Search className="h-3.5 w-3.5 text-amber-400" />
+                  {searching ? 'Caut...' : 'Caută'}
+                </button>
+              </div>
             </div>
+            {searchLang === 'ro' && (
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-400">
+                <input
+                  type="checkbox"
+                  checked={autoTranslateSearch}
+                  onChange={(e) => setAutoTranslateSearch(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-white/20 bg-[#0b0f17] accent-amber-500"
+                />
+                <span>Tradu automat în română subtitrările străine (SubtitleCat)</span>
+              </label>
+            )}
           </form>
 
           {searchHint && <p className="text-xs font-medium text-emerald-400">{searchHint}</p>}
@@ -440,28 +551,44 @@ export function SubtitlesView({
 
           {searchResults.length > 0 && (
             <div className="max-h-72 overflow-y-auto rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] divide-y divide-white/5">
-              {searchResults.map((row) => (
-                <div
-                  key={row.id}
-                  className="flex flex-col gap-2.5 px-4 py-3 text-xs sm:flex-row sm:items-center sm:justify-between"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate font-medium text-slate-100">{row.filename}</div>
-                    <div className="mt-0.5 truncate text-slate-400">
-                      {row.release || row.provider} · {row.language.toUpperCase()}
-                      {typeof row.downloads === 'number' ? ` · ${row.downloads} descărcări` : ''}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={!selectedMovie || (!row.fileId && !row.downloadUrl) || downloadingId === row.id}
-                    onClick={() => handleDownloadOpenSubtitle(row)}
-                    className="min-h-[38px] sm:min-h-[32px] rounded-lg sm:rounded-md bg-amber-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-40 whitespace-nowrap shrink-0"
+              {searchResults.map((row) => {
+                const willTranslate = Boolean(
+                  row.needsTranslation && searchLang === 'ro' && autoTranslateSearch,
+                );
+                return (
+                  <div
+                    key={row.id}
+                    className="flex flex-col gap-2.5 px-4 py-3 text-xs sm:flex-row sm:items-center sm:justify-between"
                   >
-                    {downloadingId === row.id ? 'Se salvează...' : 'Salvează lângă film'}
-                  </button>
-                </div>
-              ))}
+                    <div className="min-w-0">
+                      <div className="truncate font-medium text-slate-100">{row.filename}</div>
+                      <div className="mt-0.5 truncate text-slate-400">
+                        {row.provider}
+                        {row.release ? ` · ${row.release}` : ''} · {row.language.toUpperCase()}
+                        {typeof row.downloads === 'number' ? ` · ${row.downloads} descărcări` : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={
+                        !selectedMovie ||
+                        (!row.fileId && !row.downloadUrl && !row.detailUrl) ||
+                        downloadingId === row.id
+                      }
+                      onClick={() => handleDownloadOpenSubtitle(row)}
+                      className="min-h-[38px] sm:min-h-[32px] rounded-lg sm:rounded-md bg-amber-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-40 whitespace-nowrap shrink-0"
+                    >
+                      {downloadingId === row.id
+                        ? willTranslate
+                          ? 'Se descarcă & traduce...'
+                          : 'Se salvează...'
+                        : willTranslate
+                          ? 'Descarcă & Tradu RO'
+                          : 'Salvează lângă film'}
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
 

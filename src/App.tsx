@@ -14,6 +14,7 @@ import {
   RefreshCw,
   Search,
   Settings,
+  Square,
   Star,
   Subtitles,
   Trash2,
@@ -32,6 +33,7 @@ import type {
   LibraryResponse,
   MediaItem,
   NavTab,
+  SeriesSubtitleBatchJob,
   SubtitleGenStatusResponse,
   TorrentsResponse,
 } from './types';
@@ -143,6 +145,14 @@ export default function App() {
   const [subtitleGenError, setSubtitleGenError] = useState<string | null>(null);
   const lastSubGenSigRef = useRef<string>('');
 
+  // Series-wide batch subtitle download/translate state
+  const [seriesSubActiveJob, setSeriesSubActiveJob] = useState<SeriesSubtitleBatchJob | null>(null);
+  const [seriesSubLastJob, setSeriesSubLastJob] = useState<SeriesSubtitleBatchJob | null>(null);
+  const [showSeriesSubPanel, setShowSeriesSubPanel] = useState(false);
+  const [seriesSubSourceInput, setSeriesSubSourceInput] = useState('');
+  const [seriesSubError, setSeriesSubError] = useState<string | null>(null);
+  const lastSeriesSubCountRef = useRef<number>(0);
+
   // Add Torrent Modal / Mobile Sheet state
   const [showAddModal, setShowAddModal] = useState(false);
   const [modalMagnet, setModalMagnet] = useState('');
@@ -240,13 +250,37 @@ export default function App() {
     }
   }, [fetchLibrary]);
 
+  const fetchSeriesSubStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/series/subtitles/status');
+      if (res.ok) {
+        const json = (await res.json()) as {
+          activeJob: SeriesSubtitleBatchJob | null;
+          lastJob: SeriesSubtitleBatchJob | null;
+        };
+        setSeriesSubActiveJob(json.activeJob || null);
+        setSeriesSubLastJob(json.lastJob || null);
+        const dlCount = json.activeJob?.downloadedCount ?? json.lastJob?.downloadedCount ?? 0;
+        if (dlCount !== lastSeriesSubCountRef.current || (!json.activeJob && json.lastJob?.finishedAt)) {
+          if (dlCount > lastSeriesSubCountRef.current) {
+            lastSeriesSubCountRef.current = dlCount;
+            void fetchLibrary();
+          }
+        }
+      }
+    } catch {
+      // ignore poll error
+    }
+  }, [fetchLibrary]);
+
   useEffect(() => {
     void fetchConfig();
     void fetchLibrary();
     void fetchTorrents();
     void fetchConvertStatus();
     void fetchSubtitleGenStatus();
-  }, [fetchConfig, fetchLibrary, fetchTorrents, fetchConvertStatus, fetchSubtitleGenStatus]);
+    void fetchSeriesSubStatus();
+  }, [fetchConfig, fetchLibrary, fetchTorrents, fetchConvertStatus, fetchSubtitleGenStatus, fetchSeriesSubStatus]);
 
   // Poll Transmission RPC every 3s while user views Torrents tab
   useEffect(() => {
@@ -275,6 +309,15 @@ export default function App() {
     }, 2500);
     return () => window.clearInterval(timer);
   }, [subtitleGenStatus.activeJob, subtitleGenStatus.queue.length, fetchSubtitleGenStatus]);
+
+  // Poll series batch subtitle downloader while active
+  useEffect(() => {
+    if (!seriesSubActiveJob) return;
+    const timer = window.setInterval(() => {
+      void fetchSeriesSubStatus();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [seriesSubActiveJob, fetchSeriesSubStatus]);
 
   const handleSaveConfig = async (next: AppConfig) => {
     const res = await fetch('/api/config', {
@@ -348,6 +391,45 @@ export default function App() {
       }
     } finally {
       setEnriching(false);
+    }
+  };
+
+  const handleStartSeriesSubtitles = async (
+    seriesKey: string,
+    seriesTitle: string,
+    customSource: string,
+  ) => {
+    setSeriesSubError(null);
+    lastSeriesSubCountRef.current = 0;
+    try {
+      const res = await fetch('/api/series/subtitles/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          seriesKey,
+          seriesTitle,
+          customSource,
+          lang: 'ro',
+        }),
+      });
+      const json = (await res.json()) as { activeJob?: SeriesSubtitleBatchJob; error?: string };
+      if (!res.ok) throw new Error(json.error || 'Nu am putut porni descărcarea subtitrărilor');
+      setSeriesSubActiveJob(json.activeJob || null);
+    } catch (err) {
+      setSeriesSubError(err instanceof Error ? err.message : 'Eroare la pornirea descărcării');
+    }
+  };
+
+  const handleCancelSeriesSubtitles = async (jobId: string) => {
+    try {
+      await fetch('/api/series/subtitles/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jobId }),
+      });
+      void fetchSeriesSubStatus();
+    } catch {
+      // ignore cancel error
     }
   };
 
@@ -1326,14 +1408,27 @@ export default function App() {
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
+                        onClick={() => {
+                          setSeriesSubSourceInput((prev) => prev || activeSeries.title);
+                          setShowSeriesSubPanel((v) => !v);
+                          setShowSeriesCoverSearch(false);
+                        }}
+                        className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/15"
+                      >
+                        <Subtitles className="h-3.5 w-3.5" />
+                        Subtitrări serial
+                      </button>
+                      <button
+                        type="button"
                         disabled={enriching}
                         onClick={() => {
                           setSeriesCoverInput(activeSeries.title);
                           setShowSeriesCoverSearch((v) => !v);
+                          setShowSeriesSubPanel(false);
                         }}
-                        className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/15 disabled:opacity-50"
+                        className="inline-flex min-h-[40px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/15 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/5 disabled:opacity-50"
                       >
-                        <ImagePlus className="h-3.5 w-3.5" />
+                        <ImagePlus className="h-3.5 w-3.5 text-amber-400" />
                         Caută copertă
                       </button>
                       <button
@@ -1348,6 +1443,87 @@ export default function App() {
                       </button>
                     </div>
                   </div>
+
+                  {showSeriesSubPanel && (
+                    <div className="space-y-2.5 rounded-xl sm:rounded-lg border border-amber-500/25 bg-[#0b0f17] p-3.5">
+                      <div className="text-xs text-slate-300">
+                        Descarcă subtitrări în română pentru toate episoadele fără subtitrare din{' '}
+                        <strong className="text-amber-300">RegieLive</strong> și{' '}
+                        <strong className="text-amber-300">SubtitleCat</strong> (cu traducere automată în română pentru cele străine).
+                      </div>
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleStartSeriesSubtitles(
+                            activeSeries.key,
+                            activeSeries.title,
+                            seriesSubSourceInput,
+                          );
+                        }}
+                        className="flex flex-col gap-2 sm:flex-row sm:items-center"
+                      >
+                        <input
+                          type="text"
+                          value={seriesSubSourceInput}
+                          onChange={(e) => setSeriesSubSourceInput(e.target.value)}
+                          placeholder="Titlu serial sau link SubtitleCat / RegieLive"
+                          className="min-h-[38px] flex-1 rounded-lg border border-white/10 bg-[#121824] px-3 py-1.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                        />
+                        {seriesSubActiveJob ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleCancelSeriesSubtitles(seriesSubActiveJob.id)}
+                            className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-red-500/90 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-500 whitespace-nowrap"
+                          >
+                            <Square className="h-3.5 w-3.5 fill-current" />
+                            Oprește ({seriesSubActiveJob.processedEpisodes}/{seriesSubActiveJob.totalEpisodes || '?'})
+                          </button>
+                        ) : (
+                          <button
+                            type="submit"
+                            className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 whitespace-nowrap"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            Descarcă & Tradu RO
+                          </button>
+                        )}
+                      </form>
+                      {seriesSubError && <p className="text-xs font-medium text-red-400">{seriesSubError}</p>}
+                    </div>
+                  )}
+
+                  {(seriesSubActiveJob?.seriesKey === activeSeries.key ||
+                    (!seriesSubActiveJob && seriesSubLastJob?.seriesKey === activeSeries.key)) && (() => {
+                    const job =
+                      seriesSubActiveJob?.seriesKey === activeSeries.key
+                        ? seriesSubActiveJob
+                        : seriesSubLastJob;
+                    if (!job) return null;
+                    const pct =
+                      job.totalEpisodes > 0
+                        ? Math.round((job.processedEpisodes / job.totalEpisodes) * 100)
+                        : 5;
+                    return (
+                      <div className="space-y-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2.5">
+                        {job.status === 'running' && (
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                            <div
+                              className="h-full bg-amber-400 transition-all"
+                              style={{ width: `${Math.max(4, pct)}%` }}
+                            />
+                          </div>
+                        )}
+                        <p className="text-xs font-medium text-amber-300">{job.stage || 'Procesare...'}</p>
+                        <p className="font-mono-tabular text-[11px] text-slate-400">
+                          Procesate: {job.processedEpisodes}/{job.totalEpisodes || '?'} · Descărcate:{' '}
+                          {job.downloadedCount} ({job.translatedCount} traduse RO) · Existente:{' '}
+                          {job.skippedExistingCount}
+                          {job.failedCount > 0 ? ` · Negăsite: ${job.failedCount}` : ''}
+                        </p>
+                        {job.error && <p className="text-xs font-medium text-red-400">{job.error}</p>}
+                      </div>
+                    );
+                  })()}
 
                   {showSeriesCoverSearch && (
                     <form

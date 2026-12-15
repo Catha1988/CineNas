@@ -6,6 +6,7 @@ import {
   Copy,
   Download,
   FileVideo,
+  Languages,
   Minus,
   Pause,
   Play,
@@ -110,7 +111,7 @@ export function PlayerView({
   const [subSize, setSubSize] = useState<SubSize>('md');
   const [uploadLang, setUploadLang] = useState<'ro' | 'en'>('ro');
   const [autoLang, setAutoLang] = useState<'ro' | 'en'>('ro');
-  const [busyAction, setBusyAction] = useState<'upload' | 'auto' | null>(null);
+  const [busyAction, setBusyAction] = useState<'upload' | 'auto' | 'translate' | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -476,11 +477,19 @@ export function PlayerView({
       const res = await fetch('/api/subtitle/auto', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ videoId: item.id, lang: autoLang }),
+        body: JSON.stringify({
+          videoId: item.id,
+          lang: autoLang,
+          autoTranslate: autoLang === 'ro',
+        }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Subliminal nu a găsit subtitrare');
-      setStatusMsg('Subtitrarea a fost descărcată lângă film.');
+      if (!res.ok) throw new Error(json.error || 'Nu am găsit subtitrare online');
+      setStatusMsg(
+        json.translated
+          ? `Subtitrare descărcată (${json.provider || 'online'}) și tradusă automat în română.`
+          : `Subtitrarea a fost descărcată (${json.provider || 'online'}) lângă film.`,
+      );
       if (Array.isArray(json.subtitles) && json.subtitles.length > 0) {
         const match = json.subtitles.find((s: { lang: string }) => s.lang === autoLang) || json.subtitles[0];
         setSelectedSubId(match.id);
@@ -488,6 +497,38 @@ export function PlayerView({
       onRefreshLibrary();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Eroare la descărcarea automată');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const selectedSubtitleObj = useMemo(
+    () => (item ? item.subtitles.find((s) => s.id === selectedSubId) || null : null),
+    [item, selectedSubId],
+  );
+
+  const handleTranslateActiveSubtitle = async () => {
+    if (!item || !selectedSubtitleObj) return;
+    setBusyAction('translate');
+    setStatusMsg(null);
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/subtitle/translate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subtitleId: selectedSubtitleObj.id,
+          videoId: item.id,
+          targetLang: 'ro',
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Traducerea a eșuat');
+      setStatusMsg(`Subtitrare tradusă și salvată în română: ${json.filename}`);
+      if (json.id) setSelectedSubId(json.id);
+      onRefreshLibrary();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Eroare la traducere');
     } finally {
       setBusyAction(null);
     }
@@ -828,18 +869,33 @@ export function PlayerView({
             <div>
               <label className="mb-1.5 block text-xs text-slate-400">Pistă activă</label>
               {item ? (
-                <select
-                  value={selectedSubId}
-                  onChange={(e) => setSelectedSubId(e.target.value)}
-                  className="min-h-[44px] sm:min-h-[38px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-base sm:text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
-                >
-                  <option value="none">Fără subtitrare</option>
-                  {item.subtitles.map((sub) => (
-                    <option key={sub.id} value={sub.id}>
-                      {sub.label}
-                    </option>
-                  ))}
-                </select>
+                <div className="space-y-2">
+                  <select
+                    value={selectedSubId}
+                    onChange={(e) => setSelectedSubId(e.target.value)}
+                    className="min-h-[44px] sm:min-h-[38px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-base sm:text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                  >
+                    <option value="none">Fără subtitrare</option>
+                    {item.subtitles.map((sub) => (
+                      <option key={sub.id} value={sub.id}>
+                        {sub.label}
+                      </option>
+                    ))}
+                  </select>
+                  {selectedSubtitleObj && selectedSubtitleObj.lang !== 'ro' && (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleTranslateActiveSubtitle()}
+                      className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+                    >
+                      <Languages className="h-3.5 w-3.5" />
+                      {busyAction === 'translate'
+                        ? 'Se traduce în română...'
+                        : 'Tradu pista activă în română'}
+                    </button>
+                  )}
+                </div>
               ) : (
                 <label className="flex min-h-[44px] sm:min-h-[38px] w-full cursor-pointer items-center justify-between rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-xs text-slate-200 hover:bg-white/5">
                   <span className="truncate">{localSubName || 'Încarcă .srt / .vtt local...'}</span>

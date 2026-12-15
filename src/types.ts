@@ -110,6 +110,27 @@ export interface SubtitleSearchResult {
   downloads?: number;
   fileId?: number;
   downloadUrl?: string;
+  detailUrl?: string;
+  refererUrl?: string;
+  needsTranslation?: boolean;
+}
+
+export interface SeriesSubtitleBatchJob {
+  id: string;
+  seriesKey: string;
+  seriesTitle: string;
+  status: 'running' | 'done' | 'error' | 'cancelled';
+  totalEpisodes: number;
+  processedEpisodes: number;
+  downloadedCount: number;
+  translatedCount: number;
+  skippedExistingCount: number;
+  failedCount: number;
+  currentEpisodeLabel?: string;
+  stage?: string;
+  error?: string;
+  startedAt: number;
+  finishedAt?: number;
 }
 
 export interface ConversionJob {

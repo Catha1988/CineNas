@@ -1,8 +1,10 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import zlib from 'node:zlib';
 import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response } from 'express';
@@ -1014,12 +1016,12 @@ function normalizeRomanianCedillas(text: string): string {
 }
 
 function parseTimestampToMs(ts: string): number {
-  const m = ts.trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{3})$/);
+  const m = ts.trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})$/);
   if (!m) return 0;
   const h = Number(m[1] || 0);
   const min = Number(m[2]);
   const sec = Number(m[3]);
-  const ms = Number(m[4]);
+  const ms = Number(m[4].padStart(3, '0'));
   return ((h * 3600 + min * 60 + sec) * 1000) + ms;
 }
 
@@ -1042,7 +1044,7 @@ export function convertToWebVtt(rawText: string, offsetSeconds = 0, fixCedillas 
   const lines = text.split('\n');
   const out: string[] = ['WEBVTT', ''];
 
-  const timeRegex = /^((?:\d+:)?\d{1,2}:\d{2}[.,]\d{3})\s*-->\s*((?:\d+:)?\d{1,2}:\d{2}[.,]\d{3})(.*)$/;
+  const timeRegex = /^((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})(.*)$/;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trimEnd();
@@ -1065,6 +1067,669 @@ export function convertToWebVtt(rawText: string, offsetSeconds = 0, fixCedillas 
   }
 
   return out.join('\n');
+}
+
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&nbsp;/gi, ' ');
+}
+
+function extractServerEpisodeNumbers(text: string): { season?: number; episode?: number } {
+  const mSxxExx = text.match(/\bS(\d{1,2})[\s._-]*E(\d{1,3})\b/i);
+  if (mSxxExx) {
+    return { season: Number(mSxxExx[1]), episode: Number(mSxxExx[2]) };
+  }
+  const mSeasonEp = text.match(
+    /\b(?:Season|Sezonul|Sezon)\s*(\d{1,2})\s*[-–—._,\s]*(?:Episode|Episodul|Episod|Ep\.?)\s*(\d{1,3})\b/i,
+  );
+  if (mSeasonEp) {
+    return { season: Number(mSeasonEp[1]), episode: Number(mSeasonEp[2]) };
+  }
+  const mNxNN = text.match(/\b(\d{1,2})x(\d{2,3})\b/i);
+  if (mNxNN && Number(mNxNN[1]) <= 40 && Number(mNxNN[2]) <= 250) {
+    return { season: Number(mNxNN[1]), episode: Number(mNxNN[2]) };
+  }
+  return {};
+}
+
+function normalizeSrtContent(rawText: string, fixCedillas = true): string {
+  const unified = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const timeRegex = /^((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})(.*)$/;
+  const lines = unified.split('\n').map((line) => {
+    const trimmed = line.trimEnd();
+    const tm = trimmed.match(timeRegex);
+    if (tm) {
+      const start = formatMsToVtt(parseTimestampToMs(tm[1])).replace('.', ',');
+      const end = formatMsToVtt(parseTimestampToMs(tm[2])).replace('.', ',');
+      return `${start} --> ${end}${tm[3] || ''}`;
+    }
+    const cleanLine = decodeHtmlEntities(trimmed);
+    return fixCedillas ? normalizeRomanianCedillas(cleanLine) : cleanLine;
+  });
+  return lines.join('\n');
+}
+
+async function extractSubtitleFromZipBuffer(zipBuf: Buffer): Promise<Buffer> {
+  // Parse ZIP Central Directory (EOCD signature 0x06054b50) in pure Node.js
+  try {
+    let eocdOffset = -1;
+    const minOff = Math.max(0, zipBuf.length - 65557);
+    for (let i = zipBuf.length - 22; i >= minOff; i--) {
+      if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+        eocdOffset = i;
+        break;
+      }
+    }
+    if (eocdOffset >= 0) {
+      const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+      const totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+      let ptr = cdOffset;
+      const entries: Array<{
+        name: string;
+        method: number;
+        compSize: number;
+        localHeaderOffset: number;
+      }> = [];
+      for (let i = 0; i < totalEntries && ptr + 46 <= zipBuf.length; i++) {
+        if (zipBuf.readUInt32LE(ptr) !== 0x02014b50) break;
+        const method = zipBuf.readUInt16LE(ptr + 10);
+        const compSize = zipBuf.readUInt32LE(ptr + 20);
+        const nameLen = zipBuf.readUInt16LE(ptr + 28);
+        const extraLen = zipBuf.readUInt16LE(ptr + 30);
+        const commentLen = zipBuf.readUInt16LE(ptr + 32);
+        const localHeaderOffset = zipBuf.readUInt32LE(ptr + 42);
+        const name = zipBuf.subarray(ptr + 46, ptr + 46 + nameLen).toString('utf8');
+        entries.push({ name, method, compSize, localHeaderOffset });
+        ptr += 46 + nameLen + extraLen + commentLen;
+      }
+      const subEntry =
+        entries.find((e) => /\.srt$/i.test(e.name) && !e.name.startsWith('__MACOSX')) ||
+        entries.find((e) => /\.vtt$/i.test(e.name) && !e.name.startsWith('__MACOSX')) ||
+        entries.find((e) => /\.sub$/i.test(e.name) && !e.name.startsWith('__MACOSX'));
+
+      if (subEntry && subEntry.localHeaderOffset + 30 <= zipBuf.length) {
+        const lh = subEntry.localHeaderOffset;
+        if (zipBuf.readUInt32LE(lh) === 0x04034b50) {
+          const lhNameLen = zipBuf.readUInt16LE(lh + 26);
+          const lhExtraLen = zipBuf.readUInt16LE(lh + 28);
+          const dataStart = lh + 30 + lhNameLen + lhExtraLen;
+          const compData = zipBuf.subarray(dataStart, dataStart + subEntry.compSize);
+          if (subEntry.method === 0) return compData;
+          if (subEntry.method === 8) return zlib.inflateRawSync(compData);
+        }
+      }
+    }
+  } catch {
+    // fallback to unzip CLI below if available
+  }
+
+  const tmpZip = path.join(os.tmpdir(), `cinenas-${Date.now()}-${Math.random().toString(36).slice(2)}.zip`);
+  try {
+    fs.writeFileSync(tmpZip, zipBuf);
+    const { stdout: listOut } = await execFileAsync('unzip', ['-Z1', tmpZip], { timeout: 6000 });
+    const files = listOut
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const targetFile =
+      files.find((f) => /\.srt$/i.test(f)) ||
+      files.find((f) => /\.vtt$/i.test(f)) ||
+      files.find((f) => /\.sub$/i.test(f));
+    if (!targetFile) {
+      throw new Error('Arhiva ZIP nu conține un fișier .srt/.vtt');
+    }
+    const { stdout: extracted } = await execFileAsync('unzip', ['-p', tmpZip, targetFile], {
+      encoding: 'buffer',
+      maxBuffer: 8 * 1024 * 1024,
+      timeout: 8000,
+    });
+    return extracted;
+  } finally {
+    try {
+      if (fs.existsSync(tmpZip)) fs.unlinkSync(tmpZip);
+    } catch {
+      // ignore tmp zip cleanup
+    }
+  }
+}
+
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+async function translateSingleChunkGoogle(
+  text: string,
+  targetLang: 'ro' | 'en',
+): Promise<string | null> {
+  const endpoints = [
+    `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${targetLang}&dt=t&q=${encodeURIComponent(text)}`,
+    `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${targetLang}&q=${encodeURIComponent(text)}`,
+  ];
+  for (const url of endpoints) {
+    try {
+      const res = await fetch(url, {
+        headers: { 'User-Agent': BROWSER_UA },
+        signal: AbortSignal.timeout(7000),
+      });
+      if (!res.ok) continue;
+      const json = (await res.json()) as unknown;
+      if (Array.isArray(json)) {
+        if (Array.isArray(json[0])) {
+          const translated = (json[0] as unknown[])
+            .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+            .join('')
+            .trim();
+          if (translated) return translated;
+        } else if (typeof json[0] === 'string' && json[0].trim()) {
+          return json[0].trim();
+        }
+      }
+    } catch {
+      // try next endpoint
+    }
+  }
+  return null;
+}
+
+async function translateBatchLinesFree(
+  lines: string[],
+  targetLang: 'ro' | 'en',
+): Promise<{ lines: string[]; translatedHits: number }> {
+  if (lines.length === 0) return { lines: [], translatedHits: 0 };
+  const joined = lines.join('\n');
+  const batchRes = await translateSingleChunkGoogle(joined, targetLang);
+  if (batchRes) {
+    const split = batchRes.split('\n').map((s) => s.trim());
+    if (split.length === lines.length) {
+      return {
+        lines: split.map((s) => (targetLang === 'ro' ? normalizeRomanianCedillas(s) : s)),
+        translatedHits: split.length,
+      };
+    }
+  }
+
+  // Fallback per-line if batch newline count differed or batch call failed
+  const out: string[] = [];
+  let hits = 0;
+  for (const line of lines) {
+    const t = await translateSingleChunkGoogle(line, targetLang);
+    if (t) {
+      hits++;
+      out.push(targetLang === 'ro' ? normalizeRomanianCedillas(t) : t);
+    } else {
+      out.push(line);
+    }
+  }
+  return { lines: out, translatedHits: hits };
+}
+
+async function translateSrtContent(
+  rawText: string,
+  targetLang: 'ro' | 'en',
+  onProgress?: (pct: number) => void,
+): Promise<string> {
+  const normalized = normalizeSrtContent(rawText, false);
+  const rawLines = normalized.split('\n');
+  const timeRegex = /^((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})(.*)$/;
+
+  const outputLines = [...rawLines];
+  const textLineIndices: number[] = [];
+  const cleanLineTexts: string[] = [];
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const trimmed = rawLines[i].trim();
+    if (!trimmed) continue;
+    if (i === 0 && trimmed.startsWith('WEBVTT')) continue;
+    if (/^\d+$/.test(trimmed) && i + 1 < rawLines.length && timeRegex.test(rawLines[i + 1].trim())) {
+      continue;
+    }
+    if (timeRegex.test(trimmed)) continue;
+
+    const stripped = trimmed
+      .replace(/<\/?(?:font|b|i|u)[^>]*>/gi, '')
+      .replace(/\{\\[^}]*\}/g, '')
+      .replace(/&/g, 'și')
+      .trim();
+    if (!stripped) continue;
+    textLineIndices.push(i);
+    cleanLineTexts.push(stripped);
+  }
+
+  if (cleanLineTexts.length === 0) {
+    return targetLang === 'ro' ? normalizeRomanianCedillas(normalized) : normalized;
+  }
+
+  // Group into ~600-char batches just like SubtitleCat
+  const batches: Array<{ indices: number[]; texts: string[] }> = [];
+  let curIndices: number[] = [];
+  let curTexts: string[] = [];
+  let curChars = 0;
+
+  for (let i = 0; i < cleanLineTexts.length; i++) {
+    const t = cleanLineTexts[i];
+    if (curTexts.length > 0 && (curChars + t.length + 1 > 600 || curTexts.length >= 16)) {
+      batches.push({ indices: curIndices, texts: curTexts });
+      curIndices = [];
+      curTexts = [];
+      curChars = 0;
+    }
+    curIndices.push(textLineIndices[i]);
+    curTexts.push(t);
+    curChars += t.length + 1;
+  }
+  if (curTexts.length > 0) {
+    batches.push({ indices: curIndices, texts: curTexts });
+  }
+
+  let totalHits = 0;
+  for (let b = 0; b < batches.length; b++) {
+    const batch = batches[b];
+    const { lines: translated, translatedHits } = await translateBatchLinesFree(batch.texts, targetLang);
+    totalHits += translatedHits;
+    for (let k = 0; k < batch.indices.length; k++) {
+      outputLines[batch.indices[k]] = translated[k] || batch.texts[k];
+    }
+    onProgress?.(Math.round(((b + 1) / batches.length) * 100));
+    if (b + 1 < batches.length) {
+      await new Promise((r) => setTimeout(r, 90));
+    }
+  }
+
+  if (totalHits === 0 && cleanLineTexts.length > 3) {
+    throw new Error('Serviciul de traducere automată nu a răspuns momentan (limitare temporară). Încearcă din nou peste câteva secunde.');
+  }
+
+  const joined = outputLines.join('\n');
+  return targetLang === 'ro' ? normalizeRomanianCedillas(joined) : joined;
+}
+
+interface RegieLiveEntry {
+  id: string;
+  provider: string;
+  filename: string;
+  language: string;
+  release: string;
+  downloadUrl: string;
+  refererUrl: string;
+  season?: number;
+  episode?: number;
+}
+
+async function fetchRegieLiveHtml(url: string): Promise<string> {
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent': BROWSER_UA,
+      'Accept-Language': 'ro-RO,ro;q=0.9,en;q=0.8',
+    },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) {
+    throw new Error(`RegieLive HTTP ${res.status}`);
+  }
+  return await res.text();
+}
+
+function parseRegieLivePageEpisodes(
+  html: string,
+  pageUrl: string,
+  seasonHint?: number,
+): RegieLiveEntry[] {
+  const entries: RegieLiveEntry[] = [];
+  const epSplit = html.split(/<div class="episod">/i);
+
+  if (epSplit.length > 1) {
+    for (let i = 1; i < epSplit.length; i++) {
+      const chunk = epSplit[i];
+      const epMatch = chunk.match(/<h3>\s*Episodul\s+(\d{1,3})\s*<\/h3>/i);
+      const epNum = epMatch ? Number(epMatch[1]) : undefined;
+
+      const subRegex = /<span[^>]*id="sub_(\d+)"[^>]*>([^<]+)<\/span>[\s\S]*?<a[^>]*href="(https:\/\/subtitrari\.regielive\.ro\/descarca-[^"]+\.zip)"/gi;
+      let m: RegExpExecArray | null;
+      while ((m = subRegex.exec(chunk)) !== null) {
+        const subId = m[1];
+        const releaseName = decodeHtmlEntities(m[2].trim());
+        const dlUrl = m[3];
+        const parsedNums = extractServerEpisodeNumbers(releaseName);
+        const season = parsedNums.season || seasonHint;
+        const episode = parsedNums.episode || epNum;
+        entries.push({
+          id: `rl-${subId}`,
+          provider: 'RegieLive (Română)',
+          filename: `${releaseName}.srt`,
+          language: 'ro',
+          release:
+            season && episode
+              ? `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')} · ${releaseName}`
+              : releaseName,
+          downloadUrl: dlUrl,
+          refererUrl: pageUrl,
+          season,
+          episode,
+        });
+      }
+    }
+    return entries;
+  }
+
+  // Movie page (no episod blocks)
+  const subRegex = /<span[^>]*id="sub_(\d+)"[^>]*>([^<]+)<\/span>[\s\S]*?<a[^>]*href="(https:\/\/subtitrari\.regielive\.ro\/descarca-[^"]+\.zip)"/gi;
+  let m: RegExpExecArray | null;
+  while ((m = subRegex.exec(html)) !== null) {
+    const subId = m[1];
+    const releaseName = decodeHtmlEntities(m[2].trim());
+    entries.push({
+      id: `rl-${subId}`,
+      provider: 'RegieLive (Română)',
+      filename: `${releaseName}.srt`,
+      language: 'ro',
+      release: releaseName,
+      downloadUrl: m[3],
+      refererUrl: pageUrl,
+    });
+  }
+  return entries;
+}
+
+async function fetchRegieLiveEntriesForShowOrUrl(
+  pageOrSeriesUrl: string,
+  targetSeason?: number,
+): Promise<RegieLiveEntry[]> {
+  const cleanUrl = pageOrSeriesUrl.split('#')[0];
+  const html = await fetchRegieLiveHtml(cleanUrl);
+
+  // Discover season links if this is a series page
+  const baseSeriesMatch = cleanUrl.match(/^(https:\/\/subtitrari\.regielive\.ro\/[a-z0-9-]+-\d+\/)/i);
+  const baseSeriesUrl = baseSeriesMatch ? baseSeriesMatch[1] : cleanUrl;
+  const seasonUrlMap = new Map<number, string>();
+  const seasonRegex = new RegExp(
+    `href="(${baseSeriesUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}sezonul-(\\d+)/)"`,
+    'gi',
+  );
+  let sm: RegExpExecArray | null;
+  while ((sm = seasonRegex.exec(html)) !== null) {
+    seasonUrlMap.set(Number(sm[2]), sm[1]);
+  }
+  // Check if root URL corresponds to another season (e.g. Sezonul 6 is at the root URL!)
+  const rootSeasonMatch = html.match(
+    new RegExp(`href="${baseSeriesUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*title="[^"]*sezon(?:ul)?\\s*(\\d+)`, 'i'),
+  );
+  const rootSeasonNum = rootSeasonMatch ? Number(rootSeasonMatch[1]) : undefined;
+  const currentUrlSeasonMatch = cleanUrl.match(/\/sezonul-(\d+)\/?$/i);
+  const currentSeasonHint = currentUrlSeasonMatch
+    ? Number(currentUrlSeasonMatch[1])
+    : rootSeasonNum;
+
+  const results: RegieLiveEntry[] = [];
+  if (typeof targetSeason === 'number') {
+    if (currentSeasonHint === targetSeason) {
+      results.push(...parseRegieLivePageEpisodes(html, cleanUrl, targetSeason));
+    } else if (seasonUrlMap.has(targetSeason)) {
+      const targetUrl = seasonUrlMap.get(targetSeason)!;
+      const targetHtml = await fetchRegieLiveHtml(targetUrl);
+      results.push(...parseRegieLivePageEpisodes(targetHtml, targetUrl, targetSeason));
+    } else if (rootSeasonNum === targetSeason && cleanUrl !== baseSeriesUrl) {
+      const rootHtml = await fetchRegieLiveHtml(baseSeriesUrl);
+      results.push(...parseRegieLivePageEpisodes(rootHtml, baseSeriesUrl, targetSeason));
+    } else {
+      results.push(...parseRegieLivePageEpisodes(html, cleanUrl, currentSeasonHint));
+    }
+    return results;
+  }
+
+  // Fetch all seasons (plus root) when building full series index
+  const pagesToFetch: Array<{ url: string; season?: number }> = [
+    { url: cleanUrl, season: currentSeasonHint },
+  ];
+  if (cleanUrl !== baseSeriesUrl) {
+    pagesToFetch.push({ url: baseSeriesUrl, season: rootSeasonNum });
+  }
+  for (const [sNum, sUrl] of seasonUrlMap.entries()) {
+    if (sUrl !== cleanUrl) {
+      pagesToFetch.push({ url: sUrl, season: sNum });
+    }
+  }
+
+  for (const p of pagesToFetch) {
+    try {
+      const pageHtml = p.url === cleanUrl ? html : await fetchRegieLiveHtml(p.url);
+      results.push(...parseRegieLivePageEpisodes(pageHtml, p.url, p.season));
+    } catch {
+      // skip unreachable season
+    }
+  }
+  return results;
+}
+
+async function searchRegieLiveCatalog(
+  queryOrUrl: string,
+): Promise<Array<{ url: string; title: string; isSeries: boolean }>> {
+  const trimmed = queryOrUrl.trim();
+  if (/^https?:\/\/(?:www\.)?subtitrari\.regielive\.ro\//i.test(trimmed)) {
+    return [{ url: trimmed, title: trimmed, isSeries: /sezonul-|-\d+\//i.test(trimmed) }];
+  }
+
+  const epNums = extractServerEpisodeNumbers(trimmed);
+  const seriesQuery = epNums.season || epNums.episode
+    ? cleanSeriesTitleServer(trimmed.replace(/\bS\d{1,2}E\d{1,3}\b.*$/i, '').trim())
+    : cleanMovieTitle(trimmed);
+  const q = seriesQuery || trimmed;
+  if (q.length < 2) return [];
+
+  const searchUrl = `https://subtitrari.regielive.ro/cautare.html?s=${encodeURIComponent(q)}`;
+  const html = await fetchRegieLiveHtml(searchUrl);
+  const ulIdx = html.indexOf('id="lista-filme"');
+  if (ulIdx < 0) return [];
+  const ulHtml = html.slice(ulIdx, ulIdx + 45000);
+  const items: Array<{ url: string; title: string; isSeries: boolean }> = [];
+  const seen = new Set<string>();
+
+  const cardRegex = /<li[^>]*>[\s\S]*?<a href="(https:\/\/subtitrari\.regielive\.ro\/[a-z0-9-]+-\d+\/)"[^>]*>[\s\S]*?<img[^>]*alt="([^"]+)"[\s\S]*?<\/li>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = cardRegex.exec(ulHtml)) !== null) {
+    const url = m[1];
+    if (seen.has(url)) continue;
+    seen.add(url);
+    const title = decodeHtmlEntities(m[2].trim());
+    const isSeries = /tag-serial/i.test(m[0]);
+    if (isReasonableTitleMatch(q, title)) {
+      items.push({ url, title, isSeries });
+    }
+  }
+  return items;
+}
+
+async function downloadRegieLiveZipAsSrtBuffer(
+  downloadUrl: string,
+  refererUrl: string,
+): Promise<Buffer> {
+  const res = await fetch(downloadUrl, {
+    headers: {
+      'User-Agent': BROWSER_UA,
+      Referer: refererUrl || 'https://subtitrari.regielive.ro/',
+    },
+    signal: AbortSignal.timeout(12000),
+  });
+  if (!res.ok) {
+    throw new Error(`RegieLive HTTP ${res.status}`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length < 40) {
+    throw new Error('Răspuns invalid de la RegieLive');
+  }
+  // Check PK zip magic bytes
+  if (buf[0] === 0x50 && buf[1] === 0x4b) {
+    return await extractSubtitleFromZipBuffer(buf);
+  }
+  return buf;
+}
+
+interface SubtitleCatEntry {
+  id: string;
+  provider: string;
+  filename: string;
+  language: string;
+  release: string;
+  detailUrl: string;
+  needsTranslation: boolean;
+  season?: number;
+  episode?: number;
+}
+
+async function searchSubtitleCat(
+  queryOrUrl: string,
+  preferredLang: 'ro' | 'en' = 'ro',
+): Promise<SubtitleCatEntry[]> {
+  const trimmed = queryOrUrl.trim();
+  if (/^https?:\/\/(?:www\.)?subtitlecat\.com\/subs\/.+\.html/i.test(trimmed)) {
+    const base = decodeURIComponent(path.basename(trimmed, '.html'));
+    const nums = extractServerEpisodeNumbers(base);
+    return [
+      {
+        id: `sc-${Buffer.from(trimmed).toString('base64url').slice(0, 16)}`,
+        provider: preferredLang === 'ro' ? 'SubtitleCat (Tradu RO)' : 'SubtitleCat',
+        filename: `${base}.srt`,
+        language: preferredLang === 'ro' ? 'en→ro' : 'en',
+        release: base,
+        detailUrl: trimmed,
+        needsTranslation: preferredLang === 'ro',
+        season: nums.season,
+        episode: nums.episode,
+      },
+    ];
+  }
+
+  let searchUrl = '';
+  if (/^https?:\/\/(?:www\.)?subtitlecat\.com\//i.test(trimmed)) {
+    const u = new URL(trimmed);
+    if (!u.searchParams.has('show')) {
+      u.searchParams.set('show', '1000');
+    }
+    searchUrl = u.toString();
+  } else {
+    const cleanQ = trimmed.replace(/\s+/g, ' ').trim();
+    if (cleanQ.length < 2) return [];
+    searchUrl = `https://www.subtitlecat.com/index.php?search=${encodeURIComponent(cleanQ)}&show=1000`;
+  }
+
+  const res = await fetch(searchUrl, {
+    headers: { 'User-Agent': BROWSER_UA },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) {
+    throw new Error(`SubtitleCat HTTP ${res.status}`);
+  }
+  const html = await res.text();
+  const rows: SubtitleCatEntry[] = [];
+  const seen = new Set<string>();
+  const rowRegex = /<tr[^>]*>\s*<td>\s*<a[^>]*href="([^"]*subs\/[^"]+\.html)"[^>]*>([^<]+)<\/a>([^<]*)<\/td>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = rowRegex.exec(html)) !== null) {
+    const relHref = m[1].replace(/^\/+/, '');
+    const detailUrl = `https://www.subtitlecat.com/${relHref}`;
+    if (seen.has(detailUrl)) continue;
+    seen.add(detailUrl);
+    const title = decodeHtmlEntities(m[2].trim());
+    const extraNote = decodeHtmlEntities((m[3] || '').trim());
+    const nums = extractServerEpisodeNumbers(title);
+    rows.push({
+      id: `sc-${rows.length}-${Buffer.from(relHref).toString('base64url').slice(0, 12)}`,
+      provider: preferredLang === 'ro' ? 'SubtitleCat (+ Traducere RO)' : 'SubtitleCat',
+      filename: `${title}.srt`,
+      language: preferredLang === 'ro' ? 'en→ro' : 'en',
+      release: extraNote ? `${title} ${extraNote}` : title,
+      detailUrl,
+      needsTranslation: preferredLang === 'ro',
+      season: nums.season,
+      episode: nums.episode,
+    });
+  }
+  return rows;
+}
+
+async function fetchSubtitleCatSrt(
+  detailUrl: string,
+  targetLang: 'ro' | 'en',
+  autoTranslate: boolean,
+): Promise<{ srtText: string; translated: boolean; sourceLang: string }> {
+  const res = await fetch(detailUrl, {
+    headers: { 'User-Agent': BROWSER_UA },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) {
+    throw new Error(`SubtitleCat HTTP ${res.status}`);
+  }
+  const html = await res.text();
+
+  // Check if target language already exists directly on SubtitleCat
+  const directLangMatch = html.match(
+    new RegExp(`id="download_${targetLang}"[^>]*href="([^"]+\\.srt)"`, 'i'),
+  );
+  if (directLangMatch?.[1]) {
+    const fileUrl = new URL(directLangMatch[1], 'https://www.subtitlecat.com/').toString();
+    const srtRes = await fetch(fileUrl, {
+      headers: { 'User-Agent': BROWSER_UA },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (srtRes.ok) {
+      const buf = Buffer.from(await srtRes.arrayBuffer());
+      if (buf.length > 30) {
+        return {
+          srtText: normalizeSrtContent(decodeSubtitleBuffer(buf), targetLang === 'ro'),
+          translated: false,
+          sourceLang: targetLang,
+        };
+      }
+    }
+  }
+
+  // Otherwise locate -orig.srt or -en.srt
+  let origUrl = '';
+  const origBtnMatch = html.match(
+    /translate_from_server_folder\(\s*['"][^'"]+['"]\s*,\s*['"]([^'"]+\.srt)['"]\s*,\s*['"]([^'"]+)['"]\s*\)/i,
+  );
+  if (origBtnMatch) {
+    const folder = origBtnMatch[2].endsWith('/') ? origBtnMatch[2] : `${origBtnMatch[2]}/`;
+    origUrl = new URL(`${folder}${origBtnMatch[1]}`, 'https://www.subtitlecat.com/').toString();
+  }
+  if (!origUrl) {
+    const enMatch = html.match(/id="download_en"[^>]*href="([^"]+\.srt)"/i);
+    if (enMatch?.[1]) {
+      origUrl = new URL(enMatch[1], 'https://www.subtitlecat.com/').toString();
+    }
+  }
+  if (!origUrl) {
+    const anySrtMatch = html.match(/href="(\/subs\/[^"]+\.srt)"/i);
+    if (anySrtMatch?.[1]) {
+      origUrl = new URL(anySrtMatch[1], 'https://www.subtitlecat.com/').toString();
+    }
+  }
+  if (!origUrl) {
+    throw new Error('Nu am găsit fișierul .srt pe pagina SubtitleCat.');
+  }
+
+  const srtRes = await fetch(origUrl, {
+    headers: { 'User-Agent': BROWSER_UA },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!srtRes.ok) {
+    throw new Error(`Descărcare SubtitleCat HTTP ${srtRes.status}`);
+  }
+  const rawBuf = Buffer.from(await srtRes.arrayBuffer());
+  const decodedOrig = normalizeSrtContent(decodeSubtitleBuffer(rawBuf), false);
+
+  if (autoTranslate && targetLang === 'ro') {
+    const translated = await translateSrtContent(decodedOrig, 'ro');
+    return { srtText: translated, translated: true, sourceLang: 'en' };
+  }
+  return {
+    srtText: targetLang === 'ro' ? normalizeRomanianCedillas(decodedOrig) : decodedOrig,
+    translated: false,
+    sourceLang: 'en',
+  };
 }
 
 interface GeneratedCue {
@@ -1702,14 +2367,25 @@ async function startServer() {
     });
   });
 
-  async function fetchFreeStremioSubtitles(imdbId: string, lang: 'ro' | 'en') {
+  async function fetchFreeStremioSubtitles(
+    imdbId: string,
+    lang: 'ro' | 'en',
+    season?: number,
+    episode?: number,
+  ) {
     const cleanImdb = imdbId.trim();
     if (!/^tt\d+$/i.test(cleanImdb)) return [];
     const wantedLangs = lang === 'en' ? new Set(['eng', 'en']) : new Set(['ron', 'rum', 'ro']);
-    const urls = [
-      `https://opensubtitles-v3.strem.io/subtitles/movie/${encodeURIComponent(cleanImdb)}.json`,
-      `https://opensubtitles-v3.strem.io/subtitles/series/${encodeURIComponent(cleanImdb)}:1:1.json`,
-    ];
+    const urls =
+      typeof season === 'number' && typeof episode === 'number'
+        ? [
+            `https://opensubtitles-v3.strem.io/subtitles/series/${encodeURIComponent(cleanImdb)}:${season}:${episode}.json`,
+            `https://opensubtitles-v3.strem.io/subtitles/movie/${encodeURIComponent(cleanImdb)}.json`,
+          ]
+        : [
+            `https://opensubtitles-v3.strem.io/subtitles/movie/${encodeURIComponent(cleanImdb)}.json`,
+            `https://opensubtitles-v3.strem.io/subtitles/series/${encodeURIComponent(cleanImdb)}:1:1.json`,
+          ];
 
     for (const url of urls) {
       try {
@@ -1745,8 +2421,23 @@ async function startServer() {
     return [];
   }
 
+  function saveSubtitleTextNextToVideo(videoPath: string, lang: string, srtText: string): string {
+    const cleanLang = String(lang).replace(/[^a-z]/gi, '').toLowerCase() || 'ro';
+    const targetPath = path.join(
+      path.dirname(videoPath),
+      `${path.basename(videoPath, path.extname(videoPath))}.${cleanLang}.srt`,
+    );
+    fs.writeFileSync(targetPath, srtText, 'utf8');
+    try {
+      fs.chmodSync(targetPath, 0o666);
+    } catch {
+      // ignore chmod errors
+    }
+    return targetPath;
+  }
+
   app.post('/api/subtitle/auto', async (req: Request, res: Response) => {
-    const { videoId, lang = 'ro' } = req.body || {};
+    const { videoId, lang = 'ro', autoTranslate = true } = req.body || {};
     const cfg = loadConfig();
     const videoPath = decodeId(String(videoId || ''));
     if (!videoPath || !isInsideAllowedDirs(videoPath, cfg.mediaDirs) || !fs.existsSync(videoPath)) {
@@ -1759,20 +2450,67 @@ async function startServer() {
     const localMeta = readLocalVideoMeta(videoPath, allowFolderFallback);
     const store = loadMetadataStore();
     const cleanedTitle = cleanMovieTitle(path.basename(videoPath));
-    const storedMeta = store[String(videoId)] || store[normalizeTitleKey(cleanedTitle)] || null;
-    let imdbId = localMeta?.imdb || storedMeta?.imdb || '';
+    const epInfo = extractServerSeriesInfo(cleanedTitle, path.dirname(videoPath));
+    const epNums = extractServerEpisodeNumbers(cleanedTitle);
+    const storedMeta =
+      (epInfo.isSeries ? store[`series:${epInfo.seriesKey}`] : null) ||
+      store[String(videoId)] ||
+      store[normalizeTitleKey(cleanedTitle)] ||
+      null;
 
+    // 1. Try RegieLive (human-translated Romanian subtitles) first when target is Romanian
+    if (cleanLang === 'ro') {
+      try {
+        const searchTitle = epInfo.isSeries ? epInfo.seriesTitle : cleanedTitle;
+        const catalogHits = await searchRegieLiveCatalog(searchTitle);
+        for (const hit of catalogHits.slice(0, 2)) {
+          const entries = await fetchRegieLiveEntriesForShowOrUrl(hit.url, epNums.season);
+          const match =
+            typeof epNums.episode === 'number'
+              ? entries.find(
+                  (e) =>
+                    e.episode === epNums.episode &&
+                    (typeof epNums.season !== 'number' || !e.season || e.season === epNums.season),
+                )
+              : entries[0];
+          if (match) {
+            const rawBuf = await downloadRegieLiveZipAsSrtBuffer(match.downloadUrl, match.refererUrl);
+            const srtText = normalizeSrtContent(decodeSubtitleBuffer(rawBuf), true);
+            const targetPath = saveSubtitleTextNextToVideo(videoPath, cleanLang, srtText);
+            res.json({
+              ok: true,
+              provider: 'regielive',
+              translated: false,
+              filename: path.basename(targetPath),
+              subtitles: collectSubtitlesForVideo(videoPath),
+            });
+            return;
+          }
+        }
+      } catch {
+        // continue to next provider
+      }
+    }
+
+    // 2. Try OpenSubtitles v3 (Stremio)
+    let imdbId = localMeta?.imdb || storedMeta?.imdb || '';
     if (!imdbId) {
+      const lookupName = epInfo.isSeries ? epInfo.seriesTitle : cleanedTitle;
       const yearHint = localMeta?.year || storedMeta?.year || extractYearFromText(path.basename(videoPath));
-      let looked = await lookupCinemetaMetadata(cleanedTitle, undefined, 'all', yearHint);
-      if (!looked?.imdb && cleanedTitle.includes(':')) {
-        looked = await lookupCinemetaMetadata(cleanedTitle.split(':')[0].trim(), undefined, 'all', yearHint);
+      let looked = await lookupCinemetaMetadata(
+        lookupName,
+        undefined,
+        epInfo.isSeries ? 'series' : 'all',
+        yearHint,
+      );
+      if (!looked?.imdb && lookupName.includes(':')) {
+        looked = await lookupCinemetaMetadata(lookupName.split(':')[0].trim(), undefined, 'all', yearHint);
       }
       if (looked?.imdb) imdbId = looked.imdb;
     }
 
     if (imdbId) {
-      const freeRows = await fetchFreeStremioSubtitles(imdbId, cleanLang);
+      const freeRows = await fetchFreeStremioSubtitles(imdbId, cleanLang, epNums.season, epNums.episode);
       for (const row of freeRows.slice(0, 3)) {
         if (!row.downloadUrl) continue;
         try {
@@ -1780,29 +2518,60 @@ async function startServer() {
           if (!subRes.ok) continue;
           const rawBuf = Buffer.from(await subRes.arrayBuffer());
           if (rawBuf.length < 30) continue;
-          const decoded = normalizeRomanianCedillas(decodeSubtitleBuffer(rawBuf));
-          const targetPath = path.join(
-            path.dirname(videoPath),
-            `${path.basename(videoPath, path.extname(videoPath))}.${cleanLang}.srt`,
-          );
-          fs.writeFileSync(targetPath, decoded, 'utf8');
-          try {
-            fs.chmodSync(targetPath, 0o666);
-          } catch {
-            // ignore chmod errors
-          }
-          const subs = collectSubtitlesForVideo(videoPath);
+          const decoded = normalizeSrtContent(decodeSubtitleBuffer(rawBuf), cleanLang === 'ro');
+          const targetPath = saveSubtitleTextNextToVideo(videoPath, cleanLang, decoded);
           res.json({
             ok: true,
             provider: 'opensubtitles-v3',
+            translated: false,
             filename: path.basename(targetPath),
-            subtitles: subs,
+            subtitles: collectSubtitlesForVideo(videoPath),
           });
           return;
         } catch {
           // try next subtitle candidate
         }
       }
+    }
+
+    // 3. Try SubtitleCat (native RO or EN auto-translated to RO)
+    try {
+      const scQuery =
+        epInfo.isSeries && epNums.season && epNums.episode
+          ? `${epInfo.seriesTitle} S${String(epNums.season).padStart(2, '0')}E${String(epNums.episode).padStart(2, '0')}`
+          : epInfo.isSeries
+            ? epInfo.seriesTitle
+            : cleanedTitle;
+      let scRows = await searchSubtitleCat(scQuery, cleanLang);
+      if (scRows.length === 0 && epInfo.isSeries) {
+        scRows = await searchSubtitleCat(epInfo.seriesTitle, cleanLang);
+      }
+      const match =
+        typeof epNums.episode === 'number'
+          ? scRows.find(
+              (r) =>
+                r.episode === epNums.episode &&
+                (typeof epNums.season !== 'number' || r.season === epNums.season),
+            )
+          : scRows[0];
+      if (match) {
+        const fetched = await fetchSubtitleCatSrt(
+          match.detailUrl,
+          cleanLang,
+          Boolean(autoTranslate && cleanLang === 'ro'),
+        );
+        const targetPath = saveSubtitleTextNextToVideo(videoPath, cleanLang, fetched.srtText);
+        res.json({
+          ok: true,
+          provider: 'subtitlecat',
+          translated: fetched.translated,
+          filename: path.basename(targetPath),
+          subtitles: collectSubtitlesForVideo(videoPath),
+        });
+        return;
+      }
+    } catch {
+      // fall through to subliminal
     }
 
     const lang3 = cleanLang === 'en' ? 'eng' : 'ron';
@@ -1816,7 +2585,7 @@ async function startServer() {
       res.json({ ok: true, output: `${stdout}\n${stderr}`.trim(), subtitles: subs });
     } catch {
       res.status(404).json({
-        error: `Nu am găsit subtitrare online în ${cleanLang === 'ro' ? 'română' : 'engleză'} pentru „${cleanedTitle}”. Poți căuta manual în tab-ul Subtitrări sau poți încărca un .srt.`,
+        error: `Nu am găsit subtitrare online în ${cleanLang === 'ro' ? 'română' : 'engleză'} pentru „${cleanedTitle}”. Poți căuta manual în tab-ul Subtitrări sau genera din sunet.`,
       });
     }
   });
@@ -1825,94 +2594,244 @@ async function startServer() {
     const { query, lang = 'ro' } = req.body || {};
     const cfg = loadConfig();
     if (!query || typeof query !== 'string') {
-      res.status(400).json({ error: 'Introdu numele filmului' });
+      res.status(400).json({ error: 'Introdu numele filmului/serialului sau un link SubtitleCat / RegieLive' });
+      return;
+    }
+
+    const trimmedQ = query.trim();
+    const cleanLang: 'ro' | 'en' = lang === 'en' ? 'en' : 'ro';
+    const isRegieLiveUrl = /^https?:\/\/(?:www\.)?subtitrari\.regielive\.ro\//i.test(trimmedQ);
+    const isSubtitleCatUrl = /^https?:\/\/(?:www\.)?subtitlecat\.com\//i.test(trimmedQ);
+    const qEpNums = extractServerEpisodeNumbers(trimmedQ);
+
+    const combinedResults: Array<{
+      id: string;
+      provider: string;
+      filename: string;
+      language: string;
+      release: string;
+      downloads?: number;
+      fileId?: number;
+      downloadUrl?: string;
+      detailUrl?: string;
+      refererUrl?: string;
+      needsTranslation?: boolean;
+    }> = [];
+
+    const tasks: Array<Promise<void>> = [];
+
+    // 1. RegieLive (RO)
+    if (isRegieLiveUrl || (!isSubtitleCatUrl && cleanLang === 'ro')) {
+      tasks.push(
+        (async () => {
+          try {
+            const hits = await searchRegieLiveCatalog(trimmedQ);
+            for (const hit of hits.slice(0, 2)) {
+              const entries = await fetchRegieLiveEntriesForShowOrUrl(hit.url, qEpNums.season);
+              const filtered =
+                typeof qEpNums.episode === 'number'
+                  ? entries.filter(
+                      (e) =>
+                        e.episode === qEpNums.episode &&
+                        (typeof qEpNums.season !== 'number' || !e.season || e.season === qEpNums.season),
+                    )
+                  : entries;
+              const toPush = (filtered.length > 0 ? filtered : entries).slice(0, 40);
+              for (const e of toPush) {
+                combinedResults.push({
+                  id: e.id,
+                  provider: e.provider,
+                  filename: e.filename,
+                  language: 'ro',
+                  release: e.release,
+                  downloadUrl: e.downloadUrl,
+                  refererUrl: e.refererUrl,
+                  needsTranslation: false,
+                });
+              }
+            }
+          } catch {
+            // ignore RegieLive lookup error
+          }
+        })(),
+      );
+    }
+
+    // 2. SubtitleCat (direct URL or general search)
+    if (isSubtitleCatUrl || !isRegieLiveUrl) {
+      tasks.push(
+        (async () => {
+          try {
+            const scRows = await searchSubtitleCat(trimmedQ, cleanLang);
+            const filtered =
+              typeof qEpNums.episode === 'number'
+                ? scRows.filter(
+                    (r) =>
+                      r.episode === qEpNums.episode &&
+                      (typeof qEpNums.season !== 'number' || r.season === qEpNums.season),
+                  )
+                : scRows;
+            const toPush = (filtered.length > 0 ? filtered : scRows).slice(0, 60);
+            for (const r of toPush) {
+              combinedResults.push({
+                id: r.id,
+                provider: r.provider,
+                filename: r.filename,
+                language: r.language,
+                release: r.release,
+                detailUrl: r.detailUrl,
+                needsTranslation: r.needsTranslation,
+              });
+            }
+          } catch {
+            // ignore SubtitleCat error
+          }
+        })(),
+      );
+    }
+
+    // 3. OpenSubtitles (API key or free Stremio)
+    if (!isRegieLiveUrl && !isSubtitleCatUrl) {
+      tasks.push(
+        (async () => {
+          if (cfg.openSubtitlesApiKey) {
+            try {
+              const url = new URL('https://api.opensubtitles.com/api/v1/subtitles');
+              url.searchParams.set('query', trimmedQ);
+              url.searchParams.set('languages', cleanLang);
+              const apiRes = await fetch(url.toString(), {
+                headers: {
+                  'Api-Key': cfg.openSubtitlesApiKey,
+                  'User-Agent': 'CineNAS v1.0',
+                },
+                signal: AbortSignal.timeout(8000),
+              });
+              if (apiRes.ok) {
+                const data = (await apiRes.json()) as {
+                  data?: Array<{
+                    id: string;
+                    attributes?: {
+                      language?: string;
+                      release?: string;
+                      download_count?: number;
+                      files?: Array<{ file_id: number; file_name: string }>;
+                    };
+                  }>;
+                };
+                for (const row of (data.data || []).slice(0, 15)) {
+                  combinedResults.push({
+                    id: `os-${row.id}`,
+                    provider: 'OpenSubtitles',
+                    filename: row.attributes?.files?.[0]?.file_name || row.attributes?.release || 'subtitrare.srt',
+                    language: row.attributes?.language || cleanLang,
+                    release: row.attributes?.release || '',
+                    downloads: row.attributes?.download_count || 0,
+                    fileId: row.attributes?.files?.[0]?.file_id,
+                    needsTranslation: false,
+                  });
+                }
+                return;
+              }
+            } catch {
+              // fallback to free
+            }
+          }
+
+          try {
+            const epInfo = extractServerSeriesInfo(trimmedQ, '');
+            const lookupName = epInfo.isSeries ? epInfo.seriesTitle : trimmedQ;
+            let meta = await lookupCinemetaMetadata(
+              lookupName,
+              undefined,
+              epInfo.isSeries ? 'series' : 'all',
+            );
+            if (!meta?.imdb && lookupName.includes(':')) {
+              meta = await lookupCinemetaMetadata(lookupName.split(':')[0].trim());
+            }
+            if (meta?.imdb) {
+              const freeResults = await fetchFreeStremioSubtitles(
+                meta.imdb,
+                cleanLang,
+                qEpNums.season,
+                qEpNums.episode,
+              );
+              combinedResults.push(...freeResults);
+            }
+          } catch {
+            // ignore free lookup errors
+          }
+        })(),
+      );
+    }
+
+    await Promise.all(tasks);
+
+    res.json({
+      results: combinedResults,
+      provider: combinedResults.length > 0 ? 'multi' : 'none',
+      hint:
+        combinedResults.length === 0
+          ? `Nu am găsit subtitrări pentru „${trimmedQ}”. Poți lipi direct un link de pe SubtitleCat sau RegieLive.`
+          : undefined,
+    });
+  });
+
+  app.post('/api/subtitle/download-opensubtitles', async (req: Request, res: Response) => {
+    const {
+      videoId,
+      fileId,
+      downloadUrl,
+      detailUrl,
+      refererUrl,
+      lang = 'ro',
+      autoTranslate = true,
+    } = req.body || {};
+    const cfg = loadConfig();
+    const videoPath = decodeId(String(videoId || ''));
+    if (!videoPath || !isInsideAllowedDirs(videoPath, cfg.mediaDirs) || !fs.existsSync(videoPath)) {
+      res.status(400).json({ error: 'Selectează mai întâi un film/episod valid de pe NAS' });
       return;
     }
 
     const cleanLang: 'ro' | 'en' = lang === 'en' ? 'en' : 'ro';
 
-    if (cfg.openSubtitlesApiKey) {
-      try {
-        const url = new URL('https://api.opensubtitles.com/api/v1/subtitles');
-        url.searchParams.set('query', query.trim());
-        url.searchParams.set('languages', cleanLang);
-        const apiRes = await fetch(url.toString(), {
-          headers: {
-            'Api-Key': cfg.openSubtitlesApiKey,
-            'User-Agent': 'CineNAS v1.0',
-          },
-          signal: AbortSignal.timeout(8000),
-        });
-        if (!apiRes.ok) {
-          throw new Error(`OpenSubtitles API HTTP ${apiRes.status}`);
-        }
-        const data = (await apiRes.json()) as {
-          data?: Array<{
-            id: string;
-            attributes?: {
-              language?: string;
-              release?: string;
-              download_count?: number;
-              files?: Array<{ file_id: number; file_name: string }>;
-            };
-          }>;
-        };
-        const results = (data.data || []).slice(0, 20).map((row) => ({
-          id: row.id,
-          provider: 'OpenSubtitles',
-          filename: row.attributes?.files?.[0]?.file_name || row.attributes?.release || 'subtitrare.srt',
-          language: row.attributes?.language || cleanLang,
-          release: row.attributes?.release || '',
-          downloads: row.attributes?.download_count || 0,
-          fileId: row.attributes?.files?.[0]?.file_id,
-        }));
-        res.json({ results, provider: 'opensubtitles' });
-        return;
-      } catch (err) {
-        res.status(502).json({ error: err instanceof Error ? err.message : 'Eroare OpenSubtitles' });
-        return;
-      }
-    }
-
-    // Free OpenSubtitles v3 lookup via IMDb ID resolved from Cinemeta
     try {
-      const trimmedQ = query.trim();
-      let meta = await lookupCinemetaMetadata(trimmedQ);
-      if (!meta?.imdb && trimmedQ.includes(':')) {
-        meta = await lookupCinemetaMetadata(trimmedQ.split(':')[0].trim());
-      }
-      if (meta?.imdb) {
-        const freeResults = await fetchFreeStremioSubtitles(meta.imdb, cleanLang);
-        if (freeResults.length > 0) {
-          res.json({ results: freeResults, provider: 'opensubtitles-free' });
+      // Handle SubtitleCat detail page (auto-checks -ro.srt, else downloads -orig/-en & translates if requested)
+      if (typeof detailUrl === 'string' && detailUrl.startsWith('https://')) {
+        const parsed = new URL(detailUrl);
+        if (!parsed.hostname.endsWith('subtitlecat.com')) {
+          res.status(400).json({ error: 'Domeniu SubtitleCat invalid' });
           return;
         }
+        const fetched = await fetchSubtitleCatSrt(
+          detailUrl,
+          cleanLang,
+          Boolean(autoTranslate && cleanLang === 'ro'),
+        );
+        const savedLang = fetched.translated || fetched.sourceLang === 'ro' ? 'ro' : cleanLang === 'en' ? 'en' : 'en';
+        const targetPath = saveSubtitleTextNextToVideo(videoPath, savedLang, fetched.srtText);
+        res.json({
+          ok: true,
+          filename: path.basename(targetPath),
+          id: encodeId(targetPath),
+          translated: fetched.translated,
+        });
+        return;
       }
-    } catch {
-      // fall through to hint
-    }
 
-    res.json({
-      results: [],
-      provider: 'none',
-      hint: `Nu am găsit subtitrări în ${cleanLang === 'ro' ? 'română' : 'engleză'} pentru „${query.trim()}”. Încearcă titlul original în engleză sau schimbă limba în Engleză.`,
-    });
-  });
-
-  app.post('/api/subtitle/download-opensubtitles', async (req: Request, res: Response) => {
-    const { videoId, fileId, downloadUrl, lang = 'ro' } = req.body || {};
-    const cfg = loadConfig();
-    const videoPath = decodeId(String(videoId || ''));
-    if (!videoPath || !isInsideAllowedDirs(videoPath, cfg.mediaDirs) || !fs.existsSync(videoPath)) {
-      res.status(400).json({ error: 'Selectează mai întâi un film valid de pe NAS' });
-      return;
-    }
-
-    try {
+      // Handle RegieLive .zip or direct OpenSubtitles URL
       let targetSubUrl = '';
+      let isRegieLive = false;
       if (typeof downloadUrl === 'string' && downloadUrl.startsWith('https://')) {
         const parsed = new URL(downloadUrl);
-        if (parsed.hostname.endsWith('strem.io') || parsed.hostname.endsWith('opensubtitles.org') || parsed.hostname.endsWith('opensubtitles.com')) {
+        if (parsed.hostname.endsWith('regielive.ro')) {
+          targetSubUrl = downloadUrl;
+          isRegieLive = true;
+        } else if (
+          parsed.hostname.endsWith('strem.io') ||
+          parsed.hostname.endsWith('opensubtitles.org') ||
+          parsed.hostname.endsWith('opensubtitles.com')
+        ) {
           targetSubUrl = downloadUrl;
         }
       }
@@ -1938,22 +2857,363 @@ async function startServer() {
         targetSubUrl = dlJson.link;
       }
 
-      const subRes = await fetch(targetSubUrl, { signal: AbortSignal.timeout(10000) });
-      if (!subRes.ok) throw new Error(`HTTP ${subRes.status} la descărcarea subtitrării`);
-      const rawBuf = Buffer.from(await subRes.arrayBuffer());
-      const decoded = normalizeRomanianCedillas(decodeSubtitleBuffer(rawBuf));
-      const cleanLang = String(lang).replace(/[^a-z]/gi, '').toLowerCase() || 'ro';
-      const targetPath = path.join(path.dirname(videoPath), `${path.basename(videoPath, path.extname(videoPath))}.${cleanLang}.srt`);
-      fs.writeFileSync(targetPath, decoded, 'utf8');
-      try {
-        fs.chmodSync(targetPath, 0o666);
-      } catch {
-        // ignore chmod errors
+      let rawBuf: Buffer;
+      if (isRegieLive) {
+        rawBuf = await downloadRegieLiveZipAsSrtBuffer(
+          targetSubUrl,
+          typeof refererUrl === 'string' ? refererUrl : 'https://subtitrari.regielive.ro/',
+        );
+      } else {
+        const subRes = await fetch(targetSubUrl, { signal: AbortSignal.timeout(10000) });
+        if (!subRes.ok) throw new Error(`HTTP ${subRes.status} la descărcarea subtitrării`);
+        rawBuf = Buffer.from(await subRes.arrayBuffer());
+        if (rawBuf[0] === 0x50 && rawBuf[1] === 0x4b) {
+          rawBuf = await extractSubtitleFromZipBuffer(rawBuf);
+        }
       }
-      res.json({ ok: true, filename: path.basename(targetPath), id: encodeId(targetPath) });
+
+      let srtText = normalizeSrtContent(decodeSubtitleBuffer(rawBuf), cleanLang === 'ro');
+      let translated = false;
+      if (autoTranslate && cleanLang === 'ro' && !isRegieLive && req.body?.needsTranslation) {
+        srtText = await translateSrtContent(srtText, 'ro');
+        translated = true;
+      }
+
+      const targetPath = saveSubtitleTextNextToVideo(videoPath, cleanLang, srtText);
+      res.json({
+        ok: true,
+        filename: path.basename(targetPath),
+        id: encodeId(targetPath),
+        translated,
+      });
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'Eroare descărcare subtitrare' });
     }
+  });
+
+  app.post('/api/subtitle/translate', async (req: Request, res: Response) => {
+    const {
+      subtitleId,
+      contentBase64,
+      videoId,
+      targetLang = 'ro',
+      saveToNas = false,
+    } = req.body || {};
+    const cfg = loadConfig();
+    const cleanLang: 'ro' | 'en' = targetLang === 'en' ? 'en' : 'ro';
+
+    try {
+      let rawText = '';
+      let targetVideoPath: string | null = null;
+
+      if (subtitleId && typeof subtitleId === 'string') {
+        const subPath = decodeId(subtitleId);
+        if (!subPath || !isInsideAllowedDirs(subPath, cfg.mediaDirs) || !fs.existsSync(subPath)) {
+          res.status(404).json({ error: 'Fișierul de subtitrare nu a fost găsit pe NAS' });
+          return;
+        }
+        rawText = decodeSubtitleBuffer(fs.readFileSync(subPath));
+        if (videoId && typeof videoId === 'string') {
+          const vPath = decodeId(videoId);
+          if (vPath && isInsideAllowedDirs(vPath, cfg.mediaDirs) && fs.existsSync(vPath)) {
+            targetVideoPath = vPath;
+          }
+        }
+        if (!targetVideoPath) {
+          // Infer parent video in same directory
+          const subDir = path.dirname(subPath);
+          const subLower = path.basename(subPath).toLowerCase();
+          const dirEntries = fs.readdirSync(subDir, { withFileTypes: true });
+          const matchedVideo = dirEntries.find((e) => {
+            if (!e.isFile()) return false;
+            const ext = path.extname(e.name).toLowerCase();
+            if (!VIDEO_EXTS.has(ext)) return false;
+            const vBase = path.basename(e.name, ext).toLowerCase();
+            return subLower.startsWith(vBase);
+          });
+          if (matchedVideo) {
+            targetVideoPath = path.join(subDir, matchedVideo.name);
+          }
+        }
+      } else if (contentBase64 && typeof contentBase64 === 'string') {
+        rawText = decodeSubtitleBuffer(Buffer.from(contentBase64, 'base64'));
+        if (saveToNas && videoId && typeof videoId === 'string') {
+          const vPath = decodeId(videoId);
+          if (vPath && isInsideAllowedDirs(vPath, cfg.mediaDirs) && fs.existsSync(vPath)) {
+            targetVideoPath = vPath;
+          }
+        }
+      } else {
+        res.status(400).json({ error: 'Lipsește subtitrarea de tradus' });
+        return;
+      }
+
+      const translatedSrt = await translateSrtContent(rawText, cleanLang);
+      const vtt = convertToWebVtt(translatedSrt, 0, cleanLang === 'ro');
+      const translatedSrtBase64 = Buffer.from(translatedSrt, 'utf8').toString('base64');
+
+      if (targetVideoPath && (subtitleId || saveToNas)) {
+        const savedPath = saveSubtitleTextNextToVideo(targetVideoPath, cleanLang, translatedSrt);
+        res.json({
+          ok: true,
+          filename: path.basename(savedPath),
+          id: encodeId(savedPath),
+          translatedSrtBase64,
+          vtt,
+        });
+        return;
+      }
+
+      res.json({ ok: true, translatedSrtBase64, vtt });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Traducerea subtitrării a eșuat',
+      });
+    }
+  });
+
+  // Series-wide batch subtitle downloader & translator (RegieLive + SubtitleCat)
+  interface InternalSeriesSubJob {
+    id: string;
+    seriesKey: string;
+    seriesTitle: string;
+    customSource: string;
+    lang: 'ro' | 'en';
+    status: 'running' | 'done' | 'error' | 'cancelled';
+    totalEpisodes: number;
+    processedEpisodes: number;
+    downloadedCount: number;
+    translatedCount: number;
+    skippedExistingCount: number;
+    failedCount: number;
+    currentEpisodeLabel?: string;
+    stage?: string;
+    error?: string;
+    startedAt: number;
+    finishedAt?: number;
+    cancelRequested?: boolean;
+  }
+
+  let activeSeriesSubJob: InternalSeriesSubJob | null = null;
+  let lastFinishedSeriesSubJob: InternalSeriesSubJob | null = null;
+
+  function toPublicSeriesSubJob(j: InternalSeriesSubJob | null) {
+    if (!j) return null;
+    const { cancelRequested: _c, customSource: _cs, ...rest } = j;
+    return rest;
+  }
+
+  async function runSeriesBatchSubtitleJob(job: InternalSeriesSubJob): Promise<void> {
+    try {
+      const cfg = loadConfig();
+      const { items } = scanLibrary(cfg.mediaDirs);
+      const episodes = items
+        .map((it) => {
+          const info = extractServerSeriesInfo(it.title, it.folder);
+          const nums = extractServerEpisodeNumbers(it.title);
+          return { it, info, nums };
+        })
+        .filter((x) => x.info.isSeries && x.info.seriesKey === job.seriesKey)
+        .sort(
+          (a, b) =>
+            (a.nums.season || 0) - (b.nums.season || 0) ||
+            (a.nums.episode || 0) - (b.nums.episode || 0),
+        );
+
+      job.totalEpisodes = episodes.length;
+      if (episodes.length === 0) {
+        throw new Error('Nu am găsit episoade pentru acest serial.');
+      }
+
+      const sourceTrimmed = job.customSource.trim();
+      const isDirectRegieLive = /^https?:\/\/(?:www\.)?subtitrari\.regielive\.ro\//i.test(sourceTrimmed);
+      const isDirectSubtitleCat = /^https?:\/\/(?:www\.)?subtitlecat\.com\//i.test(sourceTrimmed);
+      const searchTitle =
+        !isDirectRegieLive && !isDirectSubtitleCat && sourceTrimmed
+          ? sourceTrimmed
+          : job.seriesTitle;
+
+      let regieLiveEntries: RegieLiveEntry[] = [];
+      let subtitleCatEntries: SubtitleCatEntry[] = [];
+
+      if (job.lang === 'ro' && !isDirectSubtitleCat) {
+        job.stage = 'Caută episoadele pe RegieLive (Română)...';
+        try {
+          if (isDirectRegieLive) {
+            regieLiveEntries = await fetchRegieLiveEntriesForShowOrUrl(sourceTrimmed);
+          } else {
+            const rlHits = await searchRegieLiveCatalog(searchTitle);
+            if (rlHits[0]) {
+              regieLiveEntries = await fetchRegieLiveEntriesForShowOrUrl(rlHits[0].url);
+            }
+          }
+        } catch {
+          // continue to SubtitleCat
+        }
+      }
+
+      if (!isDirectRegieLive) {
+        job.stage = 'Caută episoadele pe SubtitleCat...';
+        try {
+          const scInput = isDirectSubtitleCat ? sourceTrimmed : searchTitle;
+          subtitleCatEntries = await searchSubtitleCat(scInput, job.lang);
+        } catch {
+          // continue with whatever we found
+        }
+      }
+
+      for (const { it, nums } of episodes) {
+        if (job.cancelRequested) {
+          job.status = 'cancelled';
+          job.stage = 'Oprit de utilizator';
+          job.finishedAt = Date.now();
+          return;
+        }
+
+        const epCode =
+          nums.season && nums.episode
+            ? `S${String(nums.season).padStart(2, '0')}E${String(nums.episode).padStart(2, '0')}`
+            : it.title;
+        job.currentEpisodeLabel = epCode;
+
+        const videoPath = decodeId(it.id);
+        if (!videoPath || !fs.existsSync(videoPath)) {
+          job.failedCount++;
+          job.processedEpisodes++;
+          continue;
+        }
+
+        // Skip if target language subtitle already exists next to video
+        const videoBase = path.basename(videoPath, path.extname(videoPath));
+        const expectedRo = path.join(path.dirname(videoPath), `${videoBase}.${job.lang}.srt`);
+        const alreadyHasTarget =
+          fs.existsSync(expectedRo) ||
+          it.subtitles.some((s) => s.lang === job.lang && !s.filename.includes('.ai.'));
+        if (alreadyHasTarget) {
+          job.skippedExistingCount++;
+          job.processedEpisodes++;
+          continue;
+        }
+
+        let handled = false;
+
+        // 1. Try RegieLive match
+        if (regieLiveEntries.length > 0 && typeof nums.episode === 'number') {
+          const rlMatch = regieLiveEntries.find(
+            (e) =>
+              e.episode === nums.episode &&
+              (typeof nums.season !== 'number' || !e.season || e.season === nums.season),
+          );
+          if (rlMatch) {
+            try {
+              job.stage = `${epCode} · Descărcare RegieLive (RO)...`;
+              const rawBuf = await downloadRegieLiveZipAsSrtBuffer(rlMatch.downloadUrl, rlMatch.refererUrl);
+              const srtText = normalizeSrtContent(decodeSubtitleBuffer(rawBuf), true);
+              saveSubtitleTextNextToVideo(videoPath, job.lang, srtText);
+              job.downloadedCount++;
+              handled = true;
+            } catch {
+              // fallback to SubtitleCat below
+            }
+          }
+        }
+
+        // 2. Try SubtitleCat match (+ translate if not RO)
+        if (!handled && subtitleCatEntries.length > 0 && typeof nums.episode === 'number') {
+          const scMatch = subtitleCatEntries.find(
+            (r) =>
+              r.episode === nums.episode &&
+              (typeof nums.season !== 'number' || r.season === nums.season),
+          );
+          if (scMatch) {
+            try {
+              job.stage = `${epCode} · Descărcare & traducere SubtitleCat...`;
+              const fetched = await fetchSubtitleCatSrt(
+                scMatch.detailUrl,
+                job.lang,
+                job.lang === 'ro',
+              );
+              saveSubtitleTextNextToVideo(videoPath, job.lang, fetched.srtText);
+              job.downloadedCount++;
+              if (fetched.translated) job.translatedCount++;
+              handled = true;
+            } catch (err) {
+              if (err instanceof Error && err.message.includes('limitare temporară')) {
+                job.error = err.message;
+              }
+            }
+          }
+        }
+
+        if (!handled) {
+          job.failedCount++;
+        }
+        job.processedEpisodes++;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      job.status = 'done';
+      job.stage = `Finalizat: ${job.downloadedCount} descărcate (${job.translatedCount} traduse în RO)`;
+      job.finishedAt = Date.now();
+    } catch (err) {
+      job.status = 'error';
+      job.error = err instanceof Error ? err.message : 'Eroare la descărcarea subtitrărilor serialului';
+      job.finishedAt = Date.now();
+    } finally {
+      lastFinishedSeriesSubJob = { ...job };
+      activeSeriesSubJob = null;
+    }
+  }
+
+  app.get('/api/series/subtitles/status', (_req: Request, res: Response) => {
+    res.json({
+      activeJob: toPublicSeriesSubJob(activeSeriesSubJob),
+      lastJob: toPublicSeriesSubJob(lastFinishedSeriesSubJob),
+    });
+  });
+
+  app.post('/api/series/subtitles/start', (req: Request, res: Response) => {
+    const { seriesKey, seriesTitle, customSource = '', lang = 'ro' } = req.body || {};
+    if (!seriesKey || typeof seriesKey !== 'string') {
+      res.status(400).json({ error: 'Lipsește serialul selectat' });
+      return;
+    }
+    if (activeSeriesSubJob) {
+      res.status(409).json({
+        error: `O descărcare în lot este deja activă pentru „${activeSeriesSubJob.seriesTitle}”.`,
+      });
+      return;
+    }
+
+    const job: InternalSeriesSubJob = {
+      id: `ser-${Date.now()}`,
+      seriesKey: seriesKey.trim(),
+      seriesTitle: String(seriesTitle || seriesKey).trim(),
+      customSource: String(customSource || '').trim(),
+      lang: lang === 'en' ? 'en' : 'ro',
+      status: 'running',
+      totalEpisodes: 0,
+      processedEpisodes: 0,
+      downloadedCount: 0,
+      translatedCount: 0,
+      skippedExistingCount: 0,
+      failedCount: 0,
+      stage: 'Inițializare...',
+      startedAt: Date.now(),
+    };
+    activeSeriesSubJob = job;
+    void runSeriesBatchSubtitleJob(job);
+    res.json({ ok: true, activeJob: toPublicSeriesSubJob(job) });
+  });
+
+  app.post('/api/series/subtitles/cancel', (req: Request, res: Response) => {
+    const jobId = String(req.body?.jobId || '');
+    if (activeSeriesSubJob && (!jobId || activeSeriesSubJob.id === jobId)) {
+      activeSeriesSubJob.cancelRequested = true;
+      res.json({ ok: true });
+      return;
+    }
+    res.status(404).json({ error: 'Nu există nicio descărcare în lot activă' });
   });
 
   // Transmission RPC proxy
