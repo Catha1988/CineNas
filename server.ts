@@ -1241,36 +1241,43 @@ async function startServer() {
     const cleanImdb = imdbId.trim();
     if (!/^tt\d+$/i.test(cleanImdb)) return [];
     const wantedLangs = lang === 'en' ? new Set(['eng', 'en']) : new Set(['ron', 'rum', 'ro']);
-    try {
-      const res = await fetch(
-        `https://opensubtitles-v3.strem.io/subtitles/movie/${encodeURIComponent(cleanImdb)}.json`,
-        { signal: AbortSignal.timeout(8000) },
-      );
-      if (!res.ok) return [];
-      const data = (await res.json()) as {
-        subtitles?: Array<{
-          id?: string;
-          url?: string;
-          lang?: string;
-          subtitleFileName?: string;
-          movieReleaseName?: string;
-          releaseGroup?: string;
-        }>;
-      };
-      const rows = (data.subtitles || []).filter(
-        (s) => s.url && s.lang && wantedLangs.has(s.lang.toLowerCase()),
-      );
-      return rows.slice(0, 20).map((row, idx) => ({
-        id: String(row.id || `${cleanImdb}-${idx}`),
-        provider: 'OpenSubtitles (Gratuit)',
-        filename: row.subtitleFileName || `${cleanImdb}.${lang}.srt`,
-        language: row.lang || lang,
-        release: row.movieReleaseName || row.releaseGroup || '',
-        downloadUrl: row.url,
-      }));
-    } catch {
-      return [];
+    const urls = [
+      `https://opensubtitles-v3.strem.io/subtitles/movie/${encodeURIComponent(cleanImdb)}.json`,
+      `https://opensubtitles-v3.strem.io/subtitles/series/${encodeURIComponent(cleanImdb)}:1:1.json`,
+    ];
+
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
+        if (!res.ok) continue;
+        const data = (await res.json()) as {
+          subtitles?: Array<{
+            id?: string;
+            url?: string;
+            lang?: string;
+            subtitleFileName?: string;
+            movieReleaseName?: string;
+            releaseGroup?: string;
+          }>;
+        };
+        const rows = (data.subtitles || []).filter(
+          (s) => s.url && s.lang && wantedLangs.has(s.lang.toLowerCase()),
+        );
+        if (rows.length > 0) {
+          return rows.slice(0, 20).map((row, idx) => ({
+            id: String(row.id || `${cleanImdb}-${idx}`),
+            provider: 'OpenSubtitles (Gratuit)',
+            filename: row.subtitleFileName || `${cleanImdb}.${lang}.srt`,
+            language: row.lang || lang,
+            release: row.movieReleaseName || row.releaseGroup || '',
+            downloadUrl: row.url,
+          }));
+        }
+      } catch {
+        // try next endpoint
+      }
     }
+    return [];
   }
 
   app.post('/api/subtitle/auto', async (req: Request, res: Response) => {
@@ -1292,7 +1299,10 @@ async function startServer() {
 
     if (!imdbId) {
       const yearHint = localMeta?.year || storedMeta?.year || extractYearFromText(path.basename(videoPath));
-      const looked = await lookupCinemetaMetadata(cleanedTitle, undefined, 'all', yearHint);
+      let looked = await lookupCinemetaMetadata(cleanedTitle, undefined, 'all', yearHint);
+      if (!looked?.imdb && cleanedTitle.includes(':')) {
+        looked = await lookupCinemetaMetadata(cleanedTitle.split(':')[0].trim(), undefined, 'all', yearHint);
+      }
       if (looked?.imdb) imdbId = looked.imdb;
     }
 
@@ -1401,7 +1411,11 @@ async function startServer() {
 
     // Free OpenSubtitles v3 lookup via IMDb ID resolved from Cinemeta
     try {
-      const meta = await lookupCinemetaMetadata(query.trim());
+      const trimmedQ = query.trim();
+      let meta = await lookupCinemetaMetadata(trimmedQ);
+      if (!meta?.imdb && trimmedQ.includes(':')) {
+        meta = await lookupCinemetaMetadata(trimmedQ.split(':')[0].trim());
+      }
       if (meta?.imdb) {
         const freeResults = await fetchFreeStremioSubtitles(meta.imdb, cleanLang);
         if (freeResults.length > 0) {

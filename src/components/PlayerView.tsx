@@ -965,7 +965,7 @@ export function PlayerView({
                     </span>
                     {subtitleGenStatus?.aiConfigured === false ? (
                       <span className="text-xs text-slate-400">
-                        Disponibil doar cu serviciul AI activ pe server
+                        Disponibil doar în modul AI Studio
                       </span>
                     ) : activeSubGenForItem ? (
                       <button

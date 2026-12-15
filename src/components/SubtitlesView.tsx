@@ -476,8 +476,8 @@ export function SubtitlesView({
                     </p>
                   </div>
                   {subtitleGenStatus?.aiConfigured === false ? (
-                    <span className="text-xs text-slate-400 whitespace-nowrap">
-                      Serviciu AI inactiv pe acest server
+                    <span className="text-xs text-slate-400">
+                      Disponibil doar în modul AI Studio
                     </span>
                   ) : activeJob ? (
                     <button
