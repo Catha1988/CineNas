@@ -2,12 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowUpDown,
+  ChevronLeft,
+  ChevronRight,
   Download,
   FileVideo,
   Film,
   FolderOpen,
   HardDrive,
   ImagePlus,
+  LayoutGrid,
   Layers,
   Lock,
   LogOut,
@@ -102,6 +105,7 @@ export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [loginUsername, setLoginUsername] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [loginRememberMe, setLoginRememberMe] = useState(true);
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginErr, setLoginErr] = useState<string | null>(null);
 
@@ -129,6 +133,7 @@ export default function App() {
   const [genreFilter, setGenreFilter] = useState<string>('ALL');
   const [sortMode, setSortMode] = useState<LibrarySortMode>('name-asc');
   const [groupByGenre, setGroupByGenre] = useState<boolean>(true);
+  const [viewMode, setViewMode] = useState<'rows' | 'grid'>('rows');
   const [openSeriesKey, setOpenSeriesKey] = useState<string | null>(null);
   const [seriesSeasonFilter, setSeriesSeasonFilter] = useState<number | 'ALL'>('ALL');
   const [seriesSortMode, setSeriesSortMode] = useState<SeriesSortMode>('episode-asc');
@@ -379,10 +384,12 @@ export default function App() {
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           username: loginUsername.trim(),
           password: loginPassword,
+          rememberMe: loginRememberMe,
         }),
       });
       const json = (await res.json()) as {
@@ -800,6 +807,56 @@ export default function App() {
     return sortLibraryEntries(matched, sortMode);
   }, [typeScopedEntries, genreFilter, searchQuery, sortMode]);
 
+  const continueWatchingEntries = useMemo(() => {
+    const rows: Array<{ entry: LibraryEntry; pct: number; updatedAt: number }> = [];
+    for (const entry of folderEntries) {
+      if (entry.kind === 'series') {
+        if (entry.resumePercent > 2 && entry.resumePercent < 98) {
+          const prog = getSavedProgress(entry.resumeEpisode.item.id);
+          rows.push({
+            entry,
+            pct: entry.resumePercent,
+            updatedAt: prog?.updatedAt || entry.latestMtimeMs,
+          });
+        }
+      } else {
+        const prog = getSavedProgress(entry.item.id);
+        if (prog && prog.duration > 0) {
+          const pct = Math.min(100, Math.round((prog.time / prog.duration) * 100));
+          if (pct > 2 && pct < 98) {
+            rows.push({ entry, pct, updatedAt: prog.updatedAt });
+          }
+        }
+      }
+    }
+    return rows.sort((a, b) => b.updatedAt - a.updatedAt).map((r) => r.entry);
+  }, [folderEntries]);
+
+  const featuredEntry = useMemo<LibraryEntry | null>(() => {
+    if (continueWatchingEntries[0]) return continueWatchingEntries[0];
+    const withPoster =
+      folderEntries.find((e) => (e.kind === 'series' ? e.posterUrl : e.item.posterUrl)) ||
+      folderEntries[0] ||
+      null;
+    return withPoster;
+  }, [continueWatchingEntries, folderEntries]);
+
+  const nextEpisodeForPlayer = useMemo(() => {
+    if (!selectedItem) return null;
+    for (const entry of folderEntries) {
+      if (entry.kind !== 'series') continue;
+      const idx = entry.episodes.findIndex((ep) => ep.item.id === selectedItem.id);
+      if (idx >= 0 && idx + 1 < entry.episodes.length) {
+        const next = entry.episodes[idx + 1];
+        return {
+          item: next.item,
+          label: next.episodeCode,
+        };
+      }
+    }
+    return null;
+  }, [folderEntries, selectedItem]);
+
   const groupedSections = useMemo(() => {
     const seriesEntries: SeriesFolder[] = [];
     const genreMap = new Map<string, LibraryEntry[]>();
@@ -810,7 +867,7 @@ export default function App() {
         continue;
       }
       const genres = getEntryGenres(entry);
-      const primaryGenre = genres.length > 0 ? genres[0] : 'Alte filme';
+      const primaryGenre = genres.length > 0 ? genres[0] : 'Alte titluri';
       const list = genreMap.get(primaryGenre) || [];
       list.push(entry);
       genreMap.set(primaryGenre, list);
@@ -826,8 +883,8 @@ export default function App() {
     }
 
     const genrePairs = Array.from(genreMap.entries()).sort((a, b) => {
-      if (a[0] === 'Alte filme') return 1;
-      if (b[0] === 'Alte filme') return -1;
+      if (a[0] === 'Alte titluri') return 1;
+      if (b[0] === 'Alte titluri') return -1;
       return b[1].length - a[1].length || compareNamesRo(a[0], b[0]);
     });
 
@@ -965,11 +1022,11 @@ export default function App() {
     return (
       <article
         key={item.id}
-        className="flex flex-col justify-between gap-3 rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-3.5 sm:p-4 transition-colors hover:border-white/20"
+        className="flex flex-col justify-between gap-3 rounded-2xl sm:rounded-xl border border-white/10 bg-[#131722] p-3.5 sm:p-4 transition-colors hover:border-white/25"
       >
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
-            <span className="font-mono-tabular text-xs font-semibold text-amber-400">
+            <span className="font-mono-tabular text-xs font-semibold text-red-400">
               {ep.episodeCode}
             </span>
             <span className="font-mono-tabular text-[11px] text-slate-400">
@@ -985,8 +1042,8 @@ export default function App() {
           </h3>
           {pct > 2 && pct < 98 && (
             <div className="pt-1">
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-                <div className="h-full bg-amber-500" style={{ width: `${pct}%` }} />
+              <div className="h-1 w-full overflow-hidden rounded-full bg-white/10">
+                <div className="h-full bg-red-600" style={{ width: `${pct}%` }} />
               </div>
             </div>
           )}
@@ -996,7 +1053,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => handlePlayItem(item)}
-            className="inline-flex min-h-[44px] sm:min-h-[34px] min-w-[112px] flex-1 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3 py-2 sm:py-1.5 text-xs font-semibold text-slate-950 transition-colors active:scale-[0.98] hover:bg-amber-400 whitespace-nowrap"
+            className="inline-flex min-h-[44px] sm:min-h-[34px] min-w-[112px] flex-1 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-red-600 px-3 py-2 sm:py-1.5 text-xs font-semibold text-white transition-colors active:scale-[0.98] hover:bg-red-500 whitespace-nowrap"
           >
             <Play className="h-3.5 w-3.5 fill-current" />
             {pct > 2 && pct < 98 ? `Continuă (${pct}%)` : 'Redă'}
@@ -1011,9 +1068,9 @@ export default function App() {
                 disabled={Boolean(activeForItem || queuedForItem)}
                 onClick={() => void handleStartConvert(item.id)}
                 title="Convertește în MP4 compatibil cu telefon, browser și Smart TV"
-                className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#0b0f17] px-3 sm:px-2.5 py-2 sm:py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/15 disabled:opacity-70 whitespace-nowrap"
+                className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-lg border border-white/15 bg-[#090b10] px-3 sm:px-2.5 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 disabled:opacity-70 whitespace-nowrap"
               >
-                <FileVideo className="h-3.5 w-3.5" />
+                <FileVideo className="h-3.5 w-3.5 text-amber-400" />
                 {activeForItem
                   ? `${activeForItem.progress}%`
                   : queuedForItem
@@ -1026,9 +1083,9 @@ export default function App() {
             type="button"
             onClick={() => handleOpenItemSubtitles(item)}
             aria-label={`Subtitrări pentru ${ep.episodeCode}`}
-            className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/5"
+            className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/5"
           >
-            <Subtitles className="h-3.5 w-3.5 text-amber-400" />
+            <Subtitles className="h-3.5 w-3.5 text-red-400" />
             Sub
           </button>
           <button
@@ -1039,12 +1096,186 @@ export default function App() {
             }}
             aria-label={`Șterge ${ep.episodeCode}`}
             title="Șterge episodul de pe NAS"
-            className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[34px] sm:min-w-[34px] items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] text-slate-400 transition-colors hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-300 shrink-0"
+            className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[34px] sm:min-w-[34px] items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] text-slate-400 transition-colors hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-300 shrink-0"
           >
             <Trash2 className="h-3.5 w-3.5" />
           </button>
         </div>
       </article>
+    );
+  };
+
+  const renderPosterCard = (entry: LibraryEntry) => {
+    const isSeries = entry.kind === 'series';
+    const title = isSeries ? entry.title : entry.item.title;
+    const posterUrl = isSeries ? entry.posterUrl : entry.item.posterUrl;
+    const year = isSeries ? entry.year : entry.item.year;
+    const rating = isSeries ? entry.rating : entry.item.rating;
+    const pct = isSeries
+      ? entry.resumePercent
+      : (() => {
+          const prog = getSavedProgress(entry.item.id);
+          return prog && prog.duration > 0
+            ? Math.min(100, Math.round((prog.time / prog.duration) * 100))
+            : 0;
+        })();
+    const langs = isSeries
+      ? entry.subtitledCount > 0
+        ? [`${entry.subtitledCount}/${entry.episodes.length} SUB`]
+        : []
+      : Array.from(new Set(entry.item.subtitles.map((s) => `SUB ${s.lang.toUpperCase()}`)));
+
+    const handlePrimary = () => {
+      if (isSeries) {
+        setOpenSeriesKey(entry.key);
+        setSeriesSeasonFilter('ALL');
+        setSeriesSortMode('episode-asc');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } else {
+        handlePlayItem(entry.item);
+      }
+    };
+
+    return (
+      <article
+        key={isSeries ? `series-${entry.key}` : `movie-${entry.item.id}`}
+        className="group relative w-[148px] sm:w-[172px] lg:w-[186px] shrink-0 snap-start space-y-2"
+      >
+        <div className="relative aspect-[2/3] w-full overflow-hidden rounded-xl border border-white/10 bg-[#131722] transition-transform duration-200 group-hover:scale-[1.03] group-hover:border-white/30">
+          <button
+            type="button"
+            onClick={handlePrimary}
+            className="block h-full w-full text-left focus:outline-none"
+            aria-label={isSeries ? `Deschide serialul ${title}` : `Redă filmul ${title}`}
+          >
+            {posterUrl && !brokenPosters[posterUrl] ? (
+              <img
+                src={withMediaToken(posterUrl)}
+                alt={title}
+                loading="lazy"
+                onError={() =>
+                  setBrokenPosters((prev) => (posterUrl ? { ...prev, [posterUrl]: true } : prev))
+                }
+                className="h-full w-full object-cover"
+              />
+            ) : (
+              <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#191f2e] via-[#10141f] to-[#090b10] p-3 text-center">
+                {isSeries ? (
+                  <Tv className="h-8 w-8 text-red-500/80" />
+                ) : (
+                  <Film className="h-8 w-8 text-slate-500" />
+                )}
+                <span className="font-display line-clamp-3 text-xs font-semibold text-slate-200">
+                  {title}
+                </span>
+              </div>
+            )}
+            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-black/20 opacity-75 transition-opacity group-hover:opacity-95" />
+          </button>
+
+          {/* Subtle center Play button on hover/focus */}
+          <button
+            type="button"
+            onClick={() =>
+              isSeries ? handlePlayItem(entry.resumeEpisode.item) : handlePlayItem(entry.item)
+            }
+            aria-label={isSeries ? `Redă ${entry.resumeEpisode.episodeCode}` : `Redă ${title}`}
+            className="absolute left-1/2 top-1/2 flex h-11 w-11 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-red-600/95 text-white opacity-0 shadow-lg transition-all group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-red-500"
+          >
+            <Play className="h-5 w-5 fill-current pl-0.5" />
+          </button>
+
+          {!isSeries && (
+            <button
+              type="button"
+              onClick={() => handleOpenItemSubtitles(entry.item)}
+              aria-label={`Subtitrări ${title}`}
+              className="absolute right-2 top-2 flex h-8 w-8 items-center justify-center rounded-lg bg-black/75 text-slate-200 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-red-600 hover:text-white"
+            >
+              <Subtitles className="h-3.5 w-3.5" />
+            </button>
+          )}
+
+          {pct > 2 && pct < 98 && (
+            <div className="absolute inset-x-0 bottom-0 h-1 bg-white/20">
+              <div className="h-full bg-red-600" style={{ width: `${pct}%` }} />
+            </div>
+          )}
+        </div>
+
+        <div className="space-y-0.5 px-0.5">
+          <button
+            type="button"
+            onClick={handlePrimary}
+            className="font-display block w-full truncate text-left text-xs sm:text-sm font-semibold text-slate-100 hover:text-white"
+            title={title}
+          >
+            {title}
+          </button>
+          <p className="font-mono-tabular truncate text-[11px] text-slate-400">
+            {[
+              isSeries ? `${entry.episodes.length} ep.` : '',
+              year ? String(year) : '',
+              langs[0] || '',
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+            {typeof rating === 'number' && rating > 0 && (
+              <span className="ml-1 inline-flex items-center gap-0.5 text-amber-400">
+                · ★ {rating.toFixed(1)}
+              </span>
+            )}
+          </p>
+        </div>
+      </article>
+    );
+  };
+
+  const renderCarouselSection = (sectionTitle: string, entries: LibraryEntry[], sectionKey: string) => {
+    const scrollRow = (dir: -1 | 1) => {
+      const container = document.getElementById(`carousel-${sectionKey}`);
+      if (!container) return;
+      container.scrollBy({ left: dir * Math.max(320, container.clientWidth * 0.78), behavior: 'smooth' });
+    };
+
+    return (
+      <section key={sectionKey} className="group/row space-y-2.5">
+        <div className="flex items-baseline justify-between">
+          <h2 className="font-display text-base sm:text-lg font-semibold tracking-tight text-slate-100">
+            {sectionTitle}
+          </h2>
+          <span className="font-mono-tabular text-xs text-slate-500">
+            {entries.length} {entries.length === 1 ? 'titlu' : 'titluri'}
+          </span>
+        </div>
+
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => scrollRow(-1)}
+            aria-label={`Derulează stânga ${sectionTitle}`}
+            className="hidden md:flex absolute left-1 top-[36%] z-20 h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/75 text-white opacity-0 shadow-lg backdrop-blur transition-opacity group-hover/row:opacity-100 hover:bg-red-600"
+          >
+            <ChevronLeft className="h-5 w-5" />
+          </button>
+
+          <div
+            id={`carousel-${sectionKey}`}
+            className="-mx-4 px-4 sm:mx-0 sm:px-0 flex gap-3 sm:gap-4 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-2"
+          >
+            {entries.map((entry) => renderPosterCard(entry))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => scrollRow(1)}
+            aria-label={`Derulează dreapta ${sectionTitle}`}
+            className="hidden md:flex absolute right-1 top-[36%] z-20 h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/75 text-white opacity-0 shadow-lg backdrop-blur transition-opacity group-hover/row:opacity-100 hover:bg-red-600"
+          >
+            <ChevronRight className="h-5 w-5" />
+          </button>
+        </div>
+      </section>
     );
   };
 
@@ -1059,12 +1290,12 @@ export default function App() {
     return (
       <article
         key={series.key}
-        className="flex gap-3 sm:gap-4 rounded-2xl sm:rounded-xl border border-amber-500/25 bg-[#121824] p-3.5 sm:p-4 transition-colors hover:border-amber-500/50"
+        className="flex gap-3 sm:gap-4 rounded-2xl sm:rounded-xl border border-white/10 bg-[#131722] p-3.5 sm:p-4 transition-colors hover:border-red-500/40"
       >
         <button
           type="button"
           onClick={handleOpenFolder}
-          className="relative h-[116px] w-[78px] sm:h-32 sm:w-[86px] shrink-0 overflow-hidden rounded-xl sm:rounded-lg border border-amber-500/25 bg-[#0b0f17] text-left"
+          className="relative h-[116px] w-[78px] sm:h-32 sm:w-[86px] shrink-0 overflow-hidden rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] text-left"
           title={`Deschide folderul ${series.title}`}
         >
           {series.posterUrl && !brokenPosters[series.posterUrl] ? (
@@ -1080,7 +1311,7 @@ export default function App() {
               className="h-full w-full object-cover"
             />
           ) : (
-            <div className="flex h-full w-full flex-col items-center justify-center gap-1 text-amber-400/80">
+            <div className="flex h-full w-full flex-col items-center justify-center gap-1 text-red-400/80">
               <FolderOpen className="h-7 w-7" />
               <span className="font-mono-tabular text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                 Serial
@@ -1091,22 +1322,22 @@ export default function App() {
 
         <div className="flex min-w-0 flex-1 flex-col justify-between">
           <div className="space-y-1.5">
-            <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-amber-400">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-red-400">
               <FolderOpen className="h-3.5 w-3.5 shrink-0" />
               <span className="truncate">
-                Folder Serial · {series.seasons.length}{' '}
+                Serial · {series.seasons.length}{' '}
                 {series.seasons.length === 1 ? 'sezon' : 'sezoane'} · {series.episodes.length}{' '}
                 {series.episodes.length === 1 ? 'episod' : 'episoade'}
               </span>
             </div>
             <h3
               onClick={handleOpenFolder}
-              className="font-display cursor-pointer line-clamp-2 text-[15px] sm:text-base font-semibold leading-snug text-slate-100 hover:text-amber-300"
+              className="font-display cursor-pointer line-clamp-2 text-[15px] sm:text-base font-semibold leading-snug text-slate-100 hover:text-white"
             >
               {series.title}
             </h3>
             {(series.year || series.rating || series.genres.length > 0) && (
-              <p className="truncate text-xs text-amber-300/90">
+              <p className="truncate text-xs text-slate-300">
                 {[
                   series.year ? String(series.year) : '',
                   series.genres.slice(0, 3).join(', ') || '',
@@ -1114,7 +1345,7 @@ export default function App() {
                   .filter(Boolean)
                   .join(' · ')}
                 {typeof series.rating === 'number' && series.rating > 0 && (
-                  <span className="font-mono-tabular ml-1.5 inline-flex items-center gap-0.5 text-slate-300">
+                  <span className="font-mono-tabular ml-1.5 inline-flex items-center gap-0.5 text-amber-400">
                     · <Star className="h-3 w-3 fill-amber-400 text-amber-400" />{' '}
                     {series.rating.toFixed(1)}
                   </span>
@@ -1129,9 +1360,9 @@ export default function App() {
             </p>
             {series.resumePercent > 2 && series.resumePercent < 98 && (
               <div className="pt-1">
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                <div className="h-1 w-full overflow-hidden rounded-full bg-white/10">
                   <div
-                    className="h-full bg-amber-500"
+                    className="h-full bg-red-600"
                     style={{ width: `${series.resumePercent}%` }}
                   />
                 </div>
@@ -1143,7 +1374,7 @@ export default function App() {
             <button
               type="button"
               onClick={handleOpenFolder}
-              className="inline-flex min-h-[44px] sm:min-h-[34px] min-w-[116px] flex-1 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3 py-2 sm:py-1.5 text-xs font-semibold text-slate-950 transition-colors active:scale-[0.98] hover:bg-amber-400 whitespace-nowrap"
+              className="inline-flex min-h-[44px] sm:min-h-[34px] min-w-[116px] flex-1 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-red-600 px-3 py-2 sm:py-1.5 text-xs font-semibold text-white transition-colors active:scale-[0.98] hover:bg-red-500 whitespace-nowrap"
             >
               <FolderOpen className="h-3.5 w-3.5" />
               Deschide ({series.episodes.length})
@@ -1152,9 +1383,9 @@ export default function App() {
               type="button"
               onClick={() => handlePlayItem(series.resumeEpisode.item)}
               title={`Redă ${series.resumeEpisode.episodeCode}`}
-              className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/5 whitespace-nowrap"
+              className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/5 whitespace-nowrap"
             >
-              <Play className="h-3.5 w-3.5 fill-current text-amber-400" />
+              <Play className="h-3.5 w-3.5 fill-current text-red-500" />
               {series.resumePercent > 2 && series.resumePercent < 98
                 ? `${series.resumeEpisode.episodeCode} (${series.resumePercent}%)`
                 : series.resumeEpisode.episodeCode}
@@ -1176,7 +1407,7 @@ export default function App() {
     return (
       <article
         key={item.id}
-        className="flex gap-3 sm:gap-4 rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-3.5 sm:p-4 transition-colors hover:border-white/20"
+        className="flex gap-3 sm:gap-4 rounded-2xl sm:rounded-xl border border-white/10 bg-[#131722] p-3.5 sm:p-4 transition-colors hover:border-white/25"
       >
         {item.posterUrl && !brokenPosters[item.posterUrl] ? (
           <img
@@ -1188,10 +1419,10 @@ export default function App() {
                 item.posterUrl ? { ...prev, [item.posterUrl]: true } : prev,
               )
             }
-            className="h-[116px] w-[78px] sm:h-32 sm:w-[86px] shrink-0 rounded-xl sm:rounded-lg border border-white/10 object-cover bg-[#0b0f17]"
+            className="h-[116px] w-[78px] sm:h-32 sm:w-[86px] shrink-0 rounded-xl sm:rounded-lg border border-white/10 object-cover bg-[#090b10]"
           />
         ) : (
-          <div className="flex h-[116px] w-[78px] sm:h-32 sm:w-[86px] shrink-0 items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] text-slate-600">
+          <div className="flex h-[116px] w-[78px] sm:h-32 sm:w-[86px] shrink-0 items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] text-slate-600">
             <Film className="h-7 w-7" />
           </div>
         )}
@@ -1205,7 +1436,7 @@ export default function App() {
               {item.title}
             </h3>
             {(item.year || item.rating || (item.genres && item.genres.length > 0)) && (
-              <p className="truncate text-xs text-amber-300/90">
+              <p className="truncate text-xs text-slate-300">
                 {[
                   item.year ? String(item.year) : '',
                   item.genres?.slice(0, 3).join(', ') || '',
@@ -1213,7 +1444,7 @@ export default function App() {
                   .filter(Boolean)
                   .join(' · ')}
                 {typeof item.rating === 'number' && item.rating > 0 && (
-                  <span className="font-mono-tabular ml-1.5 inline-flex items-center gap-0.5 text-slate-300">
+                  <span className="font-mono-tabular ml-1.5 inline-flex items-center gap-0.5 text-amber-400">
                     · <Star className="h-3 w-3 fill-amber-400 text-amber-400" /> {item.rating.toFixed(1)}
                   </span>
                 )}
@@ -1227,9 +1458,9 @@ export default function App() {
 
             {pct > 2 && pct < 98 && (
               <div className="pt-1">
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                <div className="h-1 w-full overflow-hidden rounded-full bg-white/10">
                   <div
-                    className="h-full bg-amber-500"
+                    className="h-full bg-red-600"
                     style={{ width: `${pct}%` }}
                   />
                 </div>
@@ -1241,7 +1472,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => handlePlayItem(item)}
-              className="inline-flex min-h-[44px] sm:min-h-[34px] min-w-[112px] flex-1 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3 py-2 sm:py-1.5 text-xs font-semibold text-slate-950 transition-colors active:scale-[0.98] hover:bg-amber-400 whitespace-nowrap"
+              className="inline-flex min-h-[44px] sm:min-h-[34px] min-w-[112px] flex-1 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-red-600 px-3 py-2 sm:py-1.5 text-xs font-semibold text-white transition-colors active:scale-[0.98] hover:bg-red-500 whitespace-nowrap"
             >
               <Play className="h-3.5 w-3.5 fill-current" />
               {pct > 2 && pct < 98 ? `Continuă (${pct}%)` : 'Redă'}
@@ -1256,9 +1487,9 @@ export default function App() {
                   disabled={Boolean(activeForItem || queuedForItem)}
                   onClick={() => void handleStartConvert(item.id)}
                   title="Convertește în MP4 compatibil cu telefon, browser și Smart TV"
-                  className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#0b0f17] px-3 sm:px-2.5 py-2 sm:py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/15 disabled:opacity-70 whitespace-nowrap"
+                  className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-lg border border-white/15 bg-[#090b10] px-3 sm:px-2.5 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 disabled:opacity-70 whitespace-nowrap"
                 >
-                  <FileVideo className="h-3.5 w-3.5" />
+                  <FileVideo className="h-3.5 w-3.5 text-amber-400" />
                   {activeForItem
                     ? `${activeForItem.progress}%`
                     : queuedForItem
@@ -1271,9 +1502,9 @@ export default function App() {
               type="button"
               onClick={() => handleOpenItemSubtitles(item)}
               aria-label={`Subtitrări pentru ${item.title}`}
-              className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/5"
+              className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/5"
             >
-              <Subtitles className="h-3.5 w-3.5 text-amber-400" />
+              <Subtitles className="h-3.5 w-3.5 text-red-400" />
               Sub
             </button>
             <button
@@ -1284,7 +1515,7 @@ export default function App() {
               }}
               aria-label={`Șterge ${item.title}`}
               title="Șterge filmul de pe NAS"
-              className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[34px] sm:min-w-[34px] items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] text-slate-400 transition-colors hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-300 shrink-0"
+              className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[34px] sm:min-w-[34px] items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] text-slate-400 transition-colors hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-300 shrink-0"
             >
               <Trash2 className="h-3.5 w-3.5" />
             </button>
@@ -1301,9 +1532,9 @@ export default function App() {
 
   if (authChecking) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#0b0f17] text-slate-300">
+      <div className="flex min-h-screen items-center justify-center bg-[#090b10] text-slate-300">
         <div className="flex items-center gap-2.5 text-sm">
-          <RefreshCw className="h-4 w-4 animate-spin text-amber-400" />
+          <RefreshCw className="h-4 w-4 animate-spin text-red-500" />
           <span>Se verifică accesul privat CineNAS...</span>
         </div>
       </div>
@@ -1312,9 +1543,9 @@ export default function App() {
 
   if (authStatus?.blockedExternalUnsecured) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#0b0f17] px-4 text-slate-100">
-        <div className="w-full max-w-md space-y-4 rounded-2xl border border-amber-500/30 bg-[#121824] p-6 text-center shadow-2xl">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400">
+      <div className="flex min-h-screen items-center justify-center bg-[#090b10] px-4 text-slate-100">
+        <div className="w-full max-w-md space-y-4 rounded-2xl border border-red-500/30 bg-[#131722] p-6 text-center shadow-2xl">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-red-500/15 text-red-400">
             <ShieldAlert className="h-6 w-6" />
           </div>
           <h1 className="font-display text-xl font-semibold text-slate-100">
@@ -1331,13 +1562,13 @@ export default function App() {
 
   if (authStatus?.passwordEnabled && !authStatus.authenticated) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#0b0f17] px-4 text-slate-100">
+      <div className="flex min-h-screen items-center justify-center bg-[#090b10] px-4 text-slate-100">
         <form
           onSubmit={handleLoginSubmit}
-          className="w-full max-w-sm space-y-5 rounded-2xl border border-white/10 bg-[#121824] p-6 shadow-2xl"
+          className="w-full max-w-sm space-y-5 rounded-2xl border border-white/10 bg-[#131722] p-6 shadow-2xl"
         >
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500 text-slate-950 shrink-0">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-red-600 text-white shrink-0">
               <Lock className="h-5 w-5" />
             </div>
             <div>
@@ -1362,7 +1593,7 @@ export default function App() {
                 autoComplete="username"
                 placeholder="ex: catalin"
                 required
-                className="min-h-[44px] w-full rounded-xl border border-white/10 bg-[#0b0f17] px-3.5 py-2.5 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                className="min-h-[44px] w-full rounded-xl border border-white/10 bg-[#090b10] px-3.5 py-2.5 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-red-500 focus:outline-none"
               />
             </div>
 
@@ -1377,9 +1608,19 @@ export default function App() {
                 autoComplete="current-password"
                 placeholder="••••••"
                 required
-                className="min-h-[44px] w-full rounded-xl border border-white/10 bg-[#0b0f17] px-3.5 py-2.5 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                className="min-h-[44px] w-full rounded-xl border border-white/10 bg-[#090b10] px-3.5 py-2.5 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-red-500 focus:outline-none"
               />
             </div>
+
+            <label className="inline-flex min-h-[36px] cursor-pointer items-center gap-2.5 text-xs text-slate-300 select-none">
+              <input
+                type="checkbox"
+                checked={loginRememberMe}
+                onChange={(e) => setLoginRememberMe(e.target.checked)}
+                className="h-4 w-4 rounded border-white/20 bg-[#090b10] accent-red-600 shrink-0"
+              />
+              <span>Ține-mă minte pe acest dispozitiv (30 zile)</span>
+            </label>
           </div>
 
           {loginErr && (
@@ -1391,7 +1632,7 @@ export default function App() {
           <button
             type="submit"
             disabled={loginBusy || !loginUsername.trim() || !loginPassword}
-            className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-50"
+            className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-red-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-red-500 disabled:opacity-50"
           >
             <Lock className="h-4 w-4" />
             {loginBusy ? 'Se verifică...' : 'Intră în CineNAS'}
@@ -1402,9 +1643,9 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#0b0f17] text-slate-100">
-      {/* Top Bar: sticky on desktop, natural scroll on mobile so bottom bar uses minimal viewport */}
-      <header className="border-b border-white/10 bg-[#0b0f17]/95 backdrop-blur md:sticky md:top-0 md:z-30">
+    <div className="min-h-screen bg-[#090b10] text-slate-100">
+      {/* Top Bar: 3 clean zones (Brand — Nav — Actions) */}
+      <header className="border-b border-white/10 bg-[#090b10]/95 backdrop-blur md:sticky md:top-0 md:z-30">
         <div className="mx-auto flex h-14 sm:h-16 max-w-7xl items-center justify-between gap-3 sm:gap-8 px-4 sm:px-6">
           {/* Brand */}
           <button
@@ -1412,15 +1653,15 @@ export default function App() {
             onClick={() => handleSwitchTab('library')}
             className="flex min-h-[44px] items-center gap-2.5 text-left whitespace-nowrap shrink-0"
           >
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500 text-slate-950">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-red-600 text-white shadow-sm">
               <Film className="h-4 w-4" />
             </div>
-            <span className="font-display text-lg font-bold tracking-tight text-slate-100">
-              CineNAS
+            <span className="font-display text-lg font-extrabold tracking-tight text-white">
+              Cine<span className="text-red-500">NAS</span>
             </span>
           </button>
 
-          {/* Desktop navigation links: clean typography */}
+          {/* Desktop navigation links */}
           <nav className="hidden md:flex items-center gap-6">
             {NAV_ITEMS.map((nav) => {
               const active = activeTab === nav.id;
@@ -1431,7 +1672,7 @@ export default function App() {
                   onClick={() => handleSwitchTab(nav.id)}
                   className={`relative py-5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 border-b-2 ${
                     active
-                      ? 'border-amber-500 text-amber-400'
+                      ? 'border-red-600 text-white'
                       : 'border-transparent text-slate-400 hover:text-slate-100'
                   }`}
                 >
@@ -1441,7 +1682,7 @@ export default function App() {
             })}
           </nav>
 
-          {/* Right actions: lock/logout + mobile Settings shortcut + primary CTA */}
+          {/* Right actions */}
           <div className="flex items-center gap-2 shrink-0">
             {authStatus?.passwordEnabled && (
               <button
@@ -1449,9 +1690,9 @@ export default function App() {
                 onClick={() => void handleLogout()}
                 aria-label="Blochează / Deconectare"
                 title="Blochează CineNAS"
-                className="inline-flex h-11 sm:h-9 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3 text-xs font-medium text-slate-300 hover:bg-white/5 hover:text-white whitespace-nowrap"
+                className="inline-flex h-11 sm:h-9 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#131722] px-3 text-xs font-medium text-slate-300 hover:bg-white/5 hover:text-white whitespace-nowrap"
               >
-                <LogOut className="h-4 w-4 text-amber-400" />
+                <LogOut className="h-4 w-4 text-red-400" />
                 <span className="hidden sm:inline">Ieșire</span>
               </button>
             )}
@@ -1462,8 +1703,8 @@ export default function App() {
               aria-label="Setări NAS"
               className={`md:hidden inline-flex h-11 w-11 items-center justify-center rounded-xl border transition-colors ${
                 activeTab === 'settings'
-                  ? 'border-amber-500/40 bg-amber-500/15 text-amber-400'
-                  : 'border-white/10 bg-[#121824] text-slate-300 hover:text-white'
+                  ? 'border-red-500/40 bg-red-500/15 text-red-400'
+                  : 'border-white/10 bg-[#131722] text-slate-300 hover:text-white'
               }`}
             >
               <Settings className="h-4 w-4" />
@@ -1475,7 +1716,7 @@ export default function App() {
                 setModalErr(null);
                 setShowAddModal(true);
               }}
-              className="inline-flex h-11 sm:h-9 items-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 text-xs sm:text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 whitespace-nowrap shrink-0"
+              className="inline-flex h-11 sm:h-9 items-center gap-1.5 rounded-xl sm:rounded-lg bg-red-600 px-3.5 text-xs sm:text-sm font-semibold text-white transition-colors hover:bg-red-500 whitespace-nowrap shrink-0"
             >
               <Plus className="h-4 w-4" />
               <span className="hidden sm:inline">Adaugă Torrent</span>
@@ -1485,18 +1726,18 @@ export default function App() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-7xl px-4 pt-5 pb-[calc(5.5rem+env(safe-area-inset-bottom))] sm:px-6 sm:pt-8 md:pb-10">
+      <main className="mx-auto max-w-7xl px-4 pt-5 pb-[calc(5.5rem+env(safe-area-inset-bottom))] sm:px-6 sm:pt-7 md:pb-12">
         {activeTab === 'library' && (
-          <div className="space-y-5 sm:space-y-6">
-            {/* Title + Storage + Refresh */}
-            <div className="flex flex-col gap-4 border-b border-white/10 pb-5 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between">
+          <div className="space-y-6">
+            {/* Compact Cinema Header + Storage + Tools */}
+            <div className="flex flex-col gap-3 border-b border-white/10 pb-4 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
               <div>
-                <h1 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-slate-100">
-                  Bibliotecă Filme NAS
+                <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white">
+                  Streaming NAS
                 </h1>
-                <p className="mt-1 text-xs sm:text-sm text-slate-400">
+                <p className="mt-0.5 text-xs sm:text-sm text-slate-400">
                   {library.items.length > 0
-                    ? `${library.items.length} fișiere video indexate din folderele NAS.`
+                    ? `${library.items.length} fișiere indexate · subtitrări salvate automat`
                     : 'Streaming direct cu subtitrări română/engleză și sincronizare live.'}
                 </p>
               </div>
@@ -1505,9 +1746,9 @@ export default function App() {
                 {existingStorage.map((st) => (
                   <div
                     key={st.path}
-                    className="flex min-h-[38px] sm:min-h-[34px] items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3 py-1.5 text-xs"
+                    className="flex min-h-[38px] sm:min-h-[34px] items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#131722] px-3 py-1.5 text-xs"
                   >
-                    <HardDrive className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                    <HardDrive className="h-3.5 w-3.5 text-red-400 shrink-0" />
                     <span className="font-medium text-slate-200">{st.label}</span>
                     <span className="font-mono-tabular text-slate-400">
                       {formatBytes(st.freeBytes)} liber
@@ -1520,16 +1761,16 @@ export default function App() {
                     type="button"
                     disabled={enriching}
                     onClick={() => void handleEnrichLibrary()}
-                    className="inline-flex min-h-[44px] sm:min-h-[34px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#121824] px-3.5 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/15 disabled:opacity-50 whitespace-nowrap"
+                    className="inline-flex min-h-[44px] sm:min-h-[34px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/15 bg-[#131722] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/10 disabled:opacity-50 whitespace-nowrap"
                   >
-                    <ImagePlus className="h-3.5 w-3.5" />
+                    <ImagePlus className="h-3.5 w-3.5 text-red-400" />
                     {enriching ? 'Se caută coperți...' : 'Coperți & Genuri'}
                   </button>
                 )}
                 <button
                   type="button"
                   onClick={() => void fetchLibrary()}
-                  className="inline-flex min-h-[44px] sm:min-h-[34px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap"
+                  className="inline-flex min-h-[44px] sm:min-h-[34px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#131722] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${libraryLoading ? 'animate-spin' : ''}`} />
                   Scanează
@@ -1546,7 +1787,7 @@ export default function App() {
 
             {/* AVI -> MP4 Converter Banner & Live Progress */}
             {(pendingAviCount > 0 || converterStatus.activeJob || converterStatus.queue.length > 0 || convertError || convertFeedback) && (
-              <div className="space-y-3 rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-4">
+              <div className="space-y-3 rounded-2xl sm:rounded-xl border border-white/10 bg-[#131722] p-4">
                 {pendingAviCount > 0 && !converterStatus.activeJob && (
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     <div className="space-y-1">
@@ -1559,7 +1800,7 @@ export default function App() {
                             type="checkbox"
                             checked={deleteOriginalAfterConvert}
                             onChange={(e) => setDeleteOriginalAfterConvert(e.target.checked)}
-                            className="h-4 w-4 rounded border-white/20 bg-[#0b0f17] accent-amber-500 shrink-0"
+                            className="h-4 w-4 rounded border-white/20 bg-[#090b10] accent-red-600 shrink-0"
                           />
                           <span>Șterge automat fișierul .avi original după conversie</span>
                         </label>
@@ -1574,7 +1815,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => void handleConvertAllAvi()}
-                        className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 whitespace-nowrap shrink-0"
+                        className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-500 whitespace-nowrap shrink-0"
                       >
                         <FileVideo className="h-4 w-4" />
                         Convertește .avi → MP4 ({pendingAviCount})
@@ -1583,9 +1824,9 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => void fetchConvertStatus()}
-                        className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap shrink-0"
+                        className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-4 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap shrink-0"
                       >
-                        <RefreshCw className="h-3.5 w-3.5 text-amber-400" />
+                        <RefreshCw className="h-3.5 w-3.5 text-red-400" />
                         Verifică ffmpeg
                       </button>
                     )}
@@ -1596,7 +1837,7 @@ export default function App() {
                   <div className="space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <div className="min-w-0">
-                        <span className="font-semibold text-amber-400">
+                        <span className="font-semibold text-red-400">
                           Conversie MP4 ({converterStatus.activeJob.mode === 'remux' ? 'remux rapid' : 'H.264 + AAC'}):
                         </span>{' '}
                         <span className="font-medium text-slate-100 break-all">
@@ -1618,9 +1859,9 @@ export default function App() {
                         </button>
                       </div>
                     </div>
-                    <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
                       <div
-                        className="h-full bg-amber-500 transition-all"
+                        className="h-full bg-red-600 transition-all"
                         style={{ width: `${Math.max(4, converterStatus.activeJob.progress)}%` }}
                       />
                     </div>
@@ -1646,11 +1887,11 @@ export default function App() {
               </div>
             )}
 
-            {/* Active Series Folder View OR Library Overview */}
+            {/* Active Series Folder View OR Netflix Library Overview */}
             {activeSeries ? (
               <div className="space-y-5">
                 {/* Series Folder Header */}
-                <div className="flex flex-col gap-4 rounded-2xl sm:rounded-xl border border-amber-500/25 bg-[#121824] p-4 sm:p-5">
+                <div className="flex flex-col gap-4 rounded-2xl sm:rounded-xl border border-white/15 bg-[#131722] p-4 sm:p-5">
                   <div className="flex flex-col gap-2.5 border-b border-white/10 pb-3.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
                     <button
                       type="button"
@@ -1658,9 +1899,9 @@ export default function App() {
                         setOpenSeriesKey(null);
                         setSeriesSeasonFilter('ALL');
                       }}
-                      className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center sm:justify-start gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/5"
+                      className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center sm:justify-start gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/5"
                     >
-                      <ArrowLeft className="h-3.5 w-3.5 text-amber-400" />
+                      <ArrowLeft className="h-3.5 w-3.5 text-red-400" />
                       Înapoi la bibliotecă
                     </button>
 
@@ -1672,7 +1913,7 @@ export default function App() {
                           setShowSeriesSubPanel((v) => !v);
                           setShowSeriesCoverSearch(false);
                         }}
-                        className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/15"
+                        className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-red-500/35 bg-[#090b10] px-3 py-1.5 text-xs font-medium text-red-300 hover:bg-red-500/15"
                       >
                         <Subtitles className="h-3.5 w-3.5" />
                         Subtitrări serial
@@ -1685,15 +1926,15 @@ export default function App() {
                           setShowSeriesCoverSearch((v) => !v);
                           setShowSeriesSubPanel(false);
                         }}
-                        className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/15 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/5 disabled:opacity-50"
+                        className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/15 bg-[#090b10] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/5 disabled:opacity-50"
                       >
-                        <ImagePlus className="h-3.5 w-3.5 text-amber-400" />
+                        <ImagePlus className="h-3.5 w-3.5 text-red-400" />
                         Caută copertă
                       </button>
                       <button
                         type="button"
                         onClick={() => handlePlayItem(activeSeries.resumeEpisode.item)}
-                        className="col-span-2 sm:col-span-1 inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+                        className="col-span-2 sm:col-span-1 inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-red-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-red-500"
                       >
                         <Play className="h-3.5 w-3.5 fill-current" />
                         {activeSeries.resumePercent > 2 && activeSeries.resumePercent < 98
@@ -1704,11 +1945,11 @@ export default function App() {
                   </div>
 
                   {showSeriesSubPanel && (
-                    <div className="space-y-2.5 rounded-xl sm:rounded-lg border border-amber-500/25 bg-[#0b0f17] p-3.5">
+                    <div className="space-y-2.5 rounded-xl sm:rounded-lg border border-red-500/25 bg-[#090b10] p-3.5">
                       <div className="text-xs text-slate-300">
                         Descarcă subtitrări în română pentru toate episoadele fără subtitrare din{' '}
-                        <strong className="text-amber-300">RegieLive</strong> și{' '}
-                        <strong className="text-amber-300">SubtitleCat</strong> (cu traducere automată în română pentru cele străine).
+                        <strong className="text-white">RegieLive</strong> și{' '}
+                        <strong className="text-white">SubtitleCat</strong> (se traduc automat și se salvează direct în fișierele video).
                       </div>
                       <form
                         onSubmit={(e) => {
@@ -1726,13 +1967,13 @@ export default function App() {
                           value={seriesSubSourceInput}
                           onChange={(e) => setSeriesSubSourceInput(e.target.value)}
                           placeholder="Titlu serial sau link SubtitleCat / RegieLive"
-                          className="min-h-[44px] sm:min-h-[38px] flex-1 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3 py-1.5 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                          className="min-h-[44px] sm:min-h-[38px] flex-1 rounded-xl sm:rounded-lg border border-white/10 bg-[#131722] px-3 py-1.5 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-red-500 focus:outline-none"
                         />
                         {seriesSubActiveJob ? (
                           <button
                             type="button"
                             onClick={() => void handleCancelSeriesSubtitles(seriesSubActiveJob.id)}
-                            className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-red-500/90 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-500 whitespace-nowrap"
+                            className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-500 whitespace-nowrap"
                           >
                             <Square className="h-3.5 w-3.5 fill-current" />
                             Oprește ({seriesSubActiveJob.processedEpisodes}/{seriesSubActiveJob.totalEpisodes || '?'})
@@ -1740,7 +1981,7 @@ export default function App() {
                         ) : (
                           <button
                             type="submit"
-                            className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 whitespace-nowrap"
+                            className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-500 whitespace-nowrap"
                           >
                             <Download className="h-3.5 w-3.5" />
                             Descarcă & Tradu RO
@@ -1763,16 +2004,16 @@ export default function App() {
                         ? Math.round((job.processedEpisodes / job.totalEpisodes) * 100)
                         : 5;
                     return (
-                      <div className="space-y-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2.5">
+                      <div className="space-y-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-3.5 py-2.5">
                         {job.status === 'running' && (
                           <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
                             <div
-                              className="h-full bg-amber-400 transition-all"
+                              className="h-full bg-red-500 transition-all"
                               style={{ width: `${Math.max(4, pct)}%` }}
                             />
                           </div>
                         )}
-                        <p className="text-xs font-medium text-amber-300">{job.stage || 'Procesare...'}</p>
+                        <p className="text-xs font-medium text-red-300">{job.stage || 'Procesare...'}</p>
                         <p className="font-mono-tabular text-[11px] text-slate-400">
                           Procesate: {job.processedEpisodes}/{job.totalEpisodes || '?'} · Descărcate:{' '}
                           {job.downloadedCount} ({job.translatedCount} traduse RO) · Existente:{' '}
@@ -1796,19 +2037,19 @@ export default function App() {
                           customQuery: q,
                         });
                       }}
-                      className="flex flex-col gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] p-3 sm:flex-row sm:items-center"
+                      className="flex flex-col gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] p-3 sm:flex-row sm:items-center"
                     >
                       <input
                         type="text"
                         value={seriesCoverInput}
                         onChange={(e) => setSeriesCoverInput(e.target.value)}
                         placeholder="Nume serial pentru copertă (ex. Captain Planet)"
-                        className="min-h-[44px] sm:min-h-[38px] flex-1 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3 py-1.5 text-base sm:text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                        className="min-h-[44px] sm:min-h-[38px] flex-1 rounded-xl sm:rounded-lg border border-white/10 bg-[#131722] px-3 py-1.5 text-base sm:text-sm text-slate-100 focus:border-red-500 focus:outline-none"
                       />
                       <button
                         type="submit"
                         disabled={enriching || !seriesCoverInput.trim()}
-                        className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap"
+                        className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50 whitespace-nowrap"
                       >
                         <Search className="h-3.5 w-3.5" />
                         {enriching ? 'Se caută...' : 'Aplică copertă'}
@@ -1826,19 +2067,19 @@ export default function App() {
                             activeSeries.posterUrl ? { ...prev, [activeSeries.posterUrl]: true } : prev,
                           )
                         }
-                        className="h-28 w-20 shrink-0 rounded-xl sm:rounded-lg border border-white/10 object-cover bg-[#0b0f17]"
+                        className="h-28 w-20 shrink-0 rounded-xl sm:rounded-lg border border-white/10 object-cover bg-[#090b10]"
                       />
                     ) : (
-                      <div className="flex h-28 w-20 shrink-0 items-center justify-center rounded-xl sm:rounded-lg border border-amber-500/25 bg-[#0b0f17] text-amber-400">
+                      <div className="flex h-28 w-20 shrink-0 items-center justify-center rounded-xl sm:rounded-lg border border-white/15 bg-[#090b10] text-red-400">
                         <FolderOpen className="h-7 w-7" />
                       </div>
                     )}
                     <div className="min-w-0 flex-1 space-y-1.5">
-                      <div className="flex items-center gap-1.5 text-xs font-medium text-amber-400">
+                      <div className="flex items-center gap-1.5 text-xs font-medium text-red-400">
                         <Tv className="h-3.5 w-3.5 shrink-0" />
                         <span>Folder Serial</span>
                       </div>
-                      <h2 className="font-display text-lg sm:text-xl font-semibold text-slate-100">
+                      <h2 className="font-display text-lg sm:text-xl font-bold text-white">
                         {activeSeries.title}
                       </h2>
                       <p className="font-mono-tabular text-xs text-slate-400">
@@ -1863,8 +2104,8 @@ export default function App() {
                       onClick={() => setSeriesSeasonFilter('ALL')}
                       className={`min-h-[40px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
                         seriesSeasonFilter === 'ALL'
-                          ? 'bg-amber-500 text-slate-950 font-semibold'
-                          : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                          ? 'bg-red-600 text-white font-semibold'
+                          : 'border border-white/10 bg-[#131722] text-slate-300 hover:bg-white/5'
                       }`}
                     >
                       Toate sezoanele ({activeSeries.episodes.length})
@@ -1878,8 +2119,8 @@ export default function App() {
                           onClick={() => setSeriesSeasonFilter(seasonNum)}
                           className={`min-h-[40px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
                             seriesSeasonFilter === seasonNum
-                              ? 'bg-amber-500 text-slate-950 font-semibold'
-                              : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                              ? 'bg-red-600 text-white font-semibold'
+                              : 'border border-white/10 bg-[#131722] text-slate-300 hover:bg-white/5'
                           }`}
                         >
                           Sezon {seasonNum} ({count})
@@ -1896,7 +2137,7 @@ export default function App() {
                         value={searchQuery}
                         onChange={(e) => setSearchQuery(e.target.value)}
                         placeholder="Caută episod..."
-                        className="min-h-[44px] sm:min-h-[34px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] py-1.5 pl-9 pr-8 text-base sm:text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                        className="min-h-[44px] sm:min-h-[34px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#131722] py-1.5 pl-9 pr-8 text-base sm:text-xs text-slate-100 placeholder:text-slate-500 focus:border-red-500 focus:outline-none"
                       />
                       {searchQuery && (
                         <button
@@ -1911,12 +2152,12 @@ export default function App() {
                     </div>
 
                     <div className="relative inline-flex items-center">
-                      <ArrowUpDown className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-amber-400" />
+                      <ArrowUpDown className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-red-400" />
                       <select
                         aria-label="Așezare episoade"
                         value={seriesSortMode}
                         onChange={(e) => setSeriesSortMode(e.target.value as SeriesSortMode)}
-                        className="min-h-[44px] sm:min-h-[34px] rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] pl-8 pr-3 py-1.5 text-base sm:text-xs font-medium text-slate-200 focus:border-amber-500 focus:outline-none"
+                        className="min-h-[44px] sm:min-h-[34px] rounded-xl sm:rounded-lg border border-white/10 bg-[#131722] pl-8 pr-3 py-1.5 text-base sm:text-xs font-medium text-slate-200 focus:border-red-500 focus:outline-none"
                       >
                         <option value="episode-asc">Episod: 1 → N</option>
                         <option value="episode-desc">Episod: N → 1</option>
@@ -1929,7 +2170,7 @@ export default function App() {
 
                 {/* Episodes grid (grouped by season or flat) */}
                 {activeSeriesEpisodes.length === 0 ? (
-                  <div className="rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-8 text-center text-sm text-slate-400">
+                  <div className="rounded-2xl sm:rounded-xl border border-white/10 bg-[#131722] p-8 text-center text-sm text-slate-400">
                     Niciun episod nu corespunde filtrului curent.
                   </div>
                 ) : activeSeriesBySeason ? (
@@ -1958,7 +2199,134 @@ export default function App() {
               </div>
             ) : (
               <>
-                {/* Search, Type, Sort, Folder & Genre filters */}
+                {/* Featured Netflix Hero Banner */}
+                {featuredEntry &&
+                  !searchQuery.trim() &&
+                  genreFilter === 'ALL' &&
+                  typeFilter === 'ALL' &&
+                  (() => {
+                    const isSeries = featuredEntry.kind === 'series';
+                    const heroTitle = isSeries ? featuredEntry.title : featuredEntry.item.title;
+                    const heroPoster = isSeries ? featuredEntry.posterUrl : featuredEntry.item.posterUrl;
+                    const heroYear = isSeries ? featuredEntry.year : featuredEntry.item.year;
+                    const heroRating = isSeries ? featuredEntry.rating : featuredEntry.item.rating;
+                    const heroGenres = isSeries
+                      ? featuredEntry.genres
+                      : featuredEntry.item.genres || [];
+                    const heroOverview = isSeries
+                      ? featuredEntry.overview
+                      : featuredEntry.item.overview;
+                    const playTarget = isSeries
+                      ? featuredEntry.resumeEpisode.item
+                      : featuredEntry.item;
+                    const hasResume = isSeries
+                      ? featuredEntry.resumePercent > 2 && featuredEntry.resumePercent < 98
+                      : (() => {
+                          const p = getSavedProgress(featuredEntry.item.id);
+                          return Boolean(p && p.duration > 0 && p.time / p.duration > 0.02 && p.time / p.duration < 0.98);
+                        })();
+
+                    return (
+                      <section className="relative overflow-hidden rounded-2xl border border-white/10 bg-[#131722] shadow-2xl">
+                        {heroPoster && !brokenPosters[heroPoster] && (
+                          <img
+                            src={withMediaToken(heroPoster)}
+                            alt=""
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-35 blur-md"
+                          />
+                        )}
+                        <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#090b10] via-[#090b10]/85 to-[#090b10]/35" />
+                        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#090b10] via-transparent to-transparent" />
+
+                        <div className="relative z-10 flex flex-col gap-5 p-5 sm:p-8 sm:flex-row sm:items-end">
+                          {heroPoster && !brokenPosters[heroPoster] && (
+                            <img
+                              src={withMediaToken(heroPoster)}
+                              alt={heroTitle}
+                              className="hidden sm:block h-44 w-32 shrink-0 rounded-xl border border-white/15 object-cover shadow-2xl"
+                            />
+                          )}
+
+                          <div className="min-w-0 flex-1 space-y-3">
+                            <p className="font-mono-tabular text-[11px] font-semibold uppercase tracking-widest text-red-500">
+                              {hasResume
+                                ? 'Continuă vizionarea'
+                                : isSeries
+                                  ? 'Serial recomandat'
+                                  : 'Film recomandat'}
+                            </p>
+                            <h2 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-white">
+                              {heroTitle}
+                            </h2>
+                            <p className="font-mono-tabular text-xs sm:text-sm text-slate-300">
+                              {[
+                                heroYear ? String(heroYear) : '',
+                                heroGenres.slice(0, 3).join(' · '),
+                                isSeries
+                                  ? `${featuredEntry.seasons.length} sez · ${featuredEntry.episodes.length} ep`
+                                  : featuredEntry.item.ext,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                              {typeof heroRating === 'number' && heroRating > 0 && (
+                                <span className="ml-2 inline-flex items-center gap-1 text-amber-400">
+                                  ★ {heroRating.toFixed(1)}
+                                </span>
+                              )}
+                            </p>
+                            {heroOverview && (
+                              <p className="line-clamp-2 max-w-2xl text-xs sm:text-sm leading-relaxed text-slate-300">
+                                {heroOverview}
+                              </p>
+                            )}
+
+                            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => handlePlayItem(playTarget)}
+                                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-red-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-red-500"
+                              >
+                                <Play className="h-4 w-4 fill-current" />
+                                {hasResume
+                                  ? isSeries
+                                    ? `Continuă ${featuredEntry.resumeEpisode.episodeCode}`
+                                    : 'Continuă filmul'
+                                  : isSeries
+                                    ? `Redă ${featuredEntry.resumeEpisode.episodeCode}`
+                                    : 'Redă acum'}
+                              </button>
+
+                              {isSeries ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenSeriesKey(featuredEntry.key);
+                                    setSeriesSeasonFilter('ALL');
+                                  }}
+                                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-white/20 bg-white/10 px-4 py-2.5 text-sm font-medium text-white backdrop-blur hover:bg-white/15"
+                                >
+                                  <FolderOpen className="h-4 w-4" />
+                                  Toate episoadele ({featuredEntry.episodes.length})
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenItemSubtitles(featuredEntry.item)}
+                                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-white/20 bg-white/10 px-4 py-2.5 text-sm font-medium text-white backdrop-blur hover:bg-white/15"
+                                >
+                                  <Subtitles className="h-4 w-4" />
+                                  Subtitrări
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </section>
+                    );
+                  })()}
+
+                {/* Search, Type, Sort, View Mode & Genre filters */}
                 <div className="space-y-3">
                   <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                     <form
@@ -1977,7 +2345,7 @@ export default function App() {
                           value={searchQuery}
                           onChange={(e) => setSearchQuery(e.target.value)}
                           placeholder="Caută film, serial sau episod..."
-                          className="min-h-[44px] sm:min-h-[38px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] py-2 pl-10 pr-9 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                          className="min-h-[44px] sm:min-h-[38px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#131722] py-2 pl-10 pr-9 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-red-500 focus:outline-none"
                         />
                         {searchQuery && (
                           <button
@@ -1993,9 +2361,9 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => handleTriggerTorrentSearch(searchQuery)}
-                        className="inline-flex min-h-[44px] sm:min-h-[38px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#121824] px-3.5 py-2 text-xs font-semibold text-amber-400 transition-colors hover:bg-amber-500/15 whitespace-nowrap shrink-0"
+                        className="inline-flex min-h-[44px] sm:min-h-[38px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/15 bg-[#131722] px-3.5 py-2 text-xs font-semibold text-slate-200 transition-colors hover:bg-white/10 whitespace-nowrap shrink-0"
                       >
-                        <Search className="h-3.5 w-3.5" />
+                        <Search className="h-3.5 w-3.5 text-red-400" />
                         <span className="hidden sm:inline">Caută pe Torrent</span>
                         <span className="sm:hidden">Pe Torrent</span>
                       </button>
@@ -2004,14 +2372,13 @@ export default function App() {
                     <div className="flex flex-wrap items-center gap-2">
                       {library.items.length > 0 && (
                         <>
-                          {/* Type filter: Toate / Filme / Seriale */}
                           <button
                             type="button"
                             onClick={() => setTypeFilter('ALL')}
                             className={`min-h-[42px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
                               typeFilter === 'ALL'
-                                ? 'bg-amber-500 text-slate-950 font-semibold'
-                                : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                                ? 'bg-red-600 text-white font-semibold'
+                                : 'border border-white/10 bg-[#131722] text-slate-300 hover:bg-white/5'
                             }`}
                           >
                             Toate ({folderEntries.length})
@@ -2021,8 +2388,8 @@ export default function App() {
                             onClick={() => setTypeFilter(typeFilter === 'MOVIES' ? 'ALL' : 'MOVIES')}
                             className={`inline-flex min-h-[42px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
                               typeFilter === 'MOVIES'
-                                ? 'bg-amber-500 text-slate-950 font-semibold'
-                                : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                                ? 'bg-red-600 text-white font-semibold'
+                                : 'border border-white/10 bg-[#131722] text-slate-300 hover:bg-white/5'
                             }`}
                           >
                             <Film className="h-3.5 w-3.5" />
@@ -2034,8 +2401,8 @@ export default function App() {
                               onClick={() => setTypeFilter(typeFilter === 'SERIES' ? 'ALL' : 'SERIES')}
                               className={`inline-flex min-h-[42px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
                                 typeFilter === 'SERIES'
-                                  ? 'bg-amber-500 text-slate-950 font-semibold'
-                                  : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                                  ? 'bg-red-600 text-white font-semibold'
+                                  : 'border border-white/10 bg-[#131722] text-slate-300 hover:bg-white/5'
                               }`}
                             >
                               <Tv className="h-3.5 w-3.5" />
@@ -2043,14 +2410,13 @@ export default function App() {
                             </button>
                           )}
 
-                          {/* Sort selector: Nume A->Z, Z->A, Noi, Mărime */}
                           <div className="relative inline-flex items-center shrink-0">
-                            <ArrowUpDown className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-amber-400" />
+                            <ArrowUpDown className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-red-400" />
                             <select
                               aria-label="Așezare bibliotecă"
                               value={sortMode}
                               onChange={(e) => setSortMode(e.target.value as LibrarySortMode)}
-                              className="min-h-[42px] sm:min-h-[34px] rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] pl-8 pr-3 py-1.5 text-base sm:text-xs font-medium text-slate-200 focus:border-amber-500 focus:outline-none"
+                              className="min-h-[42px] sm:min-h-[34px] rounded-xl sm:rounded-lg border border-white/10 bg-[#131722] pl-8 pr-3 py-1.5 text-base sm:text-xs font-medium text-slate-200 focus:border-red-500 focus:outline-none"
                             >
                               <option value="name-asc">Nume: A → Z</option>
                               <option value="name-desc">Nume: Z → A</option>
@@ -2060,20 +2426,31 @@ export default function App() {
                             </select>
                           </div>
 
-                          {typeFilter !== 'SERIES' && (
-                            <button
-                              type="button"
-                              onClick={() => setGroupByGenre((v) => !v)}
-                              className={`inline-flex min-h-[42px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                                groupByGenre
-                                  ? 'bg-white/10 text-amber-300'
-                                  : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
-                              }`}
-                            >
-                              <Layers className="h-3.5 w-3.5" />
-                              {groupByGenre ? 'Pe genuri' : 'Grilă simplă'}
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (viewMode === 'rows') {
+                                setViewMode('grid');
+                                setGroupByGenre(false);
+                              } else {
+                                setViewMode('rows');
+                                setGroupByGenre(true);
+                              }
+                            }}
+                            className="inline-flex min-h-[42px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#131722] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10 whitespace-nowrap shrink-0"
+                          >
+                            {viewMode === 'rows' ? (
+                              <>
+                                <Layers className="h-3.5 w-3.5 text-red-400" />
+                                Rânduri Netflix
+                              </>
+                            ) : (
+                              <>
+                                <LayoutGrid className="h-3.5 w-3.5 text-red-400" />
+                                Grilă detaliată
+                              </>
+                            )}
+                          </button>
                         </>
                       )}
 
@@ -2084,8 +2461,8 @@ export default function App() {
                             onClick={() => setFolderFilter('ALL')}
                             className={`min-h-[42px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                               folderFilter === 'ALL'
-                                ? 'bg-amber-500 text-slate-950'
-                                : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                                ? 'bg-red-600 text-white'
+                                : 'border border-white/10 bg-[#131722] text-slate-300 hover:bg-white/5'
                             }`}
                           >
                             Toate discurile
@@ -2097,8 +2474,8 @@ export default function App() {
                               onClick={() => setFolderFilter(folder)}
                               className={`min-h-[42px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                                 folderFilter === folder
-                                  ? 'bg-amber-500 text-slate-950'
-                                  : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                                  ? 'bg-red-600 text-white'
+                                  : 'border border-white/10 bg-[#131722] text-slate-300 hover:bg-white/5'
                               }`}
                             >
                               {folder}
@@ -2116,8 +2493,8 @@ export default function App() {
                         onClick={() => setGenreFilter('ALL')}
                         className={`min-h-[40px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
                           genreFilter === 'ALL'
-                            ? 'bg-amber-500 text-slate-950 font-semibold'
-                            : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                            ? 'bg-red-600 text-white font-semibold'
+                            : 'border border-white/10 bg-[#131722] text-slate-300 hover:bg-white/5'
                         }`}
                       >
                         Toate genurile ({typeScopedEntries.length})
@@ -2130,8 +2507,8 @@ export default function App() {
                           aria-pressed={genreFilter === genre}
                           className={`min-h-[40px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
                             genreFilter === genre
-                              ? 'bg-amber-500 text-slate-950 font-semibold'
-                              : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                              ? 'bg-red-600 text-white font-semibold'
+                              : 'border border-white/10 bg-[#131722] text-slate-300 hover:bg-white/5'
                           }`}
                         >
                           {genre} ({count})
@@ -2144,8 +2521,8 @@ export default function App() {
                           aria-pressed={genreFilter === 'NONE'}
                           className={`min-h-[40px] sm:min-h-[34px] rounded-xl sm:rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 font-mono-tabular ${
                             genreFilter === 'NONE'
-                              ? 'bg-amber-500 text-slate-950 font-semibold'
-                              : 'border border-white/10 bg-[#121824] text-slate-300 hover:bg-white/5'
+                              ? 'bg-red-600 text-white font-semibold'
+                              : 'border border-white/10 bg-[#131722] text-slate-300 hover:bg-white/5'
                           }`}
                         >
                           Fără gen ({noGenreCount})
@@ -2155,18 +2532,18 @@ export default function App() {
                   )}
                 </div>
 
-                {/* Loading / Empty / Grid states */}
+                {/* Loading / Empty / Netflix Carousels / Grid */}
                 {libraryLoading && library.items.length === 0 ? (
-                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-                    {[1, 2, 3].map((n) => (
+                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 md:grid-cols-6">
+                    {[1, 2, 3, 4, 5, 6].map((n) => (
                       <div
                         key={n}
-                        className="h-40 animate-pulse rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824]"
+                        className="aspect-[2/3] animate-pulse rounded-xl border border-white/10 bg-[#131722]"
                       />
                     ))}
                   </div>
                 ) : library.items.length === 0 ? (
-                  <div className="rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-6 sm:p-10">
+                  <div className="rounded-2xl sm:rounded-xl border border-white/10 bg-[#131722] p-6 sm:p-10">
                     <div className="max-w-2xl space-y-4">
                       <h2 className="font-display text-lg sm:text-xl font-semibold text-slate-100">
                         {library.runningOnNas
@@ -2182,7 +2559,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => handleSwitchTab('search')}
-                          className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-amber-400"
+                          className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-red-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-red-500"
                         >
                           <Search className="h-4 w-4" />
                           Caută Filme & Desene
@@ -2190,24 +2567,24 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => handleSwitchTab('player')}
-                          className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-white/5"
+                          className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-white/5"
                         >
-                          <Play className="h-4 w-4 text-amber-400" />
+                          <Play className="h-4 w-4 text-red-500" />
                           Testează Player local
                         </button>
                         <button
                           type="button"
                           onClick={() => handleSwitchTab('settings')}
-                          className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-white/5"
+                          className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-white/5"
                         >
-                          <Settings className="h-4 w-4 text-amber-400" />
+                          <Settings className="h-4 w-4 text-red-400" />
                           Setări NAS326
                         </button>
                       </div>
                     </div>
                   </div>
                 ) : filteredEntries.length === 0 ? (
-                  <div className="rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-8 sm:p-10 text-center space-y-4">
+                  <div className="rounded-2xl sm:rounded-xl border border-white/10 bg-[#131722] p-8 sm:p-10 text-center space-y-4">
                     <p className="text-sm text-slate-300">
                       {searchQuery.trim()
                         ? `Niciun rezultat în bibliotecă pentru „${searchQuery.trim()}”.`
@@ -2226,7 +2603,7 @@ export default function App() {
                             setTypeFilter('ALL');
                             setSearchQuery('');
                           }}
-                          className="inline-flex min-h-[44px] items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-2.5 text-xs font-medium text-slate-200 hover:bg-white/5"
+                          className="inline-flex min-h-[44px] items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-4 py-2.5 text-xs font-medium text-slate-200 hover:bg-white/5"
                         >
                           Resetează filtrele
                         </button>
@@ -2235,13 +2612,31 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => handleTriggerTorrentSearch(searchQuery)}
-                          className="inline-flex min-h-[44px] items-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+                          className="inline-flex min-h-[44px] items-center gap-2 rounded-xl sm:rounded-lg bg-red-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-red-500"
                         >
                           <Search className="h-4 w-4" />
                           Caută „{searchQuery.trim()}” pe Torrent
                         </button>
                       )}
                     </div>
+                  </div>
+                ) : viewMode === 'rows' &&
+                  groupByGenre &&
+                  typeFilter !== 'SERIES' &&
+                  genreFilter === 'ALL' &&
+                  !searchQuery.trim() &&
+                  groupedSections.length > 0 ? (
+                  <div className="space-y-8">
+                    {continueWatchingEntries.length > 0 &&
+                      typeFilter === 'ALL' &&
+                      renderCarouselSection('Continuă vizionarea', continueWatchingEntries, 'continue-watching')}
+                    {groupedSections.map((section, idx) =>
+                      renderCarouselSection(
+                        section.title,
+                        section.items,
+                        `sec-${idx}-${section.title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+                      ),
+                    )}
                   </div>
                 ) : groupByGenre &&
                   typeFilter !== 'SERIES' &&
@@ -2301,7 +2696,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => setGenreFilter('ALL')}
-                          className="text-xs font-medium text-amber-400 hover:text-amber-300"
+                          className="text-xs font-medium text-red-400 hover:text-red-300"
                         >
                           Arată toate genurile
                         </button>
@@ -2332,6 +2727,7 @@ export default function App() {
           <PlayerView
             item={selectedItem}
             libraryItems={sortedLibraryItems}
+            nextEpisode={nextEpisodeForPlayer}
             onSelectItem={(movie) => setSelectedItemId(movie.id)}
             converterStatus={converterStatus}
             convertError={convertError}
@@ -2398,7 +2794,7 @@ export default function App() {
       {/* Fixed Bottom Tab Bar for Mobile (< md) */}
       <nav
         aria-label="Navigare principală mobil"
-        className="fixed bottom-0 left-0 right-0 z-40 border-t border-white/10 bg-[#0b0f17]/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)] md:hidden"
+        className="fixed bottom-0 left-0 right-0 z-40 border-t border-white/10 bg-[#090b10]/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)] md:hidden"
       >
         <div className="grid h-[60px] grid-cols-5 items-center">
           {MOBILE_TABS.map((tab) => {
@@ -2410,13 +2806,13 @@ export default function App() {
                 type="button"
                 onClick={() => handleSwitchTab(tab.id)}
                 className={`relative flex min-h-[48px] flex-col items-center justify-center gap-1 transition-colors ${
-                  active ? 'text-amber-400' : 'text-slate-400 active:text-slate-200'
+                  active ? 'text-red-500' : 'text-slate-400 active:text-slate-200'
                 }`}
               >
                 <span className="relative">
                   <Icon className="h-5 w-5" />
                   {tab.id === 'torrents' && activeTorrentsCount > 0 && (
-                    <span className="font-mono-tabular absolute -right-2.5 -top-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-bold text-slate-950">
+                    <span className="font-mono-tabular absolute -right-2.5 -top-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-red-600 px-1 text-[10px] font-bold text-white">
                       {activeTorrentsCount}
                     </span>
                   )}

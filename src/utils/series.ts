@@ -1,11 +1,184 @@
 import type { MediaItem } from '../types';
 import { getSavedProgress } from './format';
 
+export interface SeriesEpisode {
+  item: MediaItem;
+  season: number;
+  episode: number;
+  episodeCode: string;
+  episodeTitle: string;
+}
+
+export interface SeriesFolder {
+  kind: 'series';
+  key: string;
+  title: string;
+  folderLabel: string;
+  rootLabel: string;
+  posterUrl?: string;
+  year?: number;
+  rating?: number;
+  genres: string[];
+  overview?: string;
+  seasons: number[];
+  episodes: SeriesEpisode[];
+  totalSize: number;
+  subtitledCount: number;
+  resumeEpisode: SeriesEpisode;
+  resumePercent: number;
+  latestMtimeMs: number;
+}
+
+export interface MovieEntry {
+  kind: 'movie';
+  item: MediaItem;
+}
+
+export type LibraryEntry = SeriesFolder | MovieEntry;
 export type LibrarySortMode = 'name-asc' | 'name-desc' | 'newest' | 'size-desc' | 'size-asc';
 export type LibraryTypeFilter = 'ALL' | 'MOVIES' | 'SERIES';
 export type SeriesSortMode = 'episode-asc' | 'episode-desc' | 'name-asc' | 'name-desc';
 
-export interface ParsedEpisodeInfo {
+const roCollator = new Intl.Collator('ro', { sensitivity: 'base', numeric: true });
+
+export function compareNamesRo(a: string, b: string): number {
+  return roCollator.compare(a, b);
+}
+
+const GENERIC_SERIES_BUCKETS = new Set([
+  'cinema',
+  'video',
+  'videos',
+  'filme',
+  'film',
+  'movies',
+  'movie',
+  'seriale',
+  'series',
+  'tv',
+  'tv shows',
+  'desene',
+  'anime',
+  'animatie',
+  'animație',
+  'actiune',
+  'acțiune',
+  'aventura',
+  'aventură',
+  'comedie',
+  'drama',
+  'dramă',
+  'thriller',
+  'crima',
+  'crimă',
+  'documentar',
+  'fantezie',
+  'horror',
+  'mister',
+  'romantic',
+  'sf',
+  'istoric',
+  'familie',
+  'muzical',
+  'sport',
+  'razboi',
+  'război',
+  'western',
+  'biografie',
+  'downloads',
+  'torrents',
+  'noi',
+  'diverse',
+  'hd',
+  '4k',
+]);
+
+function normalizeKey(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\(\d{4}\)/g, '')
+    .replace(/\b(19\d\d|20\d\d)\b/g, '')
+    .replace(/\b(?:seasons?|sezoane(?:le)?|sezon(?:ul)?)\s*\d+(?:\s*[-–—to]+\s*\d+)?\b/gi, '')
+    .replace(/\b(?:complete(?:\s+series)?|integral(?:a)?)\b/gi, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+export function cleanSeriesTitle(raw: string): string {
+  return raw
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\((?:19|20)\d{2}\)/g, ' ')
+    .replace(/\b(?:seasons?|sezoane(?:le)?|sezon(?:ul)?)\s*\d+(?:\s*[-–—to]+\s*\d+)?\b.*$/i, '')
+    .replace(/\bS\d{1,2}\s*[-–—]\s*S?\d{1,2}\b.*$/i, '')
+    .replace(/\b(?:complete(?:\s+series)?|integral(?:a)?)\b.*$/i, '')
+    .replace(/\b(?:19|20)\d{2}\b\s*$/i, '')
+    .replace(/^[\s\-–—:._|]+|[\s\-–—:._|]+$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function formatEpisodeCode(season: number, episode: number): string {
+  return `S${String(Math.max(1, season)).padStart(2, '0')}E${String(Math.max(1, episode)).padStart(2, '0')}`;
+}
+
+function isSeasonSegment(segment: string): number | null {
+  const m = segment.trim().match(/^(?:season|sezon(?:ul)?|s)\s*0*(\d{1,2})$/i);
+  return m ? Math.max(1, Number(m[1])) : null;
+}
+
+function isGenericFolderSegment(segment: string): boolean {
+  const clean = segment
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .trim();
+  return !clean || GENERIC_SERIES_BUCKETS.has(clean);
+}
+
+function getShowFolderInfo(item: MediaItem): {
+  showFolderPath: string;
+  showFolderName: string;
+  folderSeason?: number;
+  hasDedicatedShowFolder: boolean;
+} {
+  const parts = item.folder.split(/[\\/]/).map((s) => s.trim()).filter(Boolean);
+  if (parts.length <= 1) {
+    return { showFolderPath: '', showFolderName: '', hasDedicatedShowFolder: false };
+  }
+
+  let idx = parts.length - 1;
+  let folderSeason: number | undefined;
+  const lastSeason = isSeasonSegment(parts[idx]);
+  if (lastSeason !== null && idx > 1) {
+    folderSeason = lastSeason;
+    idx--;
+  }
+
+  const candidate = parts[idx] || '';
+  if (!candidate || isGenericFolderSegment(candidate)) {
+    return { showFolderPath: '', showFolderName: '', folderSeason, hasDedicatedShowFolder: false };
+  }
+
+  return {
+    showFolderPath: parts.slice(0, idx + 1).join('/'),
+    showFolderName: cleanSeriesTitle(candidate) || candidate,
+    folderSeason,
+    hasDedicatedShowFolder: true,
+  };
+}
+
+function extractTrailingEpisodeTitle(rawTail: string): string {
+  return rawTail
+    .replace(/^[\s\-–—:._|]+/, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+export function parseEpisodeInfo(item: MediaItem): {
   isSeries: boolean;
   seriesTitle: string;
   seriesKey: string;
@@ -13,350 +186,372 @@ export interface ParsedEpisodeInfo {
   episode: number;
   episodeCode: string;
   episodeTitle: string;
-}
+} {
+  const folderInfo = getShowFolderInfo(item);
+  const title = item.title.trim();
 
-export interface SeriesEpisode {
-  item: MediaItem;
-  season: number;
-  episode: number;
-  episodeCode: string;
-  episodeTitle: string;
-  displayLabel: string;
-}
-
-export interface SeriesFolder {
-  kind: 'series';
-  key: string;
-  title: string;
-  episodes: SeriesEpisode[];
-  seasons: number[];
-  totalSize: number;
-  latestMtimeMs: number;
-  genres: string[];
-  year?: number;
-  rating?: number;
-  posterUrl?: string;
-  rootLabels: string[];
-  subtitledCount: number;
-  resumeEpisode: SeriesEpisode;
-  resumePercent: number;
-}
-
-export interface MovieEntry {
-  kind: 'movie';
-  key: string;
-  item: MediaItem;
-}
-
-export type LibraryEntry = SeriesFolder | MovieEntry;
-
-function trimPunctuation(text: string): string {
-  return text
-    .replace(/^[\s\-–—:._|]+/, '')
-    .replace(/[\s\-–—:._|]+$/, '')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
-}
-
-function cleanSeriesTitle(raw: string): string {
-  return trimPunctuation(
-    raw
-      .replace(/\[[^\]]*\]/g, ' ')
-      .replace(/\((?:19|20)\d{2}\)/g, ' ')
-      .replace(/\b(?:seasons?|sezoane(?:le)?|sezon(?:ul)?)\s*\d+(?:\s*[-–—to]+\s*\d+)?\b.*$/i, '')
-      .replace(/\bS\d{1,2}\s*[-–—]\s*S?\d{1,2}\b.*$/i, '')
-      .replace(/\b(?:complete(?:\s+series)?|integral(?:a)?)\b.*$/i, '')
-      .replace(/\b(?:19|20)\d{2}\b\s*$/i, ''),
+  // 1. S01E02 / S01.E02 / S1 E2
+  const mSxxExx = title.match(
+    /^(.*?)\bS(\d{1,2})[\s._-]*E(\d{1,3})(?:[\s._-]*-?[\s._-]*E\d{1,3})?\b(.*)$/i,
   );
-}
-
-function deriveSeriesTitleFromFolder(folder: string): string {
-  const parts = folder
-    .split(/[\\/]/)
-    .map((p) => p.trim())
-    .filter(Boolean);
-  if (parts.length === 0) return '';
-  // Skip generic season / subs subfolders at the tail
-  let idx = parts.length - 1;
-  while (
-    idx > 0 &&
-    /^(?:season|sezon(?:ul)?|s)\s*0*\d{1,2}$/i.test(parts[idx])
-  ) {
-    idx--;
-  }
-  return cleanSeriesTitle(parts[idx]);
-}
-
-export function formatEpisodeCode(season: number, episode: number): string {
-  const s = String(Math.max(1, season)).padStart(2, '0');
-  const e = String(Math.max(0, episode)).padStart(2, '0');
-  return `S${s}E${e}`;
-}
-
-export function parseEpisodeInfo(item: MediaItem): ParsedEpisodeInfo {
-  const rawTitle = (item.title || item.filename.replace(/\.[^.]+$/, '')).trim();
-  const rawBase = item.filename.replace(/\.[^.]+$/, '').replace(/[._]+/g, ' ').trim();
-
-  const tryMatch = (source: string): {
-    before: string;
-    season: number;
-    episode: number;
-    after: string;
-  } | null => {
-    // 1. S01E02 / S1E2 / S01.E02 / S01E02-E03
-    const mSxxExx = source.match(
-      /^(.*?)\bS(\d{1,2})[\s._-]*E(\d{1,3})(?:[\s._-]*-?[\s._-]*E\d{1,3})?\b(.*)$/i,
-    );
-    if (mSxxExx) {
-      return {
-        before: mSxxExx[1],
-        season: Number(mSxxExx[2]),
-        episode: Number(mSxxExx[3]),
-        after: mSxxExx[4],
-      };
-    }
-
-    // 2. Season 1 Episode 2 / Sezonul 1 Episodul 2
-    const mSeasonEp = source.match(
-      /^(.*?)\b(?:Season|Sezonul|Sezon)\s*(\d{1,2})\s*[-–—._,\s]*(?:Episode|Episodul|Episod|Ep\.?)\s*(\d{1,3})\b(.*)$/i,
-    );
-    if (mSeasonEp) {
-      return {
-        before: mSeasonEp[1],
-        season: Number(mSeasonEp[2]),
-        episode: Number(mSeasonEp[3]),
-        after: mSeasonEp[4],
-      };
-    }
-
-    // 3. 1x02 / 02x14 (avoid video dimensions like 1920x1080 or 16x9)
-    const mNxNN = source.match(/^(.*?)\b(\d{1,2})x(\d{2,3})\b(.*)$/i);
-    if (mNxNN) {
-      const s = Number(mNxNN[2]);
-      const e = Number(mNxNN[3]);
-      if (s >= 1 && s <= 40 && e >= 1 && e <= 250) {
-        return {
-          before: mNxNN[1],
-          season: s,
-          episode: e,
-          after: mNxNN[4],
-        };
-      }
-    }
-
-    // 4. Episode 05 / Episodul 05 / Ep 05
-    const mEpOnly = source.match(
-      /^(.*?)\b(?:Episode|Episodul|Episod|Ep\.?)\s*(\d{1,3})\b(.*)$/i,
-    );
-    if (mEpOnly) {
-      const ep = Number(mEpOnly[2]);
-      if (ep >= 1 && ep <= 500) {
-        return {
-          before: mEpOnly[1],
-          season: 1,
-          episode: ep,
-          after: mEpOnly[3],
-        };
-      }
-    }
-
-    // 5. Folder ends with "Season X" and filename starts with episode number "01 - Title"
-    const folderSeason = item.folder.match(/(?:^|[\\/])(?:season|sezon(?:ul)?|s)\s*0*(\d{1,2})$/i);
-    if (folderSeason) {
-      const mNumLead = source.match(/^(?:E|Ep\.?\s*)?(\d{1,3})(?:\s*[-–—.]\s*(.*))?$/i);
-      if (mNumLead) {
-        const ep = Number(mNumLead[1]);
-        if (ep >= 1 && ep <= 250) {
-          return {
-            before: '',
-            season: Number(folderSeason[1]),
-            episode: ep,
-            after: mNumLead[2] || '',
-          };
-        }
-      }
-    }
-
-    return null;
-  };
-
-  const match = tryMatch(rawTitle) || tryMatch(rawBase);
-  if (!match) {
+  if (mSxxExx) {
+    const season = Math.max(1, Number(mSxxExx[2]));
+    const episode = Math.max(1, Number(mSxxExx[3]));
+    const rawSeries = cleanSeriesTitle(mSxxExx[1]) || folderInfo.showFolderName || title;
+    const epTitle = extractTrailingEpisodeTitle(mSxxExx[4]);
     return {
-      isSeries: false,
-      seriesTitle: rawTitle,
-      seriesKey: rawTitle.toLowerCase(),
-      season: 0,
-      episode: 0,
-      episodeCode: '',
-      episodeTitle: '',
+      isSeries: true,
+      seriesTitle: rawSeries,
+      seriesKey: normalizeKey(rawSeries) || rawSeries.toLowerCase(),
+      season,
+      episode,
+      episodeCode: formatEpisodeCode(season, episode),
+      episodeTitle: epTitle || title,
     };
   }
 
-  let seriesTitle = cleanSeriesTitle(match.before);
-  if (!seriesTitle || seriesTitle.length < 2) {
-    seriesTitle = deriveSeriesTitleFromFolder(item.folder) || 'Serial';
+  // 2. Season 1 Episode 02 / Sezonul 2 Episodul 5
+  const mSeasonEp = title.match(
+    /^(.*?)\b(?:Season|Sezonul|Sezon)\s*(\d{1,2})\s*[-–—._,\s]*(?:Episode|Episodul|Episod|Ep\.?)\s*(\d{1,3})\b(.*)$/i,
+  );
+  if (mSeasonEp) {
+    const season = Math.max(1, Number(mSeasonEp[2]));
+    const episode = Math.max(1, Number(mSeasonEp[3]));
+    const rawSeries = cleanSeriesTitle(mSeasonEp[1]) || folderInfo.showFolderName || title;
+    const epTitle = extractTrailingEpisodeTitle(mSeasonEp[4]);
+    return {
+      isSeries: true,
+      seriesTitle: rawSeries,
+      seriesKey: normalizeKey(rawSeries) || rawSeries.toLowerCase(),
+      season,
+      episode,
+      episodeCode: formatEpisodeCode(season, episode),
+      episodeTitle: epTitle || title,
+    };
   }
-  const episodeTitle = trimPunctuation(match.after);
-  const season = Math.max(1, match.season || 1);
-  const episode = Math.max(0, match.episode || 0);
-  const seriesKey =
-    seriesTitle
-      .toLowerCase()
-      .replace(/&/g, ' and ')
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[^a-z0-9]+/g, ' ')
-      .trim() || seriesTitle.toLowerCase();
+
+  // 3. 1x02 / 02x14
+  const mNxNN = title.match(/^(.*?)\b(\d{1,2})x(\d{2,3})\b(.*)$/i);
+  if (mNxNN && Number(mNxNN[2]) <= 40 && Number(mNxNN[3]) <= 250) {
+    const season = Math.max(1, Number(mNxNN[2]));
+    const episode = Math.max(1, Number(mNxNN[3]));
+    const rawSeries = cleanSeriesTitle(mNxNN[1]) || folderInfo.showFolderName || title;
+    const epTitle = extractTrailingEpisodeTitle(mNxNN[4]);
+    return {
+      isSeries: true,
+      seriesTitle: rawSeries,
+      seriesKey: normalizeKey(rawSeries) || rawSeries.toLowerCase(),
+      season,
+      episode,
+      episodeCode: formatEpisodeCode(season, episode),
+      episodeTitle: epTitle || title,
+    };
+  }
+
+  // 4. Episode 05 / Episodul 5 / Ep. 05 / standalone E05
+  const mEp =
+    title.match(/^(.*?)\b(?:Episode|Episodul|Episod|Ep\.?)\s*0*(\d{1,3})\b(.*)$/i) ||
+    title.match(/^(.*?)\bE0*(\d{1,3})\b(.*)$/i);
+  if (mEp && Number(mEp[2]) <= 999) {
+    const season = folderInfo.folderSeason || 1;
+    const episode = Math.max(1, Number(mEp[2]));
+    const rawSeries = cleanSeriesTitle(mEp[1]) || folderInfo.showFolderName || title;
+    const epTitle = extractTrailingEpisodeTitle(mEp[3]);
+    return {
+      isSeries: true,
+      seriesTitle: rawSeries,
+      seriesKey: normalizeKey(rawSeries) || rawSeries.toLowerCase(),
+      season,
+      episode,
+      episodeCode: formatEpisodeCode(season, episode),
+      episodeTitle: epTitle || title,
+    };
+  }
+
+  // 5. Anime / numbered inside dedicated show folder:
+  //    "Show - 01 Title", "Show [01]", "01 - Title", "01. Title", or Part 1 / Partea 1
+  if (folderInfo.hasDedicatedShowFolder) {
+    const mLeadingNum = title.match(/^(?:Ep\.?\s*)?0*(\d{1,3})(?:\s*[-–—._)\]]+\s*|\s+)(.+)$/i);
+    const mTrailingDashNum = title.match(/^(.+?)\s+[-–—]\s+0*(\d{1,3})(?:\s+(.*))?$/);
+    const mBracketNum = title.match(/^(.+?)\s*[\[(#]\s*0*(\d{1,3})\s*[\])]?(.*)$/);
+
+    if (mLeadingNum && Number(mLeadingNum[1]) >= 1 && Number(mLeadingNum[1]) <= 999) {
+      const season = folderInfo.folderSeason || 1;
+      const episode = Number(mLeadingNum[1]);
+      return {
+        isSeries: true,
+        seriesTitle: folderInfo.showFolderName,
+        seriesKey: normalizeKey(folderInfo.showFolderName) || folderInfo.showFolderName.toLowerCase(),
+        season,
+        episode,
+        episodeCode: formatEpisodeCode(season, episode),
+        episodeTitle: extractTrailingEpisodeTitle(mLeadingNum[2]) || title,
+      };
+    }
+
+    if (mTrailingDashNum && Number(mTrailingDashNum[2]) >= 1 && Number(mTrailingDashNum[2]) <= 999) {
+      const season = folderInfo.folderSeason || 1;
+      const episode = Number(mTrailingDashNum[2]);
+      const rawSeries = cleanSeriesTitle(mTrailingDashNum[1]) || folderInfo.showFolderName;
+      const epTitle = extractTrailingEpisodeTitle(mTrailingDashNum[3] || '');
+      return {
+        isSeries: true,
+        seriesTitle: rawSeries,
+        seriesKey: normalizeKey(rawSeries) || rawSeries.toLowerCase(),
+        season,
+        episode,
+        episodeCode: formatEpisodeCode(season, episode),
+        episodeTitle: epTitle || title,
+      };
+    }
+
+    if (
+      mBracketNum &&
+      Number(mBracketNum[2]) >= 1 &&
+      Number(mBracketNum[2]) <= 999 &&
+      !/^(?:19|20)\d{2}$/.test(mBracketNum[2])
+    ) {
+      const season = folderInfo.folderSeason || 1;
+      const episode = Number(mBracketNum[2]);
+      const rawSeries = cleanSeriesTitle(mBracketNum[1]) || folderInfo.showFolderName;
+      return {
+        isSeries: true,
+        seriesTitle: rawSeries,
+        seriesKey: normalizeKey(rawSeries) || rawSeries.toLowerCase(),
+        season,
+        episode,
+        episodeCode: formatEpisodeCode(season, episode),
+        episodeTitle: extractTrailingEpisodeTitle(mBracketNum[3] || '') || title,
+      };
+    }
+  }
 
   return {
-    isSeries: true,
-    seriesTitle,
-    seriesKey,
-    season,
-    episode,
-    episodeCode: formatEpisodeCode(season, episode),
-    episodeTitle,
+    isSeries: false,
+    seriesTitle: title,
+    seriesKey: normalizeKey(title),
+    season: 1,
+    episode: 1,
+    episodeCode: '',
+    episodeTitle: title,
   };
-}
-
-export function compareNamesRo(a: string, b: string): number {
-  return a.localeCompare(b, 'ro', { numeric: true, sensitivity: 'base' });
 }
 
 export function buildLibraryEntries(items: MediaItem[]): LibraryEntry[] {
   const seriesMap = new Map<
     string,
     {
-      title: string;
+      key: string;
+      titleCounts: Map<string, number>;
+      folderLabels: string[];
+      rootLabel: string;
       episodes: SeriesEpisode[];
-      genreCounts: Map<string, number>;
-      posterCounts: Map<string, number>;
-      yearCounts: Map<number, number>;
-      ratingSum: number;
-      ratingCount: number;
-      rootLabels: Set<string>;
     }
   >();
-  const movies: MovieEntry[] = [];
+  const singleMovies: MediaItem[] = [];
+  const folderKeySet = new Map<string, string>(); // showFolderPath -> seriesKey
+
+  const addEpisodeToGroup = (
+    groupKey: string,
+    seriesTitle: string,
+    folderLabel: string,
+    rootLabel: string,
+    ep: SeriesEpisode,
+  ) => {
+    let group = seriesMap.get(groupKey);
+    if (!group) {
+      group = {
+        key: groupKey,
+        titleCounts: new Map(),
+        folderLabels: [],
+        rootLabel,
+        episodes: [],
+      };
+      seriesMap.set(groupKey, group);
+    }
+    group.titleCounts.set(seriesTitle, (group.titleCounts.get(seriesTitle) || 0) + 1);
+    group.folderLabels.push(folderLabel);
+    group.episodes.push(ep);
+  };
+
+  // Pass 1: explicit episode-named items + index show folder keys
+  const pass1Remaining: Array<{ item: MediaItem; folderInfo: ReturnType<typeof getShowFolderInfo> }> = [];
 
   for (const item of items) {
-    const parsed = parseEpisodeInfo(item);
-    if (!parsed.isSeries) {
-      movies.push({
-        kind: 'movie',
-        key: `movie:${item.id}`,
+    const info = parseEpisodeInfo(item);
+    const folderInfo = getShowFolderInfo(item);
+    if (info.isSeries && info.seriesKey) {
+      addEpisodeToGroup(info.seriesKey, info.seriesTitle, item.folder, item.rootLabel, {
         item,
+        season: info.season,
+        episode: info.episode,
+        episodeCode: info.episodeCode,
+        episodeTitle: info.episodeTitle,
       });
-      continue;
-    }
-
-    let bucket = seriesMap.get(parsed.seriesKey);
-    if (!bucket) {
-      bucket = {
-        title: parsed.seriesTitle,
-        episodes: [],
-        genreCounts: new Map<string, number>(),
-        posterCounts: new Map<string, number>(),
-        yearCounts: new Map<number, number>(),
-        ratingSum: 0,
-        ratingCount: 0,
-        rootLabels: new Set<string>(),
-      };
-      seriesMap.set(parsed.seriesKey, bucket);
-    }
-
-    const displayLabel = parsed.episodeTitle
-      ? `${parsed.episodeCode} · ${parsed.episodeTitle}`
-      : parsed.episodeCode;
-
-    bucket.episodes.push({
-      item,
-      season: parsed.season,
-      episode: parsed.episode,
-      episodeCode: parsed.episodeCode,
-      episodeTitle: parsed.episodeTitle,
-      displayLabel,
-    });
-    bucket.rootLabels.add(item.rootLabel);
-    if (item.posterUrl) {
-      bucket.posterCounts.set(item.posterUrl, (bucket.posterCounts.get(item.posterUrl) || 0) + 1);
-    }
-    if (item.year) {
-      bucket.yearCounts.set(item.year, (bucket.yearCounts.get(item.year) || 0) + 1);
-    }
-    if (typeof item.rating === 'number' && item.rating > 0) {
-      bucket.ratingSum += item.rating;
-      bucket.ratingCount++;
-    }
-    for (const g of item.genres || []) {
-      bucket.genreCounts.set(g, (bucket.genreCounts.get(g) || 0) + 1);
+      if (folderInfo.hasDedicatedShowFolder && folderInfo.showFolderPath) {
+        folderKeySet.set(folderInfo.showFolderPath.toLowerCase(), info.seriesKey);
+      }
+    } else {
+      pass1Remaining.push({ item, folderInfo });
     }
   }
 
-  const seriesEntries: SeriesFolder[] = [];
-  for (const [key, bucket] of seriesMap.entries()) {
-    const sortedAsc = [...bucket.episodes].sort(
+  // Pass 2: ANY dedicated show folder with >= 2 remaining videos (or Season subfolder,
+  // or belonging to an already-detected series folder) groups automatically into ONE series folder!
+  const remainingByFolder = new Map<string, typeof pass1Remaining>();
+  for (const entry of pass1Remaining) {
+    const { item, folderInfo } = entry;
+    const folderLower = folderInfo.showFolderPath.toLowerCase();
+    const matchedPass1Key = folderLower ? folderKeySet.get(folderLower) : undefined;
+    if (matchedPass1Key) {
+      const season = folderInfo.folderSeason || 1;
+      const fallbackIdx = (seriesMap.get(matchedPass1Key)?.episodes.length || 0) + 1;
+      addEpisodeToGroup(
+        matchedPass1Key,
+        folderInfo.showFolderName || item.title,
+        item.folder,
+        item.rootLabel,
+        {
+          item,
+          season,
+          episode: fallbackIdx,
+          episodeCode: formatEpisodeCode(season, fallbackIdx),
+          episodeTitle: item.title,
+        },
+      );
+      continue;
+    }
+
+    if (folderInfo.hasDedicatedShowFolder && folderLower) {
+      const bucket = remainingByFolder.get(folderLower) || [];
+      bucket.push(entry);
+      remainingByFolder.set(folderLower, bucket);
+    } else {
+      singleMovies.push(item);
+    }
+  }
+
+  for (const entries of remainingByFolder.values()) {
+    const hasSeasonFolder = entries.some((e) => typeof e.folderInfo.folderSeason === 'number');
+    if (entries.length >= 2 || hasSeasonFolder) {
+      const sorted = [...entries].sort((a, b) => compareNamesRo(a.item.title, b.item.title));
+      const repFolder = sorted[0].folderInfo;
+      const seriesTitle = repFolder.showFolderName || sorted[0].item.title;
+      const seriesKey = normalizeKey(seriesTitle) || seriesTitle.toLowerCase();
+      const seasonCounters = new Map<number, number>();
+
+      for (const { item, folderInfo } of sorted) {
+        const season = folderInfo.folderSeason || 1;
+        const nextEp = (seasonCounters.get(season) || 0) + 1;
+        seasonCounters.set(season, nextEp);
+        addEpisodeToGroup(seriesKey, seriesTitle, item.folder, item.rootLabel, {
+          item,
+          season,
+          episode: nextEp,
+          episodeCode: formatEpisodeCode(season, nextEp),
+          episodeTitle: item.title,
+        });
+      }
+    } else {
+      for (const { item } of entries) {
+        singleMovies.push(item);
+      }
+    }
+  }
+
+  const out: LibraryEntry[] = [];
+
+  for (const group of seriesMap.values()) {
+    // Only collapse to a single movie card if it has 1 file AND isn't inside a Season folder
+    if (group.episodes.length === 1 && !/\b(?:season|sezon|s0?\d)/i.test(group.folderLabels[0] || '')) {
+      singleMovies.push(group.episodes[0].item);
+      continue;
+    }
+
+    const sortedEpisodes = [...group.episodes].sort(
       (a, b) =>
         a.season - b.season ||
         a.episode - b.episode ||
-        compareNamesRo(a.item.title, b.item.title),
+        compareNamesRo(a.item.filename, b.item.filename),
     );
-    const seasons = Array.from(new Set(sortedAsc.map((e) => e.season))).sort((a, b) => a - b);
-    const genres = Array.from(bucket.genreCounts.entries())
-      .sort((a, b) => b[1] - a[1] || compareNamesRo(a[0], b[0]))
-      .map(([g]) => g);
-    const posterUrl = Array.from(bucket.posterCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0];
-    const year = Array.from(bucket.yearCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0];
-    const rating =
-      bucket.ratingCount > 0
-        ? Math.round((bucket.ratingSum / bucket.ratingCount) * 10) / 10
-        : undefined;
 
+    const title =
+      Array.from(group.titleCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] ||
+      sortedEpisodes[0].item.title;
+
+    const seasons = Array.from(new Set(sortedEpisodes.map((e) => e.season))).sort((a, b) => a - b);
+
+    const posterCounts = new Map<string, number>();
+    const genresSet = new Set<string>();
+    let year: number | undefined;
+    let rating: number | undefined;
+    let overview: string | undefined;
     let totalSize = 0;
-    let latestMtimeMs = 0;
     let subtitledCount = 0;
-    let resumeEpisode = sortedAsc[0];
-    let resumePercent = 0;
+    let latestMtimeMs = 0;
 
-    for (const ep of sortedAsc) {
-      totalSize += ep.item.size || 0;
-      if (ep.item.mtimeMs > latestMtimeMs) latestMtimeMs = ep.item.mtimeMs;
-      if (ep.item.subtitles.length > 0) subtitledCount++;
-      const prog = getSavedProgress(ep.item.id);
+    let bestResumeEpisode = sortedEpisodes[0];
+    let bestResumePercent = 0;
+    let bestResumeUpdatedAt = -1;
+
+    for (const ep of sortedEpisodes) {
+      const it = ep.item;
+      totalSize += it.size;
+      if (it.mtimeMs > latestMtimeMs) latestMtimeMs = it.mtimeMs;
+      if (it.subtitles.length > 0) subtitledCount++;
+      if (it.posterUrl) posterCounts.set(it.posterUrl, (posterCounts.get(it.posterUrl) || 0) + 1);
+      for (const g of it.genres || []) genresSet.add(g);
+      if (!year && it.year) year = it.year;
+      if (!rating && it.rating) rating = it.rating;
+      if (!overview && it.overview) overview = it.overview;
+
+      const prog = getSavedProgress(it.id);
       if (prog && prog.duration > 0) {
         const pct = Math.min(100, Math.round((prog.time / prog.duration) * 100));
-        if (pct > 2 && pct < 98) {
-          resumeEpisode = ep;
-          resumePercent = pct;
+        if (pct > 1 && pct < 98 && prog.updatedAt > bestResumeUpdatedAt) {
+          bestResumeUpdatedAt = prog.updatedAt;
+          bestResumeEpisode = ep;
+          bestResumePercent = pct;
         }
       }
     }
 
-    seriesEntries.push({
+    const posterUrl = Array.from(posterCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0];
+
+    out.push({
       kind: 'series',
-      key: `series:${key}`,
-      title: bucket.title,
-      episodes: sortedAsc,
-      seasons,
-      totalSize,
-      latestMtimeMs,
-      genres,
+      key: group.key,
+      title,
+      folderLabel: group.folderLabels[0] || group.rootLabel,
+      rootLabel: group.rootLabel,
+      posterUrl,
       year,
       rating,
-      posterUrl,
-      rootLabels: Array.from(bucket.rootLabels),
+      genres: Array.from(genresSet),
+      overview,
+      seasons,
+      episodes: sortedEpisodes,
+      totalSize,
       subtitledCount,
-      resumeEpisode,
-      resumePercent,
+      resumeEpisode: bestResumeEpisode,
+      resumePercent: bestResumePercent,
+      latestMtimeMs,
     });
   }
 
-  return [...seriesEntries, ...movies];
+  for (const movie of singleMovies) {
+    out.push({ kind: 'movie', item: movie });
+  }
+
+  return out;
 }
 
 export function getEntryTitle(entry: LibraryEntry): string {
   return entry.kind === 'series' ? entry.title : entry.item.title;
+}
+
+export function getEntryGenres(entry: LibraryEntry): string[] {
+  return entry.kind === 'series' ? entry.genres : entry.item.genres || [];
 }
 
 export function getEntrySize(entry: LibraryEntry): number {
@@ -367,74 +562,36 @@ export function getEntryMtime(entry: LibraryEntry): number {
   return entry.kind === 'series' ? entry.latestMtimeMs : entry.item.mtimeMs;
 }
 
-export function getEntryGenres(entry: LibraryEntry): string[] {
-  return entry.kind === 'series' ? entry.genres : entry.item.genres || [];
-}
-
-export function sortLibraryEntries(entries: LibraryEntry[], sortMode: LibrarySortMode): LibraryEntry[] {
-  const copy = [...entries];
-  copy.sort((a, b) => {
-    switch (sortMode) {
-      case 'name-asc':
-        return compareNamesRo(getEntryTitle(a), getEntryTitle(b));
+export function sortLibraryEntries(entries: LibraryEntry[], mode: LibrarySortMode): LibraryEntry[] {
+  return [...entries].sort((a, b) => {
+    switch (mode) {
       case 'name-desc':
         return compareNamesRo(getEntryTitle(b), getEntryTitle(a));
       case 'newest':
-        return (
-          getEntryMtime(b) - getEntryMtime(a) ||
-          compareNamesRo(getEntryTitle(a), getEntryTitle(b))
-        );
+        return getEntryMtime(b) - getEntryMtime(a) || compareNamesRo(getEntryTitle(a), getEntryTitle(b));
       case 'size-desc':
-        return (
-          getEntrySize(b) - getEntrySize(a) ||
-          compareNamesRo(getEntryTitle(a), getEntryTitle(b))
-        );
+        return getEntrySize(b) - getEntrySize(a) || compareNamesRo(getEntryTitle(a), getEntryTitle(b));
       case 'size-asc':
-        return (
-          getEntrySize(a) - getEntrySize(b) ||
-          compareNamesRo(getEntryTitle(a), getEntryTitle(b))
-        );
+        return getEntrySize(a) - getEntrySize(b) || compareNamesRo(getEntryTitle(a), getEntryTitle(b));
+      case 'name-asc':
       default:
         return compareNamesRo(getEntryTitle(a), getEntryTitle(b));
     }
   });
-  return copy;
 }
 
-export function sortSeriesEpisodes(
-  episodes: SeriesEpisode[],
-  sortMode: SeriesSortMode,
-): SeriesEpisode[] {
-  const copy = [...episodes];
-  copy.sort((a, b) => {
-    switch (sortMode) {
-      case 'episode-asc':
-        return (
-          a.season - b.season ||
-          a.episode - b.episode ||
-          compareNamesRo(a.item.title, b.item.title)
-        );
+export function sortSeriesEpisodes(episodes: SeriesEpisode[], mode: SeriesSortMode): SeriesEpisode[] {
+  return [...episodes].sort((a, b) => {
+    switch (mode) {
       case 'episode-desc':
-        return (
-          b.season - a.season ||
-          b.episode - a.episode ||
-          compareNamesRo(b.item.title, a.item.title)
-        );
+        return b.season - a.season || b.episode - a.episode || compareNamesRo(b.episodeTitle, a.episodeTitle);
       case 'name-asc':
-        return (
-          compareNamesRo(a.episodeTitle || a.item.title, b.episodeTitle || b.item.title) ||
-          a.season - b.season ||
-          a.episode - b.episode
-        );
+        return compareNamesRo(a.episodeTitle, b.episodeTitle);
       case 'name-desc':
-        return (
-          compareNamesRo(b.episodeTitle || b.item.title, a.episodeTitle || a.item.title) ||
-          a.season - b.season ||
-          a.episode - b.episode
-        );
+        return compareNamesRo(b.episodeTitle, a.episodeTitle);
+      case 'episode-asc':
       default:
-        return a.season - b.season || a.episode - b.episode;
+        return a.season - b.season || a.episode - b.episode || compareNamesRo(a.episodeTitle, b.episodeTitle);
     }
   });
-  return copy;
 }

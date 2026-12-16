@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   AudioLines,
@@ -7,15 +7,21 @@ import {
   Download,
   FileVideo,
   Languages,
+  Maximize2,
+  Minimize2,
   Minus,
   Pause,
   Play,
   Plus,
   RotateCcw,
+  RotateCw,
+  SkipForward,
   Square,
   Subtitles,
   Trash2,
   Upload,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import type {
@@ -36,6 +42,7 @@ import {
 interface PlayerViewProps {
   item: MediaItem | null;
   libraryItems?: MediaItem[];
+  nextEpisode?: { item: MediaItem; label: string } | null;
   onSelectItem?: (item: MediaItem) => void;
   converterStatus?: ConverterStatusResponse;
   convertError?: string | null;
@@ -53,6 +60,27 @@ interface PlayerViewProps {
 }
 
 type SubSize = 'sm' | 'md' | 'lg';
+
+type FullscreenDiv = HTMLDivElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+  mozRequestFullScreen?: () => Promise<void> | void;
+  msRequestFullscreen?: () => Promise<void> | void;
+};
+
+type FullscreenDoc = Document & {
+  webkitFullscreenElement?: Element | null;
+  mozFullScreenElement?: Element | null;
+  msFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+  mozCancelFullScreen?: () => Promise<void> | void;
+  msExitFullscreen?: () => Promise<void> | void;
+};
+
+type IosVideoElement = HTMLVideoElement & {
+  webkitEnterFullscreen?: () => void;
+  webkitExitFullscreen?: () => void;
+  webkitDisplayingFullscreen?: boolean;
+};
 
 function formatMsVtt(ms: number): string {
   const c = Math.max(0, Math.round(ms));
@@ -75,9 +103,21 @@ function buildLocalVttFromCues(cues: GeneratedSubtitleCue[], offsetSec: number):
   return `WEBVTT\n\n${body}`;
 }
 
+function getNativeFullscreenEl(): Element | null {
+  const doc = document as FullscreenDoc;
+  return (
+    document.fullscreenElement ||
+    doc.webkitFullscreenElement ||
+    doc.mozFullScreenElement ||
+    doc.msFullscreenElement ||
+    null
+  );
+}
+
 export function PlayerView({
   item,
   libraryItems,
+  nextEpisode,
   onSelectItem,
   converterStatus,
   convertError,
@@ -93,8 +133,19 @@ export function PlayerView({
   onOpenSubtitlesTab,
   onDeleteItem,
 }: PlayerViewProps) {
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const lastSavedSecRef = useRef<number>(0);
+  const osdTimerRef = useRef<number | null>(null);
+
+  // Universal fullscreen + Cinema OSD state
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [isTheaterFullscreen, setIsTheaterFullscreen] = useState(false);
+  const [iosNativeFs, setIosNativeFs] = useState(false);
+  const [showOsd, setShowOsd] = useState(true);
+  const [showSubDrawer, setShowSubDrawer] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [volume, setVolume] = useState(1);
 
   // Local browser preview state
   const [localVideoUrl, setLocalVideoUrl] = useState<string | null>(null);
@@ -102,12 +153,16 @@ export function PlayerView({
   const [localSubBase64, setLocalSubBase64] = useState<string | null>(null);
   const [localSubName, setLocalSubName] = useState<string>('');
   const [localSubBlobUrl, setLocalSubBlobUrl] = useState<string | null>(null);
+  const [localSubCues, setLocalSubCues] = useState<GeneratedSubtitleCue[]>([]);
   const [liveLocalActive, setLiveLocalActive] = useState(false);
   const [liveLocalBusy, setLiveLocalBusy] = useState(false);
   const [localAiCues, setLocalAiCues] = useState<GeneratedSubtitleCue[]>([]);
   const [localAiBlobUrl, setLocalAiBlobUrl] = useState<string | null>(null);
 
+  // NAS Subtitle cues & controls
   const [selectedSubId, setSelectedSubId] = useState<string>('none');
+  const [lastActiveSubId, setLastActiveSubId] = useState<string>('none');
+  const [nasCues, setNasCues] = useState<GeneratedSubtitleCue[]>([]);
   const [offsetSec, setOffsetSec] = useState<number>(0);
   const [subSize, setSubSize] = useState<SubSize>('md');
   const [uploadLang, setUploadLang] = useState<'ro' | 'en'>('ro');
@@ -122,6 +177,66 @@ export function PlayerView({
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
   const [durationSec, setDurationSec] = useState(0);
 
+  const isAnyFullscreen = isNativeFullscreen || isTheaterFullscreen;
+
+  const pokeOsd = useCallback(() => {
+    setShowOsd(true);
+    if (osdTimerRef.current) {
+      window.clearTimeout(osdTimerRef.current);
+      osdTimerRef.current = null;
+    }
+    osdTimerRef.current = window.setTimeout(() => {
+      const el = videoRef.current;
+      if (el && !el.paused && !showSubDrawer) {
+        setShowOsd(false);
+      }
+    }, 4000);
+  }, [showSubDrawer]);
+
+  useEffect(() => {
+    if (!isPlaying || showSubDrawer) {
+      setShowOsd(true);
+      if (osdTimerRef.current) {
+        window.clearTimeout(osdTimerRef.current);
+        osdTimerRef.current = null;
+      }
+    } else {
+      pokeOsd();
+    }
+    return () => {
+      if (osdTimerRef.current) {
+        window.clearTimeout(osdTimerRef.current);
+      }
+    };
+  }, [isPlaying, showSubDrawer, pokeOsd]);
+
+  // Lock body scroll during CSS Theater Fullscreen
+  useEffect(() => {
+    if (!isTheaterFullscreen) return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prev;
+    };
+  }, [isTheaterFullscreen]);
+
+  // Listen to native Fullscreen API changes across desktop, Android, and Smart TVs
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsNativeFullscreen(Boolean(getNativeFullscreenEl()));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    document.addEventListener('mozfullscreenchange', onFsChange);
+    document.addEventListener('MSFullscreenChange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+      document.removeEventListener('mozfullscreenchange', onFsChange);
+      document.removeEventListener('MSFullscreenChange', onFsChange);
+    };
+  }, []);
+
   // Pick best default subtitle when switching NAS movie
   useEffect(() => {
     setOffsetSec(0);
@@ -130,17 +245,22 @@ export function PlayerView({
     setIsPlaying(false);
     setCurrentTimeSec(0);
     setDurationSec(0);
+    setNasCues([]);
+    setShowSubDrawer(false);
     lastSavedSecRef.current = 0;
 
     if (!item) {
       setSelectedSubId('none');
+      setLastActiveSubId('none');
       setResumePromptSec(null);
       return;
     }
 
     const roTrack = item.subtitles.find((s) => s.lang === 'ro');
     const firstTrack = roTrack || item.subtitles[0];
-    setSelectedSubId(firstTrack ? firstTrack.id : 'none');
+    const nextId = firstTrack ? firstTrack.id : 'none';
+    setSelectedSubId(nextId);
+    setLastActiveSubId(nextId);
 
     const saved = getSavedProgress(item.id);
     if (saved && saved.time > 10 && saved.duration > 0 && saved.time / saved.duration < 0.96) {
@@ -149,6 +269,13 @@ export function PlayerView({
       setResumePromptSec(null);
     }
   }, [item]);
+
+  // Remember last non-'none' track so user can quickly toggle ON/OFF
+  useEffect(() => {
+    if (selectedSubId !== 'none') {
+      setLastActiveSubId(selectedSubId);
+    }
+  }, [selectedSubId]);
 
   // Clean up object URLs
   useEffect(() => {
@@ -287,10 +414,11 @@ export function PlayerView({
     };
   }, [liveLocalActive, item, localVideoUrl, autoLang]);
 
-  // Convert local .srt -> WebVTT blob whenever localSubBase64 or offsetSec changes
+  // Convert local .srt -> WebVTT + JSON cues whenever localSubBase64 changes
   useEffect(() => {
     if (!localSubBase64) {
       setLocalSubBlobUrl(null);
+      setLocalSubCues([]);
       return;
     }
     let cancelled = false;
@@ -299,10 +427,13 @@ export function PlayerView({
         const res = await apiFetch('/api/subtitle/convert-preview', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ contentBase64: localSubBase64, offsetSeconds: offsetSec }),
+          body: JSON.stringify({ contentBase64: localSubBase64, offsetSeconds: 0 }),
         });
         const json = await res.json();
         if (!res.ok || cancelled) return;
+        if (Array.isArray(json.cues)) {
+          setLocalSubCues(json.cues);
+        }
         const blob = new Blob([json.vtt], { type: 'text/vtt;charset=utf-8' });
         const nextUrl = URL.createObjectURL(blob);
         setLocalSubBlobUrl((prev) => {
@@ -316,7 +447,7 @@ export function PlayerView({
     return () => {
       cancelled = true;
     };
-  }, [localSubBase64, offsetSec]);
+  }, [localSubBase64]);
 
   const activeSubGenForItem =
     item && subtitleGenStatus?.activeJob?.videoId === item.id ? subtitleGenStatus.activeJob : null;
@@ -336,15 +467,41 @@ export function PlayerView({
     }
   }, [item, activeSubGenForItem, selectedSubId]);
 
-  const videoSrc = useMemo(() => {
-    if (item) return withMediaToken(`/api/stream?id=${encodeURIComponent(item.id)}`) || null;
-    return localVideoUrl;
-  }, [item, localVideoUrl]);
-
   const liveSubRevision =
     activeSubGenForItem && activeSubGenForItem.outputSubId === selectedSubId
       ? activeSubGenForItem.cuesCount
       : 0;
+
+  // Fetch parsed cues from NAS for rock-solid in-stage HTML subtitle rendering (works on all TVs & Fullscreen)
+  useEffect(() => {
+    if (!item || selectedSubId === 'none') {
+      setNasCues([]);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await apiFetch(
+          `/api/subtitle/cues?id=${encodeURIComponent(selectedSubId)}&v=${liveSubRevision}`,
+        );
+        if (!res.ok || cancelled) return;
+        const json = (await res.json()) as { cues?: GeneratedSubtitleCue[] };
+        if (!cancelled && Array.isArray(json.cues)) {
+          setNasCues(json.cues);
+        }
+      } catch {
+        // Fallback still exists via <track>
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [item, selectedSubId, liveSubRevision]);
+
+  const videoSrc = useMemo(() => {
+    if (item) return withMediaToken(`/api/stream?id=${encodeURIComponent(item.id)}`) || null;
+    return localVideoUrl;
+  }, [item, localVideoUrl]);
 
   const trackSrc = useMemo(() => {
     if (item) {
@@ -357,6 +514,53 @@ export function PlayerView({
     }
     return localSubBlobUrl || localAiBlobUrl;
   }, [item, selectedSubId, offsetSec, liveSubRevision, localSubBlobUrl, localAiBlobUrl]);
+
+  // Force native HTML5 TextTrack showing when track changes (critical for iOS native player fullscreen)
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el || !el.textTracks) return;
+    const applyShowing = () => {
+      for (let i = 0; i < el.textTracks.length; i++) {
+        el.textTracks[i].mode = trackSrc ? 'showing' : 'disabled';
+      }
+    };
+    applyShowing();
+    const timer = window.setTimeout(applyShowing, 250);
+    return () => window.clearTimeout(timer);
+  }, [trackSrc, iosNativeFs]);
+
+  // Listen to iOS webkitbeginfullscreen / webkitendfullscreen on <video>
+  useEffect(() => {
+    const el = videoRef.current as IosVideoElement | null;
+    if (!el) return;
+    const onBegin = () => setIosNativeFs(true);
+    const onEnd = () => setIosNativeFs(false);
+    el.addEventListener('webkitbeginfullscreen', onBegin);
+    el.addEventListener('webkitendfullscreen', onEnd);
+    return () => {
+      el.removeEventListener('webkitbeginfullscreen', onBegin);
+      el.removeEventListener('webkitendfullscreen', onEnd);
+    };
+  }, [videoSrc]);
+
+  const activeCuesSource = useMemo(() => {
+    if (item) return selectedSubId === 'none' ? [] : nasCues;
+    return localSubCues.length > 0 ? localSubCues : localAiCues;
+  }, [item, selectedSubId, nasCues, localSubCues, localAiCues]);
+
+  const useCustomCueOverlay = activeCuesSource.length > 0 && !iosNativeFs;
+
+  const activeSubtitleLines = useMemo(() => {
+    if (!useCustomCueOverlay) return [];
+    const adjustedTime = currentTimeSec - offsetSec;
+    const hits: string[] = [];
+    for (const cue of activeCuesSource) {
+      if (adjustedTime >= cue.startSec && adjustedTime <= cue.endSec) {
+        hits.push(cue.text);
+      }
+    }
+    return hits.slice(0, 2);
+  }, [useCustomCueOverlay, activeCuesSource, currentTimeSec, offsetSec]);
 
   const directStreamUrl = useMemo(() => {
     if (!item || typeof window === 'undefined') return '';
@@ -378,15 +582,45 @@ export function PlayerView({
     }
   };
 
-  const handleTogglePlayPause = () => {
+  const handleTogglePlayPause = useCallback(() => {
     const el = videoRef.current;
     if (!el) return;
+    pokeOsd();
     if (el.paused || el.ended) {
       void el.play().catch(() => {});
     } else {
       el.pause();
     }
+  }, [pokeOsd]);
+
+  const handleSeekBy = useCallback(
+    (deltaSec: number) => {
+      const el = videoRef.current;
+      if (!el) return;
+      pokeOsd();
+      const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 999999;
+      el.currentTime = Math.max(0, Math.min(maxDur, el.currentTime + deltaSec));
+      setCurrentTimeSec(el.currentTime);
+    },
+    [pokeOsd],
+  );
+
+  const handleSeekTo = (sec: number) => {
+    const el = videoRef.current;
+    if (!el) return;
+    pokeOsd();
+    el.currentTime = sec;
+    setCurrentTimeSec(sec);
   };
+
+  const handleToggleMute = useCallback(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    const nextMuted = !el.muted;
+    el.muted = nextMuted;
+    setIsMuted(nextMuted);
+    pokeOsd();
+  }, [pokeOsd]);
 
   const handleStopPlayback = () => {
     const el = videoRef.current;
@@ -416,6 +650,131 @@ export function PlayerView({
     setResumePromptSec(null);
     void el.play().catch(() => {});
   };
+
+  // Universal Fullscreen (Native API + iOS Safari fallback + Smart TV CSS Theater Fullscreen fallback)
+  const handleToggleFullscreen = useCallback(async () => {
+    pokeOsd();
+    const doc = document as FullscreenDoc;
+    const stageEl = stageRef.current as FullscreenDiv | null;
+    const vidEl = videoRef.current as IosVideoElement | null;
+
+    if (isTheaterFullscreen || getNativeFullscreenEl()) {
+      setIsTheaterFullscreen(false);
+      if (getNativeFullscreenEl()) {
+        try {
+          if (document.exitFullscreen) await document.exitFullscreen();
+          else if (doc.webkitExitFullscreen) await doc.webkitExitFullscreen();
+          else if (doc.mozCancelFullScreen) await doc.mozCancelFullScreen();
+          else if (doc.msExitFullscreen) await doc.msExitFullscreen();
+        } catch {
+          // ignore exit failure
+        }
+      }
+      return;
+    }
+
+    if (stageEl) {
+      const reqFn =
+        stageEl.requestFullscreen ||
+        stageEl.webkitRequestFullscreen ||
+        stageEl.mozRequestFullScreen ||
+        stageEl.msRequestFullscreen;
+
+      if (typeof reqFn === 'function') {
+        try {
+          await reqFn.call(stageEl);
+          // Double check on TVs where Promise resolves without actually entering OS fullscreen
+          window.setTimeout(() => {
+            if (!getNativeFullscreenEl()) {
+              setIsTheaterFullscreen(true);
+            }
+          }, 180);
+          return;
+        } catch {
+          // Fallback to theater / iOS below
+        }
+      }
+    }
+
+    // iOS Safari fallback when div.requestFullscreen is absent
+    const isIos =
+      typeof navigator !== 'undefined' &&
+      (/iPad|iPhone|iPod/i.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
+    if (isIos && vidEl && typeof vidEl.webkitEnterFullscreen === 'function') {
+      try {
+        if (vidEl.textTracks) {
+          for (let i = 0; i < vidEl.textTracks.length; i++) {
+            vidEl.textTracks[i].mode = trackSrc ? 'showing' : 'disabled';
+          }
+        }
+        vidEl.webkitEnterFullscreen();
+        return;
+      } catch {
+        // Fallback to theater mode
+      }
+    }
+
+    // Universal TV & WebView theater fullscreen (always works on Tizen, WebOS, Android TV, etc.)
+    setIsTheaterFullscreen(true);
+  }, [isTheaterFullscreen, pokeOsd, trackSrc]);
+
+  // TV Remote / Keyboard navigation inside Player
+  useEffect(() => {
+    if (!videoSrc) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.key === 'Escape') {
+        if (showSubDrawer) {
+          setShowSubDrawer(false);
+          e.preventDefault();
+          return;
+        }
+        if (isTheaterFullscreen) {
+          setIsTheaterFullscreen(false);
+          e.preventDefault();
+          return;
+        }
+      }
+
+      if (isAnyFullscreen) {
+        if (e.key === ' ' || e.key === 'MediaPlayPause') {
+          e.preventDefault();
+          handleTogglePlayPause();
+        } else if (e.key === 'ArrowLeft' || e.key === 'MediaRewind') {
+          e.preventDefault();
+          handleSeekBy(-10);
+        } else if (e.key === 'ArrowRight' || e.key === 'MediaFastForward') {
+          e.preventDefault();
+          handleSeekBy(10);
+        } else if (e.key.toLowerCase() === 'f') {
+          e.preventDefault();
+          void handleToggleFullscreen();
+        } else if (e.key.toLowerCase() === 'c' || e.key.toLowerCase() === 's') {
+          e.preventDefault();
+          setShowSubDrawer((v) => !v);
+          pokeOsd();
+        } else if (e.key.toLowerCase() === 'm') {
+          e.preventDefault();
+          handleToggleMute();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    videoSrc,
+    isAnyFullscreen,
+    isTheaterFullscreen,
+    showSubDrawer,
+    handleTogglePlayPause,
+    handleSeekBy,
+    handleToggleFullscreen,
+    handleToggleMute,
+    pokeOsd,
+  ]);
 
   const handleLocalVideoSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -462,7 +821,11 @@ export function PlayerView({
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Eroare la salvarea subtitrării');
-      setStatusMsg(`Subtitrarea „${json.filename}” a fost salvată lângă film.`);
+      setStatusMsg(
+        json.embeddedQueued
+          ? `Subtitrarea „${json.filename}” a fost salvată lângă film și se integrează automat în video.`
+          : `Subtitrarea „${json.filename}” a fost salvată lângă film.`,
+      );
       if (json.id) setSelectedSubId(json.id);
       onRefreshLibrary();
     } catch (err) {
@@ -490,10 +853,11 @@ export function PlayerView({
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Nu am găsit subtitrare online');
+      const embedNote = json.embeddedQueued ? ' și salvată automat în film' : ' lângă film';
       setStatusMsg(
         json.translated
-          ? `Subtitrare descărcată (${json.provider || 'online'}) și tradusă automat în română.`
-          : `Subtitrarea a fost descărcată (${json.provider || 'online'}) lângă film.`,
+          ? `Subtitrare descărcată (${json.provider || 'online'}), tradusă în română${embedNote}.`
+          : `Subtitrarea a fost descărcată (${json.provider || 'online'})${embedNote}.`,
       );
       if (Array.isArray(json.subtitles) && json.subtitles.length > 0) {
         const match = json.subtitles.find((s: { lang: string }) => s.lang === autoLang) || json.subtitles[0];
@@ -529,7 +893,11 @@ export function PlayerView({
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Traducerea a eșuat');
-      setStatusMsg(`Subtitrare tradusă și salvată în română: ${json.filename}`);
+      setStatusMsg(
+        json.embeddedQueued
+          ? `Subtitrare tradusă în română (${json.filename}) și salvată automat în film.`
+          : `Subtitrare tradusă și salvată în română: ${json.filename}`,
+      );
       if (json.id) setSelectedSubId(json.id);
       onRefreshLibrary();
     } catch (err) {
@@ -546,8 +914,33 @@ export function PlayerView({
     setTimeout(() => setCopiedUrl(false), 2000);
   };
 
+  const handleQuickToggleSubtitles = () => {
+    pokeOsd();
+    if (!item) return;
+    if (selectedSubId !== 'none') {
+      setSelectedSubId('none');
+    } else if (lastActiveSubId !== 'none' && item.subtitles.some((s) => s.id === lastActiveSubId)) {
+      setSelectedSubId(lastActiveSubId);
+    } else if (item.subtitles.length > 0) {
+      const ro = item.subtitles.find((s) => s.lang === 'ro') || item.subtitles[0];
+      setSelectedSubId(ro.id);
+    } else {
+      setShowSubDrawer(true);
+    }
+  };
+
   const sizeClass =
     subSize === 'sm' ? 'sub-size-sm' : subSize === 'lg' ? 'sub-size-lg' : 'sub-size-md';
+
+  const overlayFontClass =
+    subSize === 'sm'
+      ? 'text-sm sm:text-base md:text-lg'
+      : subSize === 'lg'
+        ? 'text-lg sm:text-2xl md:text-3xl'
+        : 'text-base sm:text-xl md:text-2xl';
+
+  const progressPct =
+    durationSec > 0 ? Math.min(100, Math.max(0, (currentTimeSec / durationSec) * 100)) : 0;
 
   return (
     <div className="space-y-5 sm:space-y-6">
@@ -557,7 +950,7 @@ export function PlayerView({
           <button
             type="button"
             onClick={onBackToLibrary}
-            className="inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap shrink-0"
+            className="inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#131722] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap shrink-0"
           >
             <ArrowLeft className="h-4 w-4" />
             Înapoi
@@ -578,36 +971,46 @@ export function PlayerView({
           {videoSrc && (
             <button
               type="button"
-              onClick={handleStopPlayback}
-              className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-red-500/35 bg-[#121824] px-3.5 py-2 text-xs font-medium text-red-200 hover:bg-red-500/15 whitespace-nowrap"
+              onClick={() => void handleToggleFullscreen()}
+              className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-red-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-500 whitespace-nowrap"
             >
-              <Square className="h-3.5 w-3.5 fill-current text-red-400" />
-              Stop
+              <Maximize2 className="h-3.5 w-3.5" />
+              Ecran complet
+            </button>
+          )}
+          {nextEpisode && onSelectItem && (
+            <button
+              type="button"
+              onClick={() => onSelectItem(nextEpisode.item)}
+              className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/15 bg-[#131722] px-3.5 py-2 text-xs font-medium text-slate-100 hover:bg-white/10 whitespace-nowrap"
+            >
+              <SkipForward className="h-3.5 w-3.5 text-red-400" />
+              {nextEpisode.label}
             </button>
           )}
           {item && (
             <button
               type="button"
               onClick={handleCopyStreamUrl}
-              className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap"
+              className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#131722] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap"
             >
-              {copiedUrl ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5 text-amber-400" />}
+              {copiedUrl ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5 text-slate-400" />}
               {copiedUrl ? 'Link copiat' : 'Link VLC / TV'}
             </button>
           )}
           <button
             type="button"
             onClick={onOpenSubtitlesTab}
-            className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap"
+            className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#131722] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap"
           >
-            <Subtitles className="h-3.5 w-3.5 text-amber-400" />
+            <Subtitles className="h-3.5 w-3.5 text-red-400" />
             Subtitrări
           </button>
           {item && onDeleteItem && (
             <button
               type="button"
               onClick={() => onDeleteItem(item)}
-              className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-red-500/30 bg-[#121824] px-3.5 py-2 text-xs font-medium text-red-300 hover:bg-red-500/15 whitespace-nowrap"
+              className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-red-500/30 bg-[#131722] px-3.5 py-2 text-xs font-medium text-red-300 hover:bg-red-500/15 whitespace-nowrap"
             >
               <Trash2 className="h-3.5 w-3.5" />
               Șterge
@@ -627,7 +1030,7 @@ export function PlayerView({
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="space-y-1.5">
                 <p>
-                  Fișierul este <strong className="font-semibold">{item.ext}</strong> — telefoanele și browserele nu redau întotdeauna codec-uri Xvid/AC3/DTS direct. Îl poți converti în <strong className="text-slate-100">MP4 (H.264 + AAC)</strong> ca să meargă pe toate dispozitivele sau îl poți deschide în VLC.
+                  Fișierul este <strong className="font-semibold">{item.ext}</strong> — telefoanele și televizoarele nu redau întotdeauna codec-uri Xvid/AC3/DTS direct. Îl poți converti în <strong className="text-slate-100">MP4 (H.264 + AAC)</strong> ca să meargă pe orice dispozitiv.
                 </p>
                 {!ffmpegReady && (
                   <p className="text-xs text-amber-100/80">
@@ -640,7 +1043,7 @@ export function PlayerView({
                       type="checkbox"
                       checked={deleteOrigConvert}
                       onChange={(e) => setDeleteOrigConvert(e.target.checked)}
-                      className="h-4 w-4 rounded border-white/20 bg-[#0b0f17] accent-amber-500 shrink-0"
+                      className="h-4 w-4 rounded border-white/20 bg-[#090b10] accent-red-600 shrink-0"
                     />
                     <span>Șterge fișierul {item.ext} original după conversie</span>
                   </label>
@@ -652,7 +1055,7 @@ export function PlayerView({
                     <button
                       type="button"
                       onClick={() => onCancelConvert?.(activeForItem.id)}
-                      className="inline-flex min-h-[44px] sm:min-h-[38px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-2 font-semibold text-slate-950 hover:bg-amber-400 whitespace-nowrap"
+                      className="inline-flex min-h-[44px] sm:min-h-[38px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-red-600 px-3.5 py-2 font-semibold text-white hover:bg-red-500 whitespace-nowrap"
                     >
                       Se convertește {activeForItem.progress}% · Oprește
                     </button>
@@ -661,7 +1064,7 @@ export function PlayerView({
                       type="button"
                       disabled={queuedForItem}
                       onClick={() => onConvertVideo(item.id, deleteOrigConvert)}
-                      className="inline-flex min-h-[44px] sm:min-h-[38px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-2 font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60 whitespace-nowrap"
+                      className="inline-flex min-h-[44px] sm:min-h-[38px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-red-600 px-3.5 py-2 font-semibold text-white hover:bg-red-500 disabled:opacity-60 whitespace-nowrap"
                     >
                       <FileVideo className="h-4 w-4" />
                       {queuedForItem ? 'În coadă pentru MP4...' : 'Convertește în MP4'}
@@ -671,7 +1074,7 @@ export function PlayerView({
                 <button
                   type="button"
                   onClick={handleCopyStreamUrl}
-                  className="min-h-[44px] sm:min-h-[38px] flex-1 sm:flex-none rounded-xl sm:rounded-lg border border-amber-400/30 bg-[#0b0f17] px-3.5 py-2 font-medium text-amber-300 hover:bg-amber-500/20 whitespace-nowrap"
+                  className="min-h-[44px] sm:min-h-[38px] flex-1 sm:flex-none rounded-xl sm:rounded-lg border border-white/15 bg-[#090b10] px-3.5 py-2 font-medium text-slate-200 hover:bg-white/10 whitespace-nowrap"
                 >
                   {copiedUrl ? 'Copiat pentru VLC' : 'Copiază URL VLC'}
                 </button>
@@ -682,7 +1085,7 @@ export function PlayerView({
               <div className="space-y-1">
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/40">
                   <div
-                    className="h-full bg-amber-400 transition-all"
+                    className="h-full bg-red-500 transition-all"
                     style={{ width: `${Math.max(4, activeForItem.progress)}%` }}
                   />
                 </div>
@@ -712,78 +1115,416 @@ export function PlayerView({
         );
       })()}
 
-      {/* Main video stage: edge-to-edge on mobile */}
+      {/* Universal Cinema Video Stage (supports Native Fullscreen, iOS Safari, & TV CSS Theater Fullscreen) */}
       <div className={`-mx-4 sm:mx-0 overflow-hidden border-y sm:border border-white/10 bg-black sm:rounded-xl ${sizeClass}`}>
         {videoSrc ? (
-          <div className="relative">
-            <video
-              ref={videoRef}
-              key={videoSrc || 'empty'}
-              src={videoSrc}
-              controls
-              playsInline
-              crossOrigin="anonymous"
-              onPlay={() => setIsPlaying(true)}
-              onPause={() => setIsPlaying(false)}
-              onEnded={() => setIsPlaying(false)}
-              onLoadedMetadata={() => {
-                const el = videoRef.current;
-                if (el && Number.isFinite(el.duration)) setDurationSec(el.duration);
+          <div>
+            <div
+              ref={stageRef}
+              onMouseMove={pokeOsd}
+              onTouchStart={pokeOsd}
+              onClick={(e) => {
+                if ((e.target as HTMLElement).closest('[data-osd-panel="true"]')) return;
+                if (showSubDrawer) {
+                  setShowSubDrawer(false);
+                  return;
+                }
+                pokeOsd();
               }}
-              onTimeUpdate={handleTimeUpdate}
-              className="aspect-video w-full max-h-[42vh] sm:max-h-[56vh] bg-black object-contain"
+              onDoubleClick={(e) => {
+                if ((e.target as HTMLElement).closest('[data-osd-panel="true"]')) return;
+                void handleToggleFullscreen();
+              }}
+              className={
+                isTheaterFullscreen
+                  ? 'fixed inset-0 z-[100] flex h-[100dvh] w-screen flex-col items-center justify-center bg-black select-none'
+                  : isNativeFullscreen
+                    ? 'relative flex h-screen w-screen flex-col items-center justify-center bg-black select-none'
+                    : 'relative flex w-full items-center justify-center bg-black select-none aspect-video max-h-[58vh] sm:max-h-[68vh]'
+              }
             >
-              {trackSrc && (
-                <track
-                  key={trackSrc}
-                  kind="subtitles"
-                  src={trackSrc}
-                  srcLang="ro"
-                  label={item ? 'Subtitrare activă' : localSubName || 'Subtitrare live'}
-                  default
-                />
-              )}
-            </video>
+              <video
+                ref={videoRef}
+                key={videoSrc || 'empty'}
+                src={videoSrc}
+                playsInline
+                autoPlay
+                onPlay={() => setIsPlaying(true)}
+                onPause={() => setIsPlaying(false)}
+                onEnded={() => setIsPlaying(false)}
+                onLoadedMetadata={() => {
+                  const el = videoRef.current;
+                  if (el) {
+                    if (Number.isFinite(el.duration)) setDurationSec(el.duration);
+                    if (el.textTracks) {
+                      for (let i = 0; i < el.textTracks.length; i++) {
+                        el.textTracks[i].mode = trackSrc ? 'showing' : 'disabled';
+                      }
+                    }
+                  }
+                }}
+                onTimeUpdate={handleTimeUpdate}
+                onClick={() => handleTogglePlayPause()}
+                className={`h-full w-full bg-black object-contain ${
+                  useCustomCueOverlay ? 'cinenas-hide-native-cue' : ''
+                }`}
+              >
+                {trackSrc && (
+                  <track
+                    key={trackSrc}
+                    kind="subtitles"
+                    src={trackSrc}
+                    srcLang="ro"
+                    label={item ? 'Subtitrare activă' : localSubName || 'Subtitrare live'}
+                    default
+                  />
+                )}
+              </video>
 
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 bg-[#121824] px-4 py-2.5">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleTogglePlayPause}
-                  className="inline-flex min-h-[44px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+              {/* Synchronized Cinema HTML Subtitle Overlay (reliable across Smart TVs, Fullscreen, Phones, Desktops) */}
+              {activeSubtitleLines.length > 0 && (
+                <div
+                  className={`pointer-events-none absolute inset-x-4 sm:inset-x-10 z-20 flex flex-col items-center text-center transition-all duration-200 ${
+                    showOsd ? 'bottom-24 sm:bottom-24' : 'bottom-6 sm:bottom-10'
+                  }`}
                 >
-                  {isPlaying ? (
-                    <>
-                      <Pause className="h-3.5 w-3.5 fill-current" />
-                      Pauză
-                    </>
-                  ) : (
-                    <>
-                      <Play className="h-3.5 w-3.5 fill-current" />
-                      Redă
-                    </>
+                  <div className="max-w-4xl rounded-lg bg-black/80 px-3.5 py-1.5 backdrop-blur-sm shadow-[0_4px_24px_rgba(0,0,0,0.85)]">
+                    {activeSubtitleLines.map((line, i) => (
+                      <p
+                        key={i}
+                        className={`whitespace-pre-line font-semibold leading-snug text-white drop-shadow-[0_2px_4px_rgba(0,0,0,0.95)] ${overlayFontClass}`}
+                      >
+                        {line}
+                      </p>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Top Overlay Bar inside Player Stage */}
+              <div
+                data-osd-panel="true"
+                className={`absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-3 bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 py-3.5 transition-opacity duration-200 ${
+                  showOsd || !isPlaying ? 'opacity-100' : 'pointer-events-none opacity-0'
+                }`}
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  {isAnyFullscreen && (
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleFullscreen()}
+                      className="inline-flex h-10 w-10 items-center justify-center rounded-full bg-black/55 text-white hover:bg-white/20 shrink-0"
+                      aria-label="Ieși din ecran complet"
+                    >
+                      <ArrowLeft className="h-5 w-5" />
+                    </button>
                   )}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleStopPlayback}
-                  className="inline-flex min-h-[44px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10 hover:text-white"
-                >
-                  <Square className="h-3.5 w-3.5 fill-current text-red-400" />
-                  Stop
-                </button>
+                  <div className="min-w-0">
+                    <div className="truncate font-display text-sm sm:text-base font-semibold text-white drop-shadow">
+                      {item ? item.title : localVideoName || 'Redare video'}
+                    </div>
+                    {selectedSubtitleObj && (
+                      <div className="truncate text-[11px] text-slate-300">
+                        Subtitrare: {selectedSubtitleObj.filename}
+                        {offsetSec !== 0 ? ` (${offsetSec > 0 ? '+' : ''}${offsetSec.toFixed(1)}s)` : ''}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {nextEpisode && onSelectItem && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectItem(nextEpisode.item)}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-white/15 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur hover:bg-red-600 whitespace-nowrap shrink-0"
+                  >
+                    <SkipForward className="h-3.5 w-3.5" />
+                    Următorul: {nextEpisode.label}
+                  </button>
+                )}
               </div>
-              <span className="font-mono-tabular text-xs text-slate-400">
-                {formatDuration(currentTimeSec)}
-                {durationSec > 0 ? ` / ${formatDuration(durationSec)}` : ''}
-              </span>
+
+              {/* In-Player Subtitle Popover Drawer (accessible directly inside Fullscreen on TV & Mobile) */}
+              {showSubDrawer && (
+                <div
+                  data-osd-panel="true"
+                  className="absolute bottom-20 right-3 left-3 sm:left-auto sm:right-5 z-40 sm:w-[390px] max-h-[68vh] overflow-y-auto rounded-2xl border border-white/15 bg-[#11141d]/95 p-4 text-left shadow-2xl backdrop-blur-md space-y-3.5"
+                >
+                  <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
+                    <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                      <Subtitles className="h-4 w-4 text-red-500" />
+                      Subtitrare & Sincronizare
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowSubDrawer(false)}
+                      aria-label="Închide panoul subtitrări"
+                      className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-white"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  {item ? (
+                    <div className="space-y-3">
+                      <div>
+                        <label className="mb-1 block text-[11px] font-medium text-slate-400">
+                          Pistă subtitrare
+                        </label>
+                        <select
+                          value={selectedSubId}
+                          onChange={(e) => setSelectedSubId(e.target.value)}
+                          className="min-h-[42px] w-full rounded-xl border border-white/15 bg-[#090b10] px-3 py-2 text-sm text-white focus:border-red-500 focus:outline-none"
+                        >
+                          <option value="none">Fără subtitrare (Oprit)</option>
+                          {item.subtitles.map((sub) => (
+                            <option key={sub.id} value={sub.id}>
+                              {sub.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#090b10] px-3 py-2">
+                        <div>
+                          <div className="text-[11px] text-slate-400">Sincronizare</div>
+                          <div className="font-mono-tabular text-xs font-semibold text-white">
+                            {offsetSec > 0 ? `+${offsetSec.toFixed(1)}s` : `${offsetSec.toFixed(1)}s`}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setOffsetSec((v) => Math.round((v - 0.5) * 10) / 10)}
+                            className="min-h-[36px] rounded-lg border border-white/15 bg-[#171c29] px-2.5 text-xs font-semibold text-white hover:bg-white/15"
+                          >
+                            -0.5s
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setOffsetSec((v) => Math.round((v + 0.5) * 10) / 10)}
+                            className="min-h-[36px] rounded-lg border border-white/15 bg-[#171c29] px-2.5 text-xs font-semibold text-white hover:bg-white/15"
+                          >
+                            +0.5s
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setOffsetSec(0)}
+                            className="min-h-[36px] rounded-lg border border-white/10 px-2 text-xs text-slate-300 hover:bg-white/10"
+                          >
+                            0s
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-white/10 bg-[#090b10] p-1">
+                        {(['sm', 'md', 'lg'] as const).map((sz) => (
+                          <button
+                            key={sz}
+                            type="button"
+                            onClick={() => setSubSize(sz)}
+                            className={`min-h-[34px] rounded-lg text-xs font-semibold transition-colors ${
+                              subSize === sz ? 'bg-red-600 text-white' : 'text-slate-300 hover:bg-white/10'
+                            }`}
+                          >
+                            {sz === 'sm' ? 'Mic' : sz === 'md' ? 'Normal' : 'Mare'}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="flex flex-col gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleAutoSubliminal()}
+                          className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl bg-red-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50"
+                        >
+                          <Download className="h-4 w-4" />
+                          {busyAction === 'auto'
+                            ? 'Se descarcă și salvează...'
+                            : 'Descarcă automat RO (salvează în film)'}
+                        </button>
+
+                        {selectedSubtitleObj && selectedSubtitleObj.lang !== 'ro' && (
+                          <button
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={() => void handleTranslateActiveSubtitle()}
+                            className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-[#171c29] px-3 py-2 text-xs font-medium text-white hover:bg-white/10 disabled:opacity-50"
+                          >
+                            <Languages className="h-4 w-4 text-red-400" />
+                            {busyAction === 'translate'
+                              ? 'Se traduce în română...'
+                              : 'Tradu în Română și salvează în film'}
+                          </button>
+                        )}
+                      </div>
+
+                      {statusMsg && <p className="text-xs font-medium text-emerald-400">{statusMsg}</p>}
+                      {errorMsg && <p className="text-xs font-medium text-red-400">{errorMsg}</p>}
+                    </div>
+                  ) : (
+                    <div className="space-y-2 text-xs text-slate-300">
+                      <p>Deschide un .srt/.vtt local sau activează generarea live din audio.</p>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Bottom Cinema OSD Control Bar */}
+              <div
+                data-osd-panel="true"
+                className={`absolute inset-x-0 bottom-0 z-30 space-y-2 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-3 sm:px-5 pt-8 pb-3 transition-opacity duration-200 ${
+                  showOsd || !isPlaying || showSubDrawer ? 'opacity-100' : 'pointer-events-none opacity-0'
+                }`}
+              >
+                {/* Seek bar */}
+                <div className="flex items-center gap-2.5">
+                  <span className="font-mono-tabular text-[11px] font-medium text-slate-200 min-w-[44px]">
+                    {formatDuration(currentTimeSec)}
+                  </span>
+                  <div className="relative flex-1 flex items-center h-6">
+                    <input
+                      type="range"
+                      min={0}
+                      max={durationSec > 0 ? durationSec : 100}
+                      step={0.5}
+                      value={Math.min(currentTimeSec, durationSec > 0 ? durationSec : 100)}
+                      onChange={(e) => handleSeekTo(Number(e.target.value))}
+                      aria-label="Derulează"
+                      className="w-full h-1.5 cursor-pointer appearance-none rounded-full bg-white/25 accent-red-600"
+                      style={{
+                        background: `linear-gradient(to right, #dc2626 0%, #dc2626 ${progressPct}%, rgba(255,255,255,0.25) ${progressPct}%, rgba(255,255,255,0.25) 100%)`,
+                      }}
+                    />
+                  </div>
+                  <span className="font-mono-tabular text-[11px] text-slate-300 min-w-[44px] text-right">
+                    {durationSec > 0 ? formatDuration(durationSec) : '--:--'}
+                  </span>
+                </div>
+
+                {/* Primary OSD buttons */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 sm:gap-2">
+                    <button
+                      type="button"
+                      onClick={handleTogglePlayPause}
+                      aria-label={isPlaying ? 'Pauză' : 'Redă'}
+                      className="inline-flex h-10 min-w-[44px] items-center justify-center gap-1.5 rounded-lg bg-red-600 px-3 text-xs font-semibold text-white hover:bg-red-500"
+                    >
+                      {isPlaying ? <Pause className="h-4 w-4 fill-current" /> : <Play className="h-4 w-4 fill-current" />}
+                      <span className="hidden sm:inline">{isPlaying ? 'Pauză' : 'Redă'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSeekBy(-10)}
+                      aria-label="Înapoi 10 secunde"
+                      className="inline-flex h-10 min-w-[42px] items-center justify-center gap-1 rounded-lg bg-white/10 px-2.5 text-xs font-medium text-white hover:bg-white/20"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>10s</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSeekBy(10)}
+                      aria-label="Înainte 10 secunde"
+                      className="inline-flex h-10 min-w-[42px] items-center justify-center gap-1 rounded-lg bg-white/10 px-2.5 text-xs font-medium text-white hover:bg-white/20"
+                    >
+                      <RotateCw className="h-3.5 w-3.5" />
+                      <span>10s</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleStopPlayback}
+                      aria-label="Stop"
+                      className="hidden sm:inline-flex h-10 w-10 items-center justify-center rounded-lg bg-white/10 text-slate-200 hover:bg-white/20"
+                    >
+                      <Square className="h-3.5 w-3.5 fill-current text-red-400" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleToggleMute}
+                      aria-label={isMuted ? 'Pornește sunetul' : 'Mut'}
+                      className="inline-flex h-10 w-10 items-center justify-center rounded-lg bg-white/10 text-white hover:bg-white/20"
+                    >
+                      {isMuted || volume === 0 ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+                    </button>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={isMuted ? 0 : volume}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setVolume(v);
+                        setIsMuted(v === 0);
+                        if (videoRef.current) {
+                          videoRef.current.volume = v;
+                          videoRef.current.muted = v === 0;
+                        }
+                      }}
+                      aria-label="Volum"
+                      className="hidden md:block w-20 h-1 cursor-pointer accent-red-600"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-1.5 sm:gap-2">
+                    {item && (
+                      <button
+                        type="button"
+                        onClick={handleQuickToggleSubtitles}
+                        title="Comută subtitrarea Pornit/Oprit"
+                        className={`inline-flex h-10 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition-colors ${
+                          selectedSubId !== 'none'
+                            ? 'bg-white text-slate-950 hover:bg-slate-200'
+                            : 'bg-white/10 text-slate-200 hover:bg-white/20'
+                        }`}
+                      >
+                        <span>CC</span>
+                        <span className="hidden sm:inline">
+                          {selectedSubId !== 'none' ? 'Pornită' : 'Oprită'}
+                        </span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowSubDrawer((v) => !v);
+                        pokeOsd();
+                      }}
+                      className={`inline-flex h-10 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition-colors ${
+                        showSubDrawer
+                          ? 'bg-red-600 text-white'
+                          : 'bg-white/15 text-white hover:bg-white/25'
+                      }`}
+                    >
+                      <Subtitles className="h-4 w-4" />
+                      <span>Subtitrări</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleFullscreen()}
+                      aria-label={isAnyFullscreen ? 'Ieși din ecran complet' : 'Ecran complet'}
+                      className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-white/15 px-3 text-xs font-semibold text-white hover:bg-red-600"
+                    >
+                      {isAnyFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+                      <span className="hidden sm:inline">
+                        {isAnyFullscreen ? 'Ieși' : 'Ecran complet'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
 
             {resumePromptSec !== null && (
-              <div className="flex flex-col gap-2.5 border-t border-white/10 bg-[#121824] px-4 py-3 text-xs sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex flex-col gap-2.5 border-t border-white/10 bg-[#131722] px-4 py-3 text-xs sm:flex-row sm:items-center sm:justify-between">
                 <span className="text-slate-300">
                   Ai rămas ultima dată la{' '}
-                  <strong className="font-mono-tabular text-amber-400">
+                  <strong className="font-mono-tabular text-red-400">
                     {formatDuration(resumePromptSec)}
                   </strong>
                   .
@@ -792,7 +1533,7 @@ export function PlayerView({
                   <button
                     type="button"
                     onClick={handleResumePlayback}
-                    className="min-h-[44px] sm:min-h-[36px] flex-1 sm:flex-none rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-1.5 font-semibold text-slate-950 hover:bg-amber-400"
+                    className="min-h-[44px] sm:min-h-[36px] flex-1 sm:flex-none rounded-xl sm:rounded-lg bg-red-600 px-3.5 py-1.5 font-semibold text-white hover:bg-red-500"
                   >
                     Reia de acolo
                   </button>
@@ -808,7 +1549,7 @@ export function PlayerView({
             )}
           </div>
         ) : (
-          <div className="flex aspect-video min-h-[240px] max-h-[55vh] flex-col items-center justify-center bg-[#0d131e] p-5 sm:p-8 text-center">
+          <div className="flex aspect-video min-h-[240px] max-h-[55vh] flex-col items-center justify-center bg-[#0e1119] p-5 sm:p-8 text-center">
             <FileVideo className="h-11 w-11 text-slate-500" />
             <h2 className="font-display mt-3.5 text-base sm:text-lg font-semibold text-slate-200">
               Niciun film selectat pentru redare
@@ -817,7 +1558,7 @@ export function PlayerView({
               Alege un film din Bibliotecă sau deschide un fișier video și un .srt de pe dispozitiv.
             </p>
             <div className="mt-5 flex w-full max-w-sm flex-col gap-2.5 sm:max-w-none sm:flex-row sm:flex-wrap sm:justify-center">
-              <label className="inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-amber-400">
+              <label className="inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-red-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-red-500">
                 <Upload className="h-4 w-4" />
                 <span>Alege video (.mp4 / .webm)</span>
                 <input
@@ -827,12 +1568,12 @@ export function PlayerView({
                   className="hidden"
                 />
               </label>
-              <label className="inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-white/5">
-                <Subtitles className="h-4 w-4 text-amber-400" />
+              <label className="inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#131722] px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-white/5">
+                <Subtitles className="h-4 w-4 text-red-400" />
                 <span>Alege subtitrare (.srt / .vtt)</span>
                 <input
                   type="file"
-                  accept=".srt,.vtt"
+                  accept=".srt,.vtt,.ass,.sub"
                   onChange={handleLocalSubSelect}
                   className="hidden"
                 />
@@ -849,9 +1590,9 @@ export function PlayerView({
                       key={m.id}
                       type="button"
                       onClick={() => onSelectItem(m)}
-                      className="inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#121824] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-amber-500/40 hover:text-amber-300"
+                      className="inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#131722] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-red-500/40 hover:text-white"
                     >
-                      <Play className="h-3 w-3 fill-current text-amber-400" />
+                      <Play className="h-3 w-3 fill-current text-red-500" />
                       <span className="max-w-[180px] truncate">{m.title}</span>
                     </button>
                   ))}
@@ -865,7 +1606,7 @@ export function PlayerView({
       {/* Controls grid */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         {/* Track + Sync + Size */}
-        <div className="min-w-0 space-y-4 rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-4 sm:p-5 lg:col-span-6">
+        <div className="min-w-0 space-y-4 rounded-2xl sm:rounded-xl border border-white/10 bg-[#131722] p-4 sm:p-5 lg:col-span-6">
           <h2 className="font-display text-sm font-semibold text-slate-100">
             Subtitrare & Sincronizare Live
           </h2>
@@ -878,7 +1619,7 @@ export function PlayerView({
                   <select
                     value={selectedSubId}
                     onChange={(e) => setSelectedSubId(e.target.value)}
-                    className="min-h-[44px] sm:min-h-[38px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-base sm:text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                    className="min-h-[44px] sm:min-h-[38px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-3 py-2 text-base sm:text-sm text-slate-100 focus:border-red-500 focus:outline-none"
                   >
                     <option value="none">Fără subtitrare</option>
                     {item.subtitles.map((sub) => (
@@ -892,7 +1633,7 @@ export function PlayerView({
                       type="button"
                       disabled={busyAction !== null}
                       onClick={() => void handleTranslateActiveSubtitle()}
-                      className="inline-flex min-h-[44px] sm:min-h-[36px] w-full items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+                      className="inline-flex min-h-[44px] sm:min-h-[36px] w-full items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-200 hover:bg-red-500/20 disabled:opacity-50"
                     >
                       <Languages className="h-3.5 w-3.5" />
                       {busyAction === 'translate'
@@ -902,17 +1643,17 @@ export function PlayerView({
                   )}
                 </div>
               ) : (
-                <label className="flex min-h-[44px] sm:min-h-[38px] w-full cursor-pointer items-center justify-between rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-xs text-slate-200 hover:bg-white/5">
+                <label className="flex min-h-[44px] sm:min-h-[38px] w-full cursor-pointer items-center justify-between rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-3 py-2 text-xs text-slate-200 hover:bg-white/5">
                   <span className="truncate">{localSubName || 'Încarcă .srt / .vtt local...'}</span>
-                  <Upload className="h-4 w-4 shrink-0 text-amber-400" />
-                  <input type="file" accept=".srt,.vtt" onChange={handleLocalSubSelect} className="hidden" />
+                  <Upload className="h-4 w-4 shrink-0 text-red-400" />
+                  <input type="file" accept=".srt,.vtt,.ass,.sub" onChange={handleLocalSubSelect} className="hidden" />
                 </label>
               )}
             </div>
 
             <div className="min-w-0">
               <label className="mb-1.5 block text-xs text-slate-400">Dimensiune text</label>
-              <div className="grid grid-cols-3 gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] p-1">
+              <div className="grid grid-cols-3 gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] p-1">
                 {(['sm', 'md', 'lg'] as const).map((sz) => (
                   <button
                     key={sz}
@@ -920,7 +1661,7 @@ export function PlayerView({
                     onClick={() => setSubSize(sz)}
                     className={`min-h-[40px] sm:min-h-[32px] rounded-lg sm:rounded-md py-1.5 text-xs font-medium transition-colors ${
                       subSize === sz
-                        ? 'bg-amber-500 text-slate-950 font-semibold'
+                        ? 'bg-red-600 text-white font-semibold'
                         : 'text-slate-300 hover:bg-white/5'
                     }`}
                   >
@@ -931,10 +1672,10 @@ export function PlayerView({
             </div>
           </div>
 
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-4 py-3">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-4 py-3">
             <div>
               <div className="text-xs text-slate-400">Decalaj timp (Offset)</div>
-              <div className="font-mono-tabular text-sm font-semibold text-amber-400">
+              <div className="font-mono-tabular text-sm font-semibold text-red-400">
                 {offsetSec > 0 ? `+${offsetSec.toFixed(1)}s` : `${offsetSec.toFixed(1)}s`}
               </div>
             </div>
@@ -942,7 +1683,7 @@ export function PlayerView({
               <button
                 type="button"
                 onClick={() => setOffsetSec((v) => Math.round((v - 0.5) * 10) / 10)}
-                className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-md border border-white/10 bg-[#121824] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10"
+                className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-md border border-white/10 bg-[#131722] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10"
               >
                 <Minus className="h-3.5 w-3.5" />
                 0.5s
@@ -950,7 +1691,7 @@ export function PlayerView({
               <button
                 type="button"
                 onClick={() => setOffsetSec((v) => Math.round((v + 0.5) * 10) / 10)}
-                className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-md border border-white/10 bg-[#121824] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10"
+                className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-md border border-white/10 bg-[#131722] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10"
               >
                 <Plus className="h-3.5 w-3.5" />
                 0.5s
@@ -959,7 +1700,7 @@ export function PlayerView({
                 type="button"
                 onClick={() => setOffsetSec(0)}
                 title="Resetează offset-ul"
-                className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-md border border-white/10 bg-[#121824] sm:bg-transparent px-3 py-1.5 text-xs text-slate-300 hover:bg-white/5 hover:text-white"
+                className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1 rounded-xl sm:rounded-md border border-white/10 bg-[#131722] sm:bg-transparent px-3 py-1.5 text-xs text-slate-300 hover:bg-white/5 hover:text-white"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 Reset
@@ -968,11 +1709,16 @@ export function PlayerView({
           </div>
         </div>
 
-        {/* Add or auto-fetch subtitles onto NAS */}
-        <div className="min-w-0 space-y-4 rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-4 sm:p-5 lg:col-span-6">
-          <h2 className="font-display text-sm font-semibold text-slate-100">
-            {item ? 'Adaugă subtitrare pe NAS lângă film' : 'Testare video locală'}
-          </h2>
+        {/* Add or auto-fetch subtitles onto NAS (and auto-embed inside video file) */}
+        <div className="min-w-0 space-y-4 rounded-2xl sm:rounded-xl border border-white/10 bg-[#131722] p-4 sm:p-5 lg:col-span-6">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-display text-sm font-semibold text-slate-100">
+              {item ? 'Subtitrare pe NAS & integrare în film' : 'Testare video locală'}
+            </h2>
+            {item && (
+              <span className="text-[11px] text-slate-400">Se salvează automat și în video</span>
+            )}
+          </div>
 
           {item ? (
             <div className="space-y-3">
@@ -980,17 +1726,17 @@ export function PlayerView({
                 <select
                   value={uploadLang}
                   onChange={(e) => setUploadLang(e.target.value as 'ro' | 'en')}
-                  className="min-h-[44px] sm:min-h-[36px] rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-base sm:text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+                  className="min-h-[44px] sm:min-h-[36px] rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-3 py-2 text-base sm:text-xs text-slate-200 focus:border-red-500 focus:outline-none"
                 >
                   <option value="ro">Română (.ro.srt)</option>
                   <option value="en">Engleză (.en.srt)</option>
                 </select>
-                <label className="inline-flex min-h-[44px] sm:min-h-[36px] flex-1 sm:flex-none cursor-pointer items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5">
-                  <Upload className="h-3.5 w-3.5 text-amber-400" />
+                <label className="inline-flex min-h-[44px] sm:min-h-[36px] flex-1 sm:flex-none cursor-pointer items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5">
+                  <Upload className="h-3.5 w-3.5 text-red-400" />
                   <span>{busyAction === 'upload' ? 'Se încarcă...' : 'Încarcă .srt / .vtt'}</span>
                   <input
                     type="file"
-                    accept=".srt,.vtt"
+                    accept=".srt,.vtt,.ass,.sub"
                     disabled={busyAction !== null}
                     onChange={handleUploadSubToNas}
                     className="hidden"
@@ -1002,7 +1748,7 @@ export function PlayerView({
                 <select
                   value={autoLang}
                   onChange={(e) => setAutoLang(e.target.value as 'ro' | 'en')}
-                  className="min-h-[44px] sm:min-h-[36px] rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-base sm:text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+                  className="min-h-[44px] sm:min-h-[36px] rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-3 py-2 text-base sm:text-xs text-slate-200 focus:border-red-500 focus:outline-none"
                 >
                   <option value="ro">Română (ron)</option>
                   <option value="en">Engleză (eng)</option>
@@ -1011,9 +1757,9 @@ export function PlayerView({
                   type="button"
                   disabled={busyAction !== null}
                   onClick={handleAutoSubliminal}
-                  className="inline-flex min-h-[44px] sm:min-h-[36px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 disabled:opacity-50"
+                  className="inline-flex min-h-[44px] sm:min-h-[36px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 disabled:opacity-50"
                 >
-                  <Download className="h-3.5 w-3.5 text-amber-400" />
+                  <Download className="h-3.5 w-3.5 text-red-400" />
                   {busyAction === 'auto' ? 'Se caută online...' : 'Descarcă automat online'}
                 </button>
               </div>
@@ -1029,7 +1775,7 @@ export function PlayerView({
                       <button
                         type="button"
                         onClick={onOpenSubtitlesTab}
-                        className="inline-flex min-h-[44px] sm:min-h-[34px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-amber-500/35 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/15"
+                        className="inline-flex min-h-[44px] sm:min-h-[34px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-red-500/35 bg-[#090b10] px-3 py-1.5 text-xs font-medium text-red-300 hover:bg-red-500/15"
                       >
                         <AudioLines className="h-3.5 w-3.5" />
                         Activează pe NAS
@@ -1038,7 +1784,7 @@ export function PlayerView({
                       <button
                         type="button"
                         onClick={() => onCancelSubtitleGen?.(activeSubGenForItem.id)}
-                        className="inline-flex min-h-[44px] sm:min-h-[34px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+                        className="inline-flex min-h-[44px] sm:min-h-[34px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-500"
                       >
                         <Square className="h-3 w-3 fill-current" />
                         Oprește ({activeSubGenForItem.progress}%)
@@ -1050,7 +1796,7 @@ export function PlayerView({
                         onClick={() =>
                           onStartSubtitleGen(item.id, autoLang, videoRef.current?.currentTime || 0)
                         }
-                        className="inline-flex min-h-[44px] sm:min-h-[34px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+                        className="inline-flex min-h-[44px] sm:min-h-[34px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50"
                       >
                         <AudioLines className="h-3.5 w-3.5" />
                         {queuedSubGenForItem ? 'În coadă...' : 'Generează din sunet'}
@@ -1059,96 +1805,68 @@ export function PlayerView({
                   </div>
 
                   {activeSubGenForItem && (
-                    <div className="space-y-1.5">
+                    <div className="space-y-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-3 py-2.5">
                       <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
                         <div
-                          className="h-full bg-amber-400 transition-all"
+                          className="h-full bg-red-500 transition-all"
                           style={{ width: `${Math.max(4, activeSubGenForItem.progress)}%` }}
                         />
                       </div>
-                      {activeSubGenForItem.stage && (
-                        <p className="text-xs font-medium text-amber-300">
-                          {activeSubGenForItem.stage}
-                        </p>
-                      )}
-                      <p className="font-mono-tabular text-[11px] text-slate-400">
-                        Calup {activeSubGenForItem.chunksDone}/{activeSubGenForItem.totalChunks || '?'} ·{' '}
-                        {activeSubGenForItem.cuesCount} replici · {activeSubGenForItem.outputFilename}
-                      </p>
-                      {activeSubGenForItem.latestCues.length > 0 && (
-                        <p className="truncate text-xs italic text-amber-200/90">
-                          „{activeSubGenForItem.latestCues[activeSubGenForItem.latestCues.length - 1].text}”
-                        </p>
-                      )}
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                        <span className="truncate">{activeSubGenForItem.stage || 'Se transcrie...'}</span>
+                        <span className="font-mono-tabular">
+                          Calup {activeSubGenForItem.chunksDone}/{activeSubGenForItem.totalChunks || '?'} ·{' '}
+                          {activeSubGenForItem.cuesCount} replici
+                        </span>
+                      </div>
                     </div>
                   )}
 
-                  {!activeSubGenForItem && lastSubGenHistoryForItem?.status === 'done' && (
-                    <p className="text-xs text-emerald-400">
-                      Generat din sunet: {lastSubGenHistoryForItem.outputFilename} (
-                      {lastSubGenHistoryForItem.cuesCount} replici).
-                    </p>
+                  {!activeSubGenForItem && lastSubGenHistoryForItem?.status === 'error' && lastSubGenHistoryForItem.error && (
+                    <p className="text-xs font-medium text-red-400">{lastSubGenHistoryForItem.error}</p>
                   )}
 
-                  {(subtitleGenError ||
-                    (!activeSubGenForItem && lastSubGenHistoryForItem?.status === 'error')) && (
-                    <p className="text-xs font-medium text-red-400">
-                      {subtitleGenError || lastSubGenHistoryForItem?.error}
-                    </p>
+                  {subtitleGenError && (
+                    <p className="text-xs font-medium text-red-400">{subtitleGenError}</p>
                   )}
                 </div>
               )}
+
+              {statusMsg && <p className="text-xs font-medium text-emerald-400">{statusMsg}</p>}
+              {errorMsg && <p className="text-xs font-medium text-red-400">{errorMsg}</p>}
             </div>
           ) : (
             <div className="space-y-3 text-xs text-slate-400">
-              <p>
-                Conversia automată <code className="text-slate-200">Windows-1250 → UTF-8</code> și repararea diacriticelor <code className="text-slate-200">ş/ţ → ș/ț</code> rulează automat și pentru fișiere locale.
-              </p>
-              <div className="flex flex-wrap gap-2">
-                <label className="inline-flex min-h-[42px] cursor-pointer items-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 font-medium text-slate-200 hover:bg-white/5">
-                  <FileVideo className="h-4 w-4 text-amber-400" />
-                  <span>Schimbă video local</span>
-                  <input
-                    type="file"
-                    accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.m4v,.mov"
-                    onChange={handleLocalVideoSelect}
-                    className="hidden"
-                  />
-                </label>
-                {localVideoUrl && (
+              {localVideoUrl && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
+                  <span className="text-slate-300">
+                    Generează subtitrare live din sunet ({autoLang.toUpperCase()}):
+                  </span>
                   <button
                     type="button"
-                    onClick={() => {
-                      setErrorMsg(null);
-                      setLiveLocalActive((v) => !v);
-                    }}
-                    className={`inline-flex min-h-[42px] items-center gap-2 rounded-xl sm:rounded-lg px-3.5 py-2 font-semibold transition-colors ${
+                    onClick={() => setLiveLocalActive((v) => !v)}
+                    className={`inline-flex min-h-[44px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg px-3 py-1.5 text-xs font-semibold ${
                       liveLocalActive
-                        ? 'bg-red-500/20 border border-red-400/40 text-red-200 hover:bg-red-500/30'
-                        : 'bg-amber-500 text-slate-950 hover:bg-amber-400'
+                        ? 'bg-red-600 text-white'
+                        : 'border border-white/15 bg-[#090b10] text-slate-100 hover:bg-white/10'
                     }`}
                   >
-                    <AudioLines className="h-4 w-4" />
-                    <span>
-                      {liveLocalActive
-                        ? liveLocalBusy
-                          ? 'Transcriu audio...'
-                          : 'Oprește subtitrarea live'
-                        : 'Subtitrare live din sunet'}
-                    </span>
+                    <AudioLines className="h-3.5 w-3.5" />
+                    {liveLocalActive
+                      ? liveLocalBusy
+                        ? 'Transcriere live...'
+                        : 'Live activ (Oprește)'
+                      : 'Pornește subtitrare live'}
                   </button>
-                )}
-              </div>
-              {localAiCues.length > 0 && (
-                <p className="font-mono-tabular text-xs text-emerald-400">
-                  {localAiCues.length} replici generate live din sunet.
-                </p>
+                </div>
               )}
+              <p className="leading-relaxed">
+                Poți încărca orice film MP4/WebM local și un fișier <code className="text-slate-200">.srt</code> de test, iar subtitrarea va fi convertită automat cu diacritice corecte (<code className="text-slate-200">ș, ț, ă, î, â</code>).
+              </p>
+              {statusMsg && <p className="text-xs font-medium text-emerald-400">{statusMsg}</p>}
+              {errorMsg && <p className="text-xs font-medium text-red-400">{errorMsg}</p>}
             </div>
           )}
-
-          {statusMsg && <p className="text-xs font-medium text-emerald-400">{statusMsg}</p>}
-          {errorMsg && <p className="text-xs font-medium text-red-400">{errorMsg}</p>}
         </div>
       </div>
     </div>

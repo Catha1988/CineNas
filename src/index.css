@@ -6,8 +6,8 @@
   }
 
   html, body {
-    background-color: #0b0f17;
-    color: #e2e8f0;
+    background-color: #090b10;
+    color: #f1f5f9;
     font-family: "DM Sans", system-ui, -apple-system, sans-serif;
     letter-spacing: 0.005em;
     -webkit-font-smoothing: antialiased;
@@ -23,6 +23,14 @@
 
   button, a, label, select, summary {
     -webkit-tap-highlight-color: transparent;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible {
+    outline: 2px solid #ef4444;
+    outline-offset: 2px;
   }
 
   .font-mono-tabular {
@@ -41,22 +49,28 @@
 }
 
 video::cue {
-  background-color: rgba(11, 15, 23, 0.84);
+  background-color: rgba(9, 11, 16, 0.86);
   color: #f8fafc;
   font-family: "DM Sans", system-ui, sans-serif;
   line-height: 1.4;
 }
 
+video.cinenas-hide-native-cue::cue {
+  color: transparent !important;
+  background-color: transparent !important;
+  text-shadow: none !important;
+}
+
 .sub-size-sm video::cue {
-  font-size: clamp(0.8rem, 2.2vw, 0.95rem);
+  font-size: clamp(0.85rem, 2.2vw, 1rem);
 }
 
 .sub-size-md video::cue {
-  font-size: clamp(0.95rem, 2.8vw, 1.2rem);
+  font-size: clamp(1rem, 2.8vw, 1.25rem);
 }
 
 .sub-size-lg video::cue {
-  font-size: clamp(1.1rem, 3.4vw, 1.5rem);
+  font-size: clamp(1.15rem, 3.4vw, 1.55rem);
 }
 
 @media (prefers-reduced-motion: reduce) {

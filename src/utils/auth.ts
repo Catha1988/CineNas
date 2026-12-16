@@ -39,7 +39,7 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Pr
   if (memorySessionToken && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${memorySessionToken}`);
   }
-  const res = await fetch(input, { ...init, headers });
+  const res = await fetch(input, { credentials: 'same-origin', ...init, headers });
   const urlStr = typeof input === 'string' ? input : input.toString();
   if (res.status === 401 && !urlStr.startsWith('/api/auth/')) {
     clearAuthTokens();

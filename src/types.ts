@@ -5,7 +5,7 @@ export interface SubtitleTrackInfo {
   filename: string;
   label: string;
   lang: string;
-  format: 'srt' | 'vtt';
+  format: 'srt' | 'vtt' | 'ass' | 'ssa' | 'sub';
   size: number;
 }
 
@@ -21,6 +21,7 @@ export interface MediaItem {
   mtimeMs: number;
   browserPlayable: boolean;
   subtitles: SubtitleTrackInfo[];
+  embeddedSubLangs?: string[];
   genres?: string[];
   year?: number;
   rating?: number;

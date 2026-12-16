@@ -20,13 +20,14 @@ const __dirname = path.dirname(__filename);
 const DATA_DIR = path.resolve(__dirname, 'data');
 const CONFIG_FILE = path.join(DATA_DIR, 'cinenas-config.json');
 const AUTH_FILE = path.join(DATA_DIR, 'cinenas-auth.json');
+const SESSIONS_FILE = path.join(DATA_DIR, 'cinenas-sessions.json');
 const BIN_DIR = path.join(DATA_DIR, 'bin');
 const METADATA_FILE = path.join(DATA_DIR, 'media-metadata.json');
 const POSTER_CACHE_DIR = path.join(DATA_DIR, 'posters');
 
 const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.webm', '.avi', '.mov', '.m4v']);
 const BROWSER_PLAYABLE_EXTS = new Set(['.mp4', '.webm', '.m4v', '.mov']);
-const SUB_EXTS = new Set(['.srt', '.vtt']);
+const SUB_EXTS = new Set(['.srt', '.vtt', '.ass', '.ssa', '.sub']);
 const POSTER_EXTS = ['.jpg', '.jpeg', '.png', '.webp'];
 const IGNORED_DIRS = new Set(['Downloads', '.PKG', '.system', '.media', 'lost+found', 'backup-mtd', 'node_modules', '.git']);
 
@@ -112,6 +113,68 @@ function extractYearFromText(text: string): number | undefined {
   return m ? Number(m[1]) : undefined;
 }
 
+function normalizeSeriesKey(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\(\d{4}\)/g, '')
+    .replace(/\b(19\d\d|20\d\d)\b/g, '')
+    .replace(/\b(?:seasons?|sezoane(?:le)?|sezon(?:ul)?)\s*\d+(?:\s*[-–—to]+\s*\d+)?\b/gi, '')
+    .replace(/\b(?:complete(?:\s+series)?|integral(?:a)?)\b/gi, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+const GENERIC_SERIES_BUCKETS_SERVER = new Set([
+  'cinema', 'video', 'videos', 'filme', 'film', 'movies', 'movie',
+  'seriale', 'series', 'tv', 'tv shows', 'desene', 'anime',
+  'animatie', 'actiune', 'aventura', 'comedie', 'drama', 'thriller',
+  'crima', 'documentar', 'fantezie', 'horror', 'mister', 'romantic',
+  'sf', 'istoric', 'familie', 'muzical', 'sport', 'razboi', 'western',
+  'biografie', 'downloads', 'torrents', 'noi', 'diverse', 'hd', '4k',
+]);
+
+function isGenericFolderServer(segment: string): boolean {
+  const clean = segment
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .trim();
+  return !clean || GENERIC_SERIES_BUCKETS_SERVER.has(clean);
+}
+
+function getShowFolderInfoServer(folderLabel: string): {
+  showFolderPath: string;
+  showFolderName: string;
+  folderSeason?: number;
+  hasDedicatedShowFolder: boolean;
+} {
+  const parts = folderLabel.split(/[\\/]/).map((s) => s.trim()).filter(Boolean);
+  if (parts.length <= 1) {
+    return { showFolderPath: '', showFolderName: '', hasDedicatedShowFolder: false };
+  }
+  let idx = parts.length - 1;
+  let folderSeason: number | undefined;
+  const sm = parts[idx].match(/^(?:season|sezon(?:ul)?|s)\s*0*(\d{1,2})$/i);
+  if (sm && idx > 1) {
+    folderSeason = Math.max(1, Number(sm[1]));
+    idx--;
+  }
+  const candidate = parts[idx] || '';
+  if (!candidate || isGenericFolderServer(candidate)) {
+    return { showFolderPath: '', showFolderName: '', folderSeason, hasDedicatedShowFolder: false };
+  }
+  return {
+    showFolderPath: parts.slice(0, idx + 1).join('/'),
+    showFolderName: cleanSeriesTitleServer(candidate) || candidate,
+    folderSeason,
+    hasDedicatedShowFolder: true,
+  };
+}
+
 function cleanSeriesTitleServer(raw: string): string {
   return raw
     .replace(/\[[^\]]*\]/g, ' ')
@@ -130,6 +193,7 @@ function extractServerSeriesInfo(title: string, folderLabel: string): {
   seriesTitle: string;
   seriesKey: string;
 } {
+  const folderInfo = getShowFolderInfoServer(folderLabel);
   const mSxxExx = title.match(
     /^(.*?)\bS(\d{1,2})[\s._-]*E(\d{1,3})(?:[\s._-]*-?[\s._-]*E\d{1,3})?\b/i,
   );
@@ -137,30 +201,46 @@ function extractServerSeriesInfo(title: string, folderLabel: string): {
     /^(.*?)\b(?:Season|Sezonul|Sezon)\s*(\d{1,2})\s*[-–—._,\s]*(?:Episode|Episodul|Episod|Ep\.?)\s*(\d{1,3})\b/i,
   );
   const mNxNN = title.match(/^(.*?)\b(\d{1,2})x(\d{2,3})\b/i);
-  const mEp = title.match(/^(.*?)\b(?:Episode|Episodul|Episod|Ep\.?)\s*(\d{1,3})\b/i);
+  const mEp =
+    title.match(/^(.*?)\b(?:Episode|Episodul|Episod|Ep\.?)\s*0*(\d{1,3})\b/i) ||
+    title.match(/^(.*?)\bE0*(\d{1,3})\b/i);
 
   let matchedBefore: string | null = null;
   if (mSxxExx) matchedBefore = mSxxExx[1];
   else if (mSeasonEp) matchedBefore = mSeasonEp[1];
   else if (mNxNN && Number(mNxNN[2]) <= 40 && Number(mNxNN[3]) <= 250) matchedBefore = mNxNN[1];
-  else if (mEp && Number(mEp[2]) <= 500) matchedBefore = mEp[1];
+  else if (mEp && Number(mEp[2]) <= 999) matchedBefore = mEp[1];
+  else if (folderInfo.hasDedicatedShowFolder) {
+    const mLeadingNum = title.match(/^(?:Ep\.?\s*)?0*(\d{1,3})(?:\s*[-–—._)\]]+\s*|\s+)(.+)$/i);
+    const mTrailingDashNum = title.match(/^(.+?)\s+[-–—]\s+0*(\d{1,3})(?:\s+.*)?$/);
+    const mBracketNum = title.match(/^(.+?)\s*[\[(#]\s*0*(\d{1,3})\s*[\])]?/);
+    if (mLeadingNum && Number(mLeadingNum[1]) >= 1 && Number(mLeadingNum[1]) <= 999) {
+      matchedBefore = '';
+    } else if (mTrailingDashNum && Number(mTrailingDashNum[2]) >= 1 && Number(mTrailingDashNum[2]) <= 999) {
+      matchedBefore = mTrailingDashNum[1];
+    } else if (
+      mBracketNum &&
+      Number(mBracketNum[2]) >= 1 &&
+      Number(mBracketNum[2]) <= 999 &&
+      !/^(?:19|20)\d{2}$/.test(mBracketNum[2])
+    ) {
+      matchedBefore = mBracketNum[1];
+    }
+  }
 
   if (matchedBefore === null) {
     return {
       isSeries: false,
       seriesTitle: title,
-      seriesKey: normalizeTitleKey(title),
+      seriesKey: normalizeSeriesKey(title) || normalizeTitleKey(title),
     };
   }
 
   let seriesTitle = cleanSeriesTitleServer(matchedBefore);
   if (!seriesTitle || seriesTitle.length < 2) {
-    const parts = folderLabel.split(/[\\/]/).map((s) => s.trim()).filter(Boolean);
-    let idx = parts.length - 1;
-    while (idx > 0 && /^(?:season|sezon(?:ul)?|s)\s*0*\d{1,2}$/i.test(parts[idx])) idx--;
-    seriesTitle = cleanSeriesTitleServer(parts[idx] || '') || title;
+    seriesTitle = folderInfo.showFolderName || title;
   }
-  const seriesKey = normalizeTitleKey(seriesTitle.replace(/&/g, ' and ')) || seriesTitle.toLowerCase();
+  const seriesKey = normalizeSeriesKey(seriesTitle) || seriesTitle.toLowerCase();
   return { isSeries: true, seriesTitle, seriesKey };
 }
 
@@ -690,7 +770,12 @@ function cleanMovieTitle(filename: string): string {
 function collectSubtitlesForVideo(videoPath: string) {
   const dir = path.dirname(videoPath);
   const videoBase = path.basename(videoPath, path.extname(videoPath)).toLowerCase();
-  const candidates: Array<{ fullPath: string; name: string; ext: '.srt' | '.vtt'; size: number }> = [];
+  const candidates: Array<{
+    fullPath: string;
+    name: string;
+    ext: '.srt' | '.vtt' | '.ass' | '.ssa' | '.sub';
+    size: number;
+  }> = [];
 
   const scanSubDir = (targetDir: string, includeAll: boolean) => {
     if (!fs.existsSync(targetDir)) return;
@@ -709,10 +794,13 @@ function collectSubtitlesForVideo(videoPath: string) {
         const fullPath = path.join(targetDir, entry.name);
         try {
           const stat = fs.statSync(fullPath);
+          // Skip binary DVD VobSub .sub files (>2MB)
+          if (ext === '.sub' && stat.size > 2 * 1024 * 1024) continue;
+          if (stat.size < 16) continue;
           candidates.push({
             fullPath,
             name: entry.name,
-            ext: ext as '.srt' | '.vtt',
+            ext: ext as '.srt' | '.vtt' | '.ass' | '.ssa' | '.sub',
             size: stat.size,
           });
         } catch {
@@ -733,7 +821,7 @@ function collectSubtitlesForVideo(videoPath: string) {
       filename: sub.name,
       label: `${tag.label} (${sub.name})`,
       lang: tag.lang,
-      format: sub.ext.slice(1) as 'srt' | 'vtt',
+      format: sub.ext.slice(1) as 'srt' | 'vtt' | 'ass' | 'ssa' | 'sub',
       size: sub.size,
     };
   });
@@ -1052,38 +1140,166 @@ function formatMsToVtt(ms: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(rem).padStart(3, '0')}`;
 }
 
-export function convertToWebVtt(rawText: string, offsetSeconds = 0, fixCedillas = true): string {
+export interface ParsedSubtitleCue {
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+function parseAssTimeToSec(ts: string): number {
+  const m = ts.trim().match(/^(\d+):(\d{1,2}):(\d{2})[.,](\d{1,3})$/);
+  if (!m) return 0;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  const sec = Number(m[3]);
+  const frac = m[4].length === 2 ? Number(m[4]) * 10 : Number(m[4].padEnd(3, '0'));
+  return h * 3600 + min * 60 + sec + frac / 1000;
+}
+
+export function parseSubtitleToCues(
+  rawText: string,
+  offsetSeconds = 0,
+  fixCedillas = true,
+): ParsedSubtitleCue[] {
   let text = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (/^\s*(?:<!doctype\s+html|<html\b|<head\b)/i.test(text)) {
+    return [];
+  }
   if (fixCedillas) {
     text = normalizeRomanianCedillas(text);
   }
 
+  const cues: ParsedSubtitleCue[] = [];
+  const lines = text.split('\n');
+  const srtTimeRegex = /^((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})(.*)$/;
+
+  // 1. Check ASS / SSA Dialogue lines
+  const assLines = lines.filter((l) => /^Dialogue:\s*/i.test(l.trim()));
+  if (assLines.length >= 2) {
+    for (const rawLine of assLines) {
+      const body = rawLine.trim().replace(/^Dialogue:\s*/i, '');
+      const parts = body.split(',');
+      if (parts.length < 10) continue;
+      const startSec = parseAssTimeToSec(parts[1]) + offsetSeconds;
+      const endSec = parseAssTimeToSec(parts[2]) + offsetSeconds;
+      const rawDialogue = parts.slice(9).join(',');
+      const cleanedText = decodeHtmlEntities(
+        rawDialogue
+          .replace(/\{[^}]*\}/g, '')
+          .replace(/\\N/gi, '\n')
+          .replace(/\\n/g, '\n')
+          .replace(/\\h/gi, ' '),
+      ).trim();
+      if (cleanedText && endSec > 0) {
+        cues.push({
+          startSec: Math.max(0, startSec),
+          endSec: Math.max(Math.max(0, startSec) + 0.5, endSec),
+          text: cleanedText,
+        });
+      }
+    }
+    return cues.sort((a, b) => a.startSec - b.startSec);
+  }
+
+  // 2. Check MicroDVD {startFrame}{endFrame}Text format
+  const microRegex = /^\{(\d+)\}\{(\d+)\}(.+)$/;
+  const microMatches = lines.filter((l) => microRegex.test(l.trim()));
+  if (microMatches.length >= 2 && !lines.some((l) => srtTimeRegex.test(l.trim()))) {
+    const fps = 23.976;
+    for (const rawLine of microMatches) {
+      const mm = rawLine.trim().match(microRegex);
+      if (!mm) continue;
+      const startFrame = Number(mm[1]);
+      const endFrame = Number(mm[2]);
+      const rawTxt = decodeHtmlEntities(
+        mm[3]
+          .replace(/\{[^}]*\}/g, '')
+          .replace(/\|/g, '\n'),
+      ).trim();
+      if (!rawTxt) continue;
+      const startSec = Math.max(0, startFrame / fps + offsetSeconds);
+      const endSec = Math.max(startSec + 0.5, endFrame / fps + offsetSeconds);
+      cues.push({ startSec, endSec, text: rawTxt });
+    }
+    return cues.sort((a, b) => a.startSec - b.startSec);
+  }
+
+  // 3. Standard SRT / WebVTT
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    const tm = line.match(srtTimeRegex);
+    if (!tm) continue;
+
+    const startSec = Math.max(0, parseTimestampToMs(tm[1]) / 1000 + offsetSeconds);
+    const endSec = Math.max(startSec + 0.4, parseTimestampToMs(tm[2]) / 1000 + offsetSeconds);
+
+    const textBuf: string[] = [];
+    let j = i + 1;
+    while (j < lines.length) {
+      const next = lines[j].trim();
+      if (!next) break;
+      if (srtTimeRegex.test(next)) {
+        j--;
+        break;
+      }
+      if (/^\d+$/.test(next) && j + 1 < lines.length && srtTimeRegex.test(lines[j + 1].trim())) {
+        j--;
+        break;
+      }
+      const cleaned = decodeHtmlEntities(
+        next
+          .replace(/<\/?(?:font|b|i|u|c)[^>]*>/gi, '')
+          .replace(/\{\\[^}]*\}/g, ''),
+      ).trim();
+      if (cleaned) textBuf.push(cleaned);
+      j++;
+    }
+    i = j;
+    if (textBuf.length > 0) {
+      cues.push({
+        startSec,
+        endSec,
+        text: textBuf.join('\n'),
+      });
+    }
+  }
+
+  return cues.sort((a, b) => a.startSec - b.startSec);
+}
+
+export function convertToWebVtt(rawText: string, offsetSeconds = 0, fixCedillas = true): string {
+  const cues = parseSubtitleToCues(rawText, offsetSeconds, fixCedillas);
+  if (cues.length > 0) {
+    const out: string[] = ['WEBVTT', ''];
+    for (const cue of cues) {
+      const start = formatMsToVtt(cue.startSec * 1000);
+      const end = formatMsToVtt(Math.max(cue.endSec, cue.startSec + 0.4) * 1000);
+      out.push(`${start} --> ${end}`, cue.text, '');
+    }
+    return out.join('\n');
+  }
+
+  // Minimal fallback for partial/streaming files
+  let text = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (fixCedillas) text = normalizeRomanianCedillas(text);
   const offsetMs = Math.round(offsetSeconds * 1000);
   const lines = text.split('\n');
   const out: string[] = ['WEBVTT', ''];
-
   const timeRegex = /^((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})(.*)$/;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trimEnd();
     if (i === 0 && line.startsWith('WEBVTT')) continue;
-
-    // Skip pure numeric cue index before a timestamp line
-    if (/^\d+$/.test(line.trim()) && i + 1 < lines.length && timeRegex.test(lines[i + 1].trim())) {
-      continue;
-    }
-
+    if (/^\d+$/.test(line.trim()) && i + 1 < lines.length && timeRegex.test(lines[i + 1].trim())) continue;
     const tm = line.match(timeRegex);
     if (tm) {
       const start = formatMsToVtt(parseTimestampToMs(tm[1]) + offsetMs);
       const end = formatMsToVtt(parseTimestampToMs(tm[2]) + offsetMs);
-      const settings = tm[3] ? tm[3] : '';
-      out.push(`${start} --> ${end}${settings}`);
+      out.push(`${start} --> ${end}${tm[3] || ''}`);
     } else {
       out.push(line);
     }
   }
-
   return out.join('\n');
 }
 
@@ -1112,10 +1328,26 @@ function extractServerEpisodeNumbers(text: string): { season?: number; episode?:
   if (mNxNN && Number(mNxNN[1]) <= 40 && Number(mNxNN[2]) <= 250) {
     return { season: Number(mNxNN[1]), episode: Number(mNxNN[2]) };
   }
+  const mEp =
+    text.match(/\b(?:Episode|Episodul|Episod|Ep\.?)\s*0*(\d{1,3})\b/i) ||
+    text.match(/\bE0*(\d{1,3})\b/i);
+  if (mEp && Number(mEp[1]) <= 999) {
+    return { episode: Number(mEp[1]) };
+  }
   return {};
 }
 
 function normalizeSrtContent(rawText: string, fixCedillas = true): string {
+  const cues = parseSubtitleToCues(rawText, 0, fixCedillas);
+  if (cues.length > 0) {
+    return cues
+      .map((cue, idx) => {
+        const start = formatMsToVtt(cue.startSec * 1000).replace('.', ',');
+        const end = formatMsToVtt(Math.max(cue.endSec, cue.startSec + 0.4) * 1000).replace('.', ',');
+        return `${idx + 1}\n${start} --> ${end}\n${cue.text}\n`;
+      })
+      .join('\n');
+  }
   const unified = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const timeRegex = /^((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})(.*)$/;
   const lines = unified.split('\n').map((line) => {
@@ -1963,10 +2195,78 @@ interface StoredAuthRecord {
 
 const SESSION_SECRET = process.env.CINENAS_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 const MEDIA_SECRET = crypto.randomBytes(32).toString('hex');
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const REMEMBER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MEDIA_TICKET_TTL_MS = 12 * 60 * 60 * 1000;
-const activeSessions = new Map<string, { username: string; expiresAt: number }>();
+const SESSION_COOKIE_NAME = 'cinenas_sid';
+const activeSessions = new Map<string, { username: string; expiresAt: number; persistent?: boolean }>();
 const loginFailures = new Map<string, { count: number; lockedUntil: number }>();
+
+function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function loadPersistentSessionsFromDisk(): void {
+  try {
+    if (!fs.existsSync(SESSIONS_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8')) as Record<
+      string,
+      { username?: string; expiresAt?: number }
+    >;
+    const now = Date.now();
+    let pruned = false;
+    for (const [hash, rec] of Object.entries(raw || {})) {
+      if (
+        typeof rec?.username === 'string' &&
+        typeof rec?.expiresAt === 'number' &&
+        rec.expiresAt > now
+      ) {
+        activeSessions.set(hash, {
+          username: rec.username,
+          expiresAt: rec.expiresAt,
+          persistent: true,
+        });
+      } else {
+        pruned = true;
+      }
+    }
+    if (pruned) savePersistentSessionsToDisk();
+  } catch {
+    // ignore corrupt sessions file
+  }
+}
+
+function savePersistentSessionsToDisk(): void {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const now = Date.now();
+    const out: Record<string, { username: string; expiresAt: number }> = {};
+    for (const [hash, rec] of activeSessions.entries()) {
+      if (rec.persistent && rec.expiresAt > now) {
+        out[hash] = { username: rec.username, expiresAt: rec.expiresAt };
+      }
+    }
+    fs.writeFileSync(SESSIONS_FILE, JSON.stringify(out, null, 2), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+  } catch {
+    // ignore write error
+  }
+}
+
+function clearAllSessions(): void {
+  activeSessions.clear();
+  try {
+    if (fs.existsSync(SESSIONS_FILE)) {
+      fs.unlinkSync(SESSIONS_FILE);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+loadPersistentSessionsFromDisk();
 
 function getEnvCredentials(): { username: string; password: string } | null {
   const password = process.env.CINENAS_PASSWORD?.trim() || '';
@@ -2016,7 +2316,7 @@ function clearAuthRecord(): void {
   if (fs.existsSync(AUTH_FILE)) {
     fs.unlinkSync(AUTH_FILE);
   }
-  activeSessions.clear();
+  clearAllSessions();
 }
 
 function isPasswordConfigured(): boolean {
@@ -2053,12 +2353,49 @@ function verifyCredentials(usernameInput: string, passwordInput: string): string
   return userOk && passOk ? record.username : null;
 }
 
-function createSessionToken(username: string): string {
+function createSessionToken(username: string, rememberMe = true): string {
   const raw = crypto.randomBytes(32).toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(raw).digest('base64url').slice(0, 16);
   const token = `${raw}.${sig}`;
-  activeSessions.set(token, { username, expiresAt: Date.now() + SESSION_TTL_MS });
+  const ttl = rememberMe ? REMEMBER_SESSION_TTL_MS : SESSION_TTL_MS;
+  activeSessions.set(hashSessionToken(token), {
+    username,
+    expiresAt: Date.now() + ttl,
+    persistent: rememberMe,
+  });
+  if (rememberMe) {
+    savePersistentSessionsToDisk();
+  }
   return token;
+}
+
+function revokeSessionToken(token: string): void {
+  if (!token) return;
+  const tokenHash = hashSessionToken(token);
+  const prev = activeSessions.get(tokenHash);
+  activeSessions.delete(tokenHash);
+  if (prev?.persistent) {
+    savePersistentSessionsToDisk();
+  }
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const raw = String(req.headers.cookie || '');
+  if (!raw) return {};
+  const out: Record<string, string> = {};
+  for (const part of raw.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
 }
 
 function getBearerToken(req: Request): string {
@@ -2067,12 +2404,56 @@ function getBearerToken(req: Request): string {
   return authHeader.slice(7).trim();
 }
 
+function getRequestToken(req: Request): string {
+  return getBearerToken(req) || parseCookies(req)[SESSION_COOKIE_NAME] || '';
+}
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (proto === 'https') return true;
+  const cfVisitor = String(req.headers['cf-visitor'] || '').toLowerCase();
+  return cfVisitor.includes('"https"');
+}
+
+function setSessionCookie(res: Response, req: Request, token: string, rememberMe: boolean): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+  ];
+  if (rememberMe) {
+    parts.push(`Max-Age=${Math.floor(REMEMBER_SESSION_TTL_MS / 1000)}`);
+  }
+  if (isHttpsRequest(req)) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(res: Response, req: Request): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
 function isValidSessionToken(token: string): boolean {
   if (!token) return false;
-  const entry = activeSessions.get(token);
+  const tokenHash = hashSessionToken(token);
+  const entry = activeSessions.get(tokenHash);
   if (!entry) return false;
   if (entry.expiresAt < Date.now()) {
-    activeSessions.delete(token);
+    activeSessions.delete(tokenHash);
+    if (entry.persistent) savePersistentSessionsToDisk();
     return false;
   }
   return true;
@@ -2414,7 +2795,7 @@ async function startServer() {
     const passwordEnabled = isPasswordConfigured();
     const viaTunnel = isExternalTunnelRequest(req);
     const blockedExternalUnsecured = viaTunnel && !passwordEnabled;
-    const token = getBearerToken(req);
+    const token = getRequestToken(req);
     const authenticated = passwordEnabled
       ? isValidSessionToken(token)
       : !blockedExternalUnsecured;
@@ -2457,6 +2838,7 @@ async function startServer() {
 
     const username = typeof req.body?.username === 'string' ? req.body.username : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const rememberMe = req.body?.rememberMe !== false;
     const verifiedUser = verifyCredentials(username, password);
     if (!verifiedUser) {
       const nextCount = (failState?.count || 0) + 1;
@@ -2469,7 +2851,8 @@ async function startServer() {
     }
 
     loginFailures.delete(clientIp);
-    const token = createSessionToken(verifiedUser);
+    const token = createSessionToken(verifiedUser, rememberMe);
+    setSessionCookie(res, req, token, rememberMe);
     res.json({
       ok: true,
       username: verifiedUser,
@@ -2479,8 +2862,9 @@ async function startServer() {
   });
 
   app.post('/api/auth/logout', (req: Request, res: Response) => {
-    const token = getBearerToken(req);
-    if (token) activeSessions.delete(token);
+    const token = getRequestToken(req);
+    revokeSessionToken(token);
+    clearSessionCookie(res, req);
     res.json({ ok: true });
   });
 
@@ -2501,7 +2885,7 @@ async function startServer() {
       return;
     }
 
-    if (configured && !isValidSessionToken(getBearerToken(req))) {
+    if (configured && !isValidSessionToken(getRequestToken(req))) {
       res.status(401).json({ error: 'Autentificare necesară pentru modificarea contului.' });
       return;
     }
@@ -2515,6 +2899,7 @@ async function startServer() {
         return;
       }
       clearAuthRecord();
+      clearSessionCookie(res, req);
       res.json({ ok: true, passwordEnabled: false });
       return;
     }
@@ -2535,8 +2920,9 @@ async function startServer() {
     }
 
     saveAuthRecord(username, password);
-    activeSessions.clear();
-    const token = createSessionToken(username);
+    clearAllSessions();
+    const token = createSessionToken(username, true);
+    setSessionCookie(res, req, token, true);
     res.json({
       ok: true,
       passwordEnabled: true,
@@ -2566,15 +2952,18 @@ async function startServer() {
       return;
     }
 
-    const bearer = getBearerToken(req);
-    if (isValidSessionToken(bearer)) {
+    const reqToken = getRequestToken(req);
+    if (isValidSessionToken(reqToken)) {
       next();
       return;
     }
 
     const isMediaReadRoute =
       req.method === 'GET' &&
-      (req.path === '/stream' || req.path === '/poster' || req.path === '/subtitle');
+      (req.path === '/stream' ||
+        req.path === '/poster' ||
+        req.path === '/subtitle' ||
+        req.path === '/subtitle/cues');
     if (isMediaReadRoute && verifyMediaTicket(String(req.query.mt || ''))) {
       next();
       return;
@@ -2645,10 +3034,12 @@ async function startServer() {
         return;
       }
       saveAuthRecord(setupUsername, setupPassword);
-      activeSessions.clear();
+      clearAllSessions();
+      const issuedToken = createSessionToken(setupUsername, true);
+      setSessionCookie(res, req, issuedToken, true);
       newlyIssuedAuth = {
         username: setupUsername,
-        token: createSessionToken(setupUsername),
+        token: issuedToken,
         mediaToken: createMediaTicket(),
       };
     }
@@ -2918,7 +3309,7 @@ async function startServer() {
     const store = loadMetadataStore();
     let updated = 0;
 
-    // Group episodes of the same series so we enrich a show in 1 lookup instead of 100+
+    // Group episodes of the same series (Pass 1 + Pass 2 multi-episode folders)
     const groups = new Map<
       string,
       {
@@ -2929,34 +3320,79 @@ async function startServer() {
         items: typeof items;
       }
     >();
+    const folderToSeriesKey = new Map<string, string>();
+    const pass1Unmatched: typeof items = [];
 
-    for (const item of items) {
-      if (videoId && item.id !== videoId) {
-        const targetItem = items.find((i) => i.id === videoId);
-        if (!targetItem) continue;
-        const targetInfo = extractServerSeriesInfo(targetItem.title, targetItem.folder);
-        const itemInfo = extractServerSeriesInfo(item.title, item.folder);
-        if (!targetInfo.isSeries || !itemInfo.isSeries || targetInfo.seriesKey !== itemInfo.seriesKey) {
-          continue;
-        }
-      }
-      const sInfo = extractServerSeriesInfo(item.title, item.folder);
-      const groupKey = sInfo.isSeries ? `series:${sInfo.seriesKey}` : `movie:${item.id}`;
+    const addItemToGroup = (
+      groupKey: string,
+      searchTitle: string,
+      isSeries: boolean,
+      seriesKey: string,
+      item: (typeof items)[number],
+    ) => {
       let g = groups.get(groupKey);
       if (!g) {
         g = {
-          searchTitle: sInfo.isSeries ? sInfo.seriesTitle : item.title,
-          isSeries: sInfo.isSeries,
-          seriesKey: sInfo.seriesKey,
+          searchTitle,
+          isSeries,
+          seriesKey,
           yearHint: item.year || extractYearFromText(item.filename),
           items: [],
         };
         groups.set(groupKey, g);
       }
       g.items.push(item);
+    };
+
+    for (const item of items) {
+      const sInfo = extractServerSeriesInfo(item.title, item.folder);
+      const fInfo = getShowFolderInfoServer(item.folder);
+      if (sInfo.isSeries) {
+        addItemToGroup(`series:${sInfo.seriesKey}`, sInfo.seriesTitle, true, sInfo.seriesKey, item);
+        if (fInfo.hasDedicatedShowFolder && fInfo.showFolderPath) {
+          folderToSeriesKey.set(fInfo.showFolderPath.toLowerCase(), sInfo.seriesKey);
+        }
+      } else {
+        pass1Unmatched.push(item);
+      }
     }
 
-    for (const group of groups.values()) {
+    const folderBuckets = new Map<string, typeof items>();
+    for (const item of pass1Unmatched) {
+      const fInfo = getShowFolderInfoServer(item.folder);
+      const fLower = fInfo.showFolderPath.toLowerCase();
+      const existingKey = fLower ? folderToSeriesKey.get(fLower) : undefined;
+      if (existingKey) {
+        addItemToGroup(`series:${existingKey}`, fInfo.showFolderName || item.title, true, existingKey, item);
+      } else if (fInfo.hasDedicatedShowFolder && fLower) {
+        const list = folderBuckets.get(fLower) || [];
+        list.push(item);
+        folderBuckets.set(fLower, list);
+      } else {
+        addItemToGroup(`movie:${item.id}`, item.title, false, item.id, item);
+      }
+    }
+
+    for (const bucket of folderBuckets.values()) {
+      const firstFInfo = getShowFolderInfoServer(bucket[0].folder);
+      if (bucket.length >= 2 || typeof firstFInfo.folderSeason === 'number') {
+        const sTitle = firstFInfo.showFolderName || bucket[0].title;
+        const sKey = normalizeSeriesKey(sTitle) || sTitle.toLowerCase();
+        for (const it of bucket) {
+          addItemToGroup(`series:${sKey}`, sTitle, true, sKey, it);
+        }
+      } else {
+        for (const it of bucket) {
+          addItemToGroup(`movie:${it.id}`, it.title, false, it.id, it);
+        }
+      }
+    }
+
+    const filteredGroups = videoId
+      ? Array.from(groups.values()).filter((g) => g.items.some((i) => i.id === videoId))
+      : Array.from(groups.values());
+
+    for (const group of filteredGroups) {
       const rep = group.items[0];
       const repHasLocalPoster = Boolean(rep.posterUrl && rep.posterUrl.startsWith('/api/poster'));
       const repHasGenres = Boolean(rep.genres && rep.genres.length > 0);
@@ -3118,6 +3554,26 @@ async function startServer() {
     res.send(vtt);
   });
 
+  app.get('/api/subtitle/cues', (req: Request, res: Response) => {
+    const id = String(req.query.id || '');
+    const offset = Number(req.query.offset || 0) || 0;
+    const cfg = loadConfig();
+    const filePath = decodeId(id);
+    if (!filePath || !isInsideAllowedDirs(filePath, cfg.mediaDirs)) {
+      res.status(403).json({ error: 'Acces refuzat' });
+      return;
+    }
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Subtitrarea nu a fost găsită' });
+      return;
+    }
+    const buf = fs.readFileSync(filePath);
+    const decoded = decodeSubtitleBuffer(buf);
+    const cues = parseSubtitleToCues(decoded, offset, true);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ cues, offsetSec: offset });
+  });
+
   app.post('/api/subtitle/convert-preview', (req: Request, res: Response) => {
     const { contentBase64, offsetSeconds = 0 } = req.body || {};
     if (!contentBase64 || typeof contentBase64 !== 'string') {
@@ -3126,8 +3582,10 @@ async function startServer() {
     }
     const buf = Buffer.from(contentBase64, 'base64');
     const decoded = decodeSubtitleBuffer(buf);
-    const vtt = convertToWebVtt(decoded, Number(offsetSeconds) || 0, true);
-    res.json({ vtt });
+    const offsetNum = Number(offsetSeconds) || 0;
+    const vtt = convertToWebVtt(decoded, offsetNum, true);
+    const cues = parseSubtitleToCues(decoded, offsetNum, true);
+    res.json({ vtt, cues });
   });
 
   app.post('/api/subtitle/upload', (req: Request, res: Response) => {
@@ -3142,20 +3600,30 @@ async function startServer() {
       res.status(400).json({ error: 'Conținut subtitrare lipsă' });
       return;
     }
-    const ext = path.extname(String(originalFilename)).toLowerCase() === '.vtt' ? '.vtt' : '.srt';
     const cleanLang = String(lang).replace(/[^a-z]/gi, '').toLowerCase() || 'ro';
-    const videoDir = path.dirname(videoPath);
-    const videoBase = path.basename(videoPath, path.extname(videoPath));
-    const targetPath = path.join(videoDir, `${videoBase}.${cleanLang}${ext}`);
-
     const rawBuf = Buffer.from(contentBase64, 'base64');
-    const decoded = normalizeRomanianCedillas(decodeSubtitleBuffer(rawBuf));
-    fs.writeFileSync(targetPath, decoded, 'utf8');
+    const decoded = decodeSubtitleBuffer(rawBuf);
+    const parsedCues = parseSubtitleToCues(decoded, 0, cleanLang === 'ro');
+    if (parsedCues.length < 1) {
+      res.status(400).json({ error: 'Fișierul selectat nu conține replici de subtitrare valide.' });
+      return;
+    }
+    const origExt = path.extname(String(originalFilename)).toLowerCase();
+    const targetPath =
+      origExt === '.vtt'
+        ? path.join(path.dirname(videoPath), `${path.basename(videoPath, path.extname(videoPath))}.${cleanLang}.vtt`)
+        : saveSubtitleTextNextToVideo(videoPath, cleanLang, normalizeSrtContent(decoded, cleanLang === 'ro'));
+
+    if (origExt === '.vtt') {
+      fs.writeFileSync(targetPath, normalizeRomanianCedillas(decoded), 'utf8');
+    }
+    enqueueSubtitleMux(videoPath, targetPath, cleanLang);
 
     res.json({
       ok: true,
       filename: path.basename(targetPath),
       id: encodeId(targetPath),
+      embeddedQueued: true,
     });
   });
 
@@ -3268,15 +3736,19 @@ async function startServer() {
           if (match) {
             const rawBuf = await downloadRegieLiveZipAsSrtBuffer(match.downloadUrl, match.refererUrl);
             const srtText = normalizeSrtContent(decodeSubtitleBuffer(rawBuf), true);
-            const targetPath = saveSubtitleTextNextToVideo(videoPath, cleanLang, srtText);
-            res.json({
-              ok: true,
-              provider: 'regielive',
-              translated: false,
-              filename: path.basename(targetPath),
-              subtitles: collectSubtitlesForVideo(videoPath),
-            });
-            return;
+            if (parseSubtitleToCues(srtText, 0, true).length >= 2) {
+              const targetPath = saveSubtitleTextNextToVideo(videoPath, cleanLang, srtText);
+              enqueueSubtitleMux(videoPath, targetPath, cleanLang);
+              res.json({
+                ok: true,
+                provider: 'regielive',
+                translated: false,
+                embeddedQueued: true,
+                filename: path.basename(targetPath),
+                subtitles: collectSubtitlesForVideo(videoPath),
+              });
+              return;
+            }
           }
         }
       } catch {
@@ -3303,19 +3775,25 @@ async function startServer() {
 
     if (imdbId) {
       const freeRows = await fetchFreeStremioSubtitles(imdbId, cleanLang, epNums.season, epNums.episode);
-      for (const row of freeRows.slice(0, 3)) {
+      for (const row of freeRows.slice(0, 4)) {
         if (!row.downloadUrl) continue;
         try {
           const subRes = await fetch(row.downloadUrl, { signal: AbortSignal.timeout(10000) });
           if (!subRes.ok) continue;
-          const rawBuf = Buffer.from(await subRes.arrayBuffer());
+          let rawBuf: Buffer = Buffer.from(await subRes.arrayBuffer());
           if (rawBuf.length < 30) continue;
+          if (rawBuf[0] === 0x50 && rawBuf[1] === 0x4b) {
+            rawBuf = await extractSubtitleFromZipBuffer(rawBuf);
+          }
           const decoded = normalizeSrtContent(decodeSubtitleBuffer(rawBuf), cleanLang === 'ro');
+          if (parseSubtitleToCues(decoded, 0, cleanLang === 'ro').length < 2) continue;
           const targetPath = saveSubtitleTextNextToVideo(videoPath, cleanLang, decoded);
+          enqueueSubtitleMux(videoPath, targetPath, cleanLang);
           res.json({
             ok: true,
             provider: 'opensubtitles-v3',
             translated: false,
+            embeddedQueued: true,
             filename: path.basename(targetPath),
             subtitles: collectSubtitlesForVideo(videoPath),
           });
@@ -3352,15 +3830,20 @@ async function startServer() {
           cleanLang,
           Boolean(autoTranslate && cleanLang === 'ro'),
         );
-        const targetPath = saveSubtitleTextNextToVideo(videoPath, cleanLang, fetched.srtText);
-        res.json({
-          ok: true,
-          provider: 'subtitlecat',
-          translated: fetched.translated,
-          filename: path.basename(targetPath),
-          subtitles: collectSubtitlesForVideo(videoPath),
-        });
-        return;
+        const normalizedFetched = normalizeSrtContent(fetched.srtText, cleanLang === 'ro');
+        if (parseSubtitleToCues(normalizedFetched, 0, cleanLang === 'ro').length >= 2) {
+          const targetPath = saveSubtitleTextNextToVideo(videoPath, cleanLang, normalizedFetched);
+          enqueueSubtitleMux(videoPath, targetPath, cleanLang);
+          res.json({
+            ok: true,
+            provider: 'subtitlecat',
+            translated: fetched.translated,
+            embeddedQueued: true,
+            filename: path.basename(targetPath),
+            subtitles: collectSubtitlesForVideo(videoPath),
+          });
+          return;
+        }
       }
     } catch {
       // fall through to subliminal
@@ -3374,7 +3857,17 @@ async function startServer() {
         { timeout: 25000 },
       );
       const subs = collectSubtitlesForVideo(videoPath);
-      res.json({ ok: true, output: `${stdout}\n${stderr}`.trim(), subtitles: subs });
+      const latestSub = subs.find((s) => s.lang === cleanLang) || subs[0];
+      if (latestSub) {
+        const decodedSubPath = decodeId(latestSub.id);
+        if (decodedSubPath) enqueueSubtitleMux(videoPath, decodedSubPath, latestSub.lang);
+      }
+      res.json({
+        ok: true,
+        output: `${stdout}\n${stderr}`.trim(),
+        embeddedQueued: Boolean(latestSub),
+        subtitles: subs,
+      });
     } catch {
       res.status(404).json({
         error: `Nu am găsit subtitrare online în ${cleanLang === 'ro' ? 'română' : 'engleză'} pentru „${cleanedTitle}”. Poți căuta manual în tab-ul Subtitrări sau genera din sunet.`,
@@ -3600,13 +4093,19 @@ async function startServer() {
           cleanLang,
           Boolean(autoTranslate && cleanLang === 'ro'),
         );
+        const normalized = normalizeSrtContent(fetched.srtText, cleanLang === 'ro');
+        if (parseSubtitleToCues(normalized, 0, cleanLang === 'ro').length < 2) {
+          throw new Error('Subtitrarea descărcată nu conține replici valide.');
+        }
         const savedLang = fetched.translated || fetched.sourceLang === 'ro' ? 'ro' : cleanLang === 'en' ? 'en' : 'en';
-        const targetPath = saveSubtitleTextNextToVideo(videoPath, savedLang, fetched.srtText);
+        const targetPath = saveSubtitleTextNextToVideo(videoPath, savedLang, normalized);
+        enqueueSubtitleMux(videoPath, targetPath, savedLang);
         res.json({
           ok: true,
           filename: path.basename(targetPath),
           id: encodeId(targetPath),
           translated: fetched.translated,
+          embeddedQueued: true,
         });
         return;
       }
@@ -3670,13 +4169,18 @@ async function startServer() {
         srtText = await translateSrtContent(srtText, 'ro');
         translated = true;
       }
+      if (parseSubtitleToCues(srtText, 0, cleanLang === 'ro').length < 2) {
+        throw new Error('Subtitrarea descărcată este goală sau într-un format corupt.');
+      }
 
       const targetPath = saveSubtitleTextNextToVideo(videoPath, cleanLang, srtText);
+      enqueueSubtitleMux(videoPath, targetPath, cleanLang);
       res.json({
         ok: true,
         filename: path.basename(targetPath),
         id: encodeId(targetPath),
         translated,
+        embeddedQueued: true,
       });
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'Eroare descărcare subtitrare' });
@@ -3746,10 +4250,12 @@ async function startServer() {
 
       if (targetVideoPath && (subtitleId || saveToNas)) {
         const savedPath = saveSubtitleTextNextToVideo(targetVideoPath, cleanLang, translatedSrt);
+        enqueueSubtitleMux(targetVideoPath, savedPath, cleanLang);
         res.json({
           ok: true,
           filename: path.basename(savedPath),
           id: encodeId(savedPath),
+          embeddedQueued: true,
           translatedSrtBase64,
           vtt,
         });
@@ -3799,18 +4305,53 @@ async function startServer() {
     try {
       const cfg = loadConfig();
       const { items } = scanLibrary(cfg.mediaDirs);
-      const episodes = items
-        .map((it) => {
-          const info = extractServerSeriesInfo(it.title, it.folder);
-          const nums = extractServerEpisodeNumbers(it.title);
-          return { it, info, nums };
-        })
-        .filter((x) => x.info.isSeries && x.info.seriesKey === job.seriesKey)
-        .sort(
-          (a, b) =>
-            (a.nums.season || 0) - (b.nums.season || 0) ||
-            (a.nums.episode || 0) - (b.nums.episode || 0),
-        );
+      const episodePool: Array<{
+        it: (typeof items)[number];
+        nums: { season?: number; episode?: number };
+      }> = [];
+      const folderCounts = new Map<string, number>();
+      for (const it of items) {
+        const fi = getShowFolderInfoServer(it.folder);
+        if (fi.hasDedicatedShowFolder && fi.showFolderPath) {
+          const fl = fi.showFolderPath.toLowerCase();
+          folderCounts.set(fl, (folderCounts.get(fl) || 0) + 1);
+        }
+      }
+      for (const it of items) {
+        const info = extractServerSeriesInfo(it.title, it.folder);
+        const fi = getShowFolderInfoServer(it.folder);
+        const nums = extractServerEpisodeNumbers(it.title);
+        const fKey = fi.showFolderName ? normalizeSeriesKey(fi.showFolderName) : '';
+        const inMultiFolder =
+          fi.hasDedicatedShowFolder &&
+          ((folderCounts.get(fi.showFolderPath.toLowerCase()) || 0) >= 2 || typeof fi.folderSeason === 'number');
+        const matchesKey =
+          (info.isSeries && info.seriesKey === job.seriesKey) ||
+          (inMultiFolder && fKey === job.seriesKey);
+        if (matchesKey) {
+          episodePool.push({
+            it,
+            nums: {
+              season: nums.season ?? fi.folderSeason,
+              episode: nums.episode,
+            },
+          });
+        }
+      }
+      const episodes = episodePool.sort(
+        (a, b) =>
+          (a.nums.season || 0) - (b.nums.season || 0) ||
+          (a.nums.episode || 0) - (b.nums.episode || 0) ||
+          a.it.title.localeCompare(b.it.title, 'ro', { numeric: true }),
+      );
+      episodes.forEach((ep, idx) => {
+        if (typeof ep.nums.episode !== 'number') {
+          ep.nums.episode = idx + 1;
+        }
+        if (typeof ep.nums.season !== 'number') {
+          ep.nums.season = 1;
+        }
+      });
 
       job.totalEpisodes = episodes.length;
       if (episodes.length === 0) {
@@ -3901,9 +4442,12 @@ async function startServer() {
               job.stage = `${epCode} · Descărcare RegieLive (RO)...`;
               const rawBuf = await downloadRegieLiveZipAsSrtBuffer(rlMatch.downloadUrl, rlMatch.refererUrl);
               const srtText = normalizeSrtContent(decodeSubtitleBuffer(rawBuf), true);
-              saveSubtitleTextNextToVideo(videoPath, job.lang, srtText);
-              job.downloadedCount++;
-              handled = true;
+              if (parseSubtitleToCues(srtText, 0, true).length >= 2) {
+                const savedSubPath = saveSubtitleTextNextToVideo(videoPath, job.lang, srtText);
+                enqueueSubtitleMux(videoPath, savedSubPath, job.lang);
+                job.downloadedCount++;
+                handled = true;
+              }
             } catch {
               // fallback to SubtitleCat below
             }
@@ -3925,10 +4469,14 @@ async function startServer() {
                 job.lang,
                 job.lang === 'ro',
               );
-              saveSubtitleTextNextToVideo(videoPath, job.lang, fetched.srtText);
-              job.downloadedCount++;
-              if (fetched.translated) job.translatedCount++;
-              handled = true;
+              const norm = normalizeSrtContent(fetched.srtText, job.lang === 'ro');
+              if (parseSubtitleToCues(norm, 0, job.lang === 'ro').length >= 2) {
+                const savedSubPath = saveSubtitleTextNextToVideo(videoPath, job.lang, norm);
+                enqueueSubtitleMux(videoPath, savedSubPath, job.lang);
+                job.downloadedCount++;
+                if (fetched.translated) job.translatedCount++;
+                handled = true;
+              }
             } catch (err) {
               if (err instanceof Error && err.message.includes('limitare temporară')) {
                 job.error = err.message;
@@ -4788,6 +5336,18 @@ async function startServer() {
         // ignore chmod errors
       }
 
+      // If matching .ro.srt / .srt exists next to source video, embed it automatically in the new MP4
+      try {
+        const matchedSubs = collectSubtitlesForVideo(job.videoPath);
+        const preferredSub = matchedSubs.find((s) => s.lang === 'ro') || matchedSubs[0];
+        if (preferredSub) {
+          const subAbs = decodeId(preferredSub.id);
+          if (subAbs) enqueueSubtitleMux(finalOut, subAbs, preferredSub.lang);
+        }
+      } catch {
+        // non-fatal
+      }
+
       if (job.deleteOriginal && path.resolve(finalOut) !== path.resolve(job.videoPath)) {
         try {
           fs.unlinkSync(job.videoPath);
@@ -4821,6 +5381,124 @@ async function startServer() {
         void processNextConversionJob();
       }
     }
+  }
+
+  // Serial background queue to automatically soft-mux subtitles inside MP4/MKV files (-c:v copy -c:a copy)
+  interface MuxJob {
+    videoPath: string;
+    subPath: string;
+    lang: string;
+  }
+  const muxQueue: MuxJob[] = [];
+  let activeMuxRunning = false;
+
+  async function processNextMuxJob(): Promise<void> {
+    if (activeMuxRunning || muxQueue.length === 0) return;
+    const job = muxQueue.shift();
+    if (!job) return;
+    activeMuxRunning = true;
+
+    const ext = path.extname(job.videoPath).toLowerCase();
+    const supported = ext === '.mp4' || ext === '.m4v' || ext === '.mov' || ext === '.mkv';
+    if (!supported || !fs.existsSync(job.videoPath) || !fs.existsSync(job.subPath)) {
+      activeMuxRunning = false;
+      void processNextMuxJob();
+      return;
+    }
+
+    let tmpSrt = '';
+    let tmpVideo = '';
+    try {
+      const hasFfmpeg = await isFfmpegInstalled();
+      if (!hasFfmpeg) return;
+
+      const subRaw = decodeSubtitleBuffer(fs.readFileSync(job.subPath));
+      const cleanSrt = normalizeSrtContent(subRaw, job.lang === 'ro');
+      if (parseSubtitleToCues(cleanSrt, 0, job.lang === 'ro').length < 1) return;
+
+      const dir = path.dirname(job.videoPath);
+      const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      tmpSrt = path.join(dir, `.cinenas.muxsub.${stamp}.srt`);
+      tmpVideo = path.join(dir, `.cinenas.muxvid.${stamp}${ext}`);
+      fs.writeFileSync(tmpSrt, cleanSrt, 'utf8');
+
+      const origSize = fs.statSync(job.videoPath).size;
+      const isoLang = job.lang === 'en' ? 'eng' : 'rum';
+      const titleLabel = job.lang === 'en' ? 'English' : 'Română';
+      const subCodec = ext === '.mkv' ? 'srt' : 'mov_text';
+
+      const args = [
+        '-y',
+        '-i',
+        job.videoPath,
+        '-sub_charenc',
+        'UTF-8',
+        '-i',
+        tmpSrt,
+        '-map_metadata',
+        '0',
+        '-map',
+        '0:v',
+        '-map',
+        '0:a?',
+        '-map',
+        '1:0',
+        '-c:v',
+        'copy',
+        '-c:a',
+        'copy',
+        '-c:s',
+        subCodec,
+        '-metadata:s:s:0',
+        `language=${isoLang}`,
+        '-metadata:s:s:0',
+        `title=${titleLabel}`,
+        '-disposition:s:0',
+        'default',
+        ...(ext === '.mp4' || ext === '.m4v' || ext === '.mov' ? ['-movflags', '+faststart'] : []),
+        tmpVideo,
+      ];
+
+      await execFileAsync(resolveFfmpegBin(), args, { timeout: 240_000 });
+      if (fs.existsSync(tmpVideo)) {
+        const outSize = fs.statSync(tmpVideo).size;
+        if (outSize >= Math.floor(origSize * 0.85)) {
+          fs.renameSync(tmpVideo, job.videoPath);
+          try {
+            fs.chmodSync(job.videoPath, 0o666);
+          } catch {
+            // ignore chmod failure
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: .ro.srt sidecar remains saved safely on NAS
+    } finally {
+      try {
+        if (tmpSrt && fs.existsSync(tmpSrt)) fs.unlinkSync(tmpSrt);
+        if (tmpVideo && fs.existsSync(tmpVideo)) fs.unlinkSync(tmpVideo);
+      } catch {
+        // ignore cleanup error
+      }
+      activeMuxRunning = false;
+      if (muxQueue.length > 0) {
+        void processNextMuxJob();
+      }
+    }
+  }
+
+  function enqueueSubtitleMux(videoPath: string, subPath: string, lang: string): void {
+    const ext = path.extname(videoPath).toLowerCase();
+    if (ext !== '.mp4' && ext !== '.m4v' && ext !== '.mov' && ext !== '.mkv') return;
+    const resolvedVideo = path.resolve(videoPath);
+    // Replace any pending mux task for the same video so latest subtitle wins
+    for (let i = muxQueue.length - 1; i >= 0; i--) {
+      if (path.resolve(muxQueue[i].videoPath) === resolvedVideo) {
+        muxQueue.splice(i, 1);
+      }
+    }
+    muxQueue.push({ videoPath: resolvedVideo, subPath: path.resolve(subPath), lang });
+    void processNextMuxJob();
   }
 
   app.get('/api/convert/status', async (_req: Request, res: Response) => {
@@ -5444,6 +6122,9 @@ async function startServer() {
 
       if (!fs.existsSync(job.outputPath)) {
         fs.writeFileSync(job.outputPath, cuesToSrt(allCues), 'utf8');
+      }
+      if (allCues.length > 0) {
+        enqueueSubtitleMux(job.videoPath, job.outputPath, job.lang);
       }
       job.progress = 100;
       job.status = 'done';
