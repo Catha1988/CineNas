@@ -6294,29 +6294,80 @@ async function startServer() {
     }
   });
 
-  app.post('/api/library/delete', (req: Request, res: Response) => {
-    const { videoId } = req.body || {};
-    const cfg = loadConfig();
-    const idStr = String(videoId || '');
-    const videoPath = decodeId(idStr);
+  function cleanupEmptyMovieOrSeriesDir(startDir: string, cfg: ServerConfig): void {
+    const hasAnyVideoRemaining = (targetDir: string, depth = 0): boolean => {
+      if (depth > 3) return true;
+      const entries = fs.readdirSync(targetDir, { withFileTypes: true });
+      for (const e of entries) {
+        if (e.isFile() && VIDEO_EXTS.has(path.extname(e.name).toLowerCase())) return true;
+        if (e.isDirectory() && hasAnyVideoRemaining(path.join(targetDir, e.name), depth + 1)) return true;
+      }
+      return false;
+    };
 
+    let currentDir = path.resolve(startDir);
+    for (let level = 0; level < 2; level++) {
+      try {
+        const isRoot = cfg.mediaDirs.some((d) => path.resolve(d) === currentDir);
+        const isGenreFolder = KNOWN_RO_GENRES.has(translateGenre(path.basename(currentDir)));
+        if (isRoot || isGenreFolder || !fs.existsSync(currentDir)) break;
+        if (hasAnyVideoRemaining(currentDir)) break;
+
+        for (const folderFile of ['cinenas-meta.json', 'cover.jpg', 'cover.png', 'poster.jpg', 'folder.jpg']) {
+          const p = path.join(currentDir, folderFile);
+          if (fs.existsSync(p)) {
+            try {
+              fs.unlinkSync(p);
+            } catch {
+              // ignore
+            }
+          }
+        }
+        for (const subDirName of ['Subs', 'Subtitles']) {
+          const sd = path.join(currentDir, subDirName);
+          if (fs.existsSync(sd) && fs.statSync(sd).isDirectory()) {
+            const remainingSubFiles = fs.readdirSync(sd);
+            if (remainingSubFiles.length === 0) {
+              try {
+                fs.rmdirSync(sd);
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+        if (fs.readdirSync(currentDir).length === 0) {
+          fs.rmdirSync(currentDir);
+          currentDir = path.dirname(currentDir);
+        } else {
+          break;
+        }
+      } catch {
+        break;
+      }
+    }
+  }
+
+  function deleteSingleVideoById(
+    idStr: string,
+    cfg: ServerConfig,
+    store: Record<string, StoredMovieMeta>,
+  ): { ok: true; filename: string } | { ok: false; status: number; error: string } {
+    const videoPath = decodeId(idStr);
     if (!videoPath || !isInsideAllowedDirs(videoPath, cfg.mediaDirs)) {
-      res.status(403).json({ error: 'Acces refuzat la fișier.' });
-      return;
+      return { ok: false, status: 403, error: 'Acces refuzat la fișier.' };
     }
 
     const resolvedVideo = path.resolve(videoPath);
     if (cfg.mediaDirs.some((d) => path.resolve(d) === resolvedVideo)) {
-      res.status(400).json({ error: 'Nu poți șterge folderul rădăcină al bibliotecii.' });
-      return;
+      return { ok: false, status: 400, error: 'Nu poți șterge folderul rădăcină al bibliotecii.' };
     }
 
     if (!fs.existsSync(resolvedVideo) || !fs.statSync(resolvedVideo).isFile()) {
-      res.status(404).json({ error: 'Fișierul video nu mai există pe disc.' });
-      return;
+      return { ok: false, status: 404, error: 'Fișierul video nu mai există pe disc.' };
     }
 
-    // Cancel any queued or active converter/subtitle-gen jobs for this file before unlinking
+    // Cancel any queued or active converter/subtitle-gen/mux jobs for this file before unlinking
     for (let i = convertQueue.length - 1; i >= 0; i--) {
       if (path.resolve(convertQueue[i].videoPath) === resolvedVideo) {
         convertQueue.splice(i, 1);
@@ -6347,6 +6398,12 @@ async function startServer() {
       }
     }
 
+    for (let i = muxQueue.length - 1; i >= 0; i--) {
+      if (path.resolve(muxQueue[i].videoPath) === resolvedVideo) {
+        muxQueue.splice(i, 1);
+      }
+    }
+
     const dir = path.dirname(resolvedVideo);
     const videoBase = path.basename(resolvedVideo, path.extname(resolvedVideo));
     const videoBaseLower = videoBase.toLowerCase();
@@ -6354,10 +6411,11 @@ async function startServer() {
     try {
       fs.unlinkSync(resolvedVideo);
     } catch (err) {
-      res.status(500).json({
+      return {
+        ok: false,
+        status: 500,
         error: err instanceof Error ? `Nu s-a putut șterge fișierul: ${err.message}` : 'Nu s-a putut șterge fișierul.',
-      });
-      return;
+      };
     }
 
     // Clean up same-basename sidecars (poster, metadata, subtitles)
@@ -6382,60 +6440,34 @@ async function startServer() {
       // best-effort sidecar cleanup
     }
 
-    // If this was inside a dedicated movie subfolder with no other videos, clean up folder metadata/empty folder
-    try {
-      const isRoot = cfg.mediaDirs.some((d) => path.resolve(d) === path.resolve(dir));
-      const isGenreFolder = KNOWN_RO_GENRES.has(translateGenre(path.basename(dir)));
-      if (!isRoot && !isGenreFolder && fs.existsSync(dir)) {
-        const hasAnyVideoRemaining = (targetDir: string, depth = 0): boolean => {
-          if (depth > 3) return true;
-          const entries = fs.readdirSync(targetDir, { withFileTypes: true });
-          for (const e of entries) {
-            if (e.isFile() && VIDEO_EXTS.has(path.extname(e.name).toLowerCase())) return true;
-            if (e.isDirectory() && hasAnyVideoRemaining(path.join(targetDir, e.name), depth + 1)) return true;
-          }
-          return false;
-        };
+    cleanupEmptyMovieOrSeriesDir(dir, cfg);
 
-        if (!hasAnyVideoRemaining(dir)) {
-          for (const folderFile of ['cinenas-meta.json', 'cover.jpg', 'cover.png', 'poster.jpg', 'folder.jpg']) {
-            const p = path.join(dir, folderFile);
-            if (fs.existsSync(p)) {
-              try {
-                fs.unlinkSync(p);
-              } catch {
-                // ignore
-              }
-            }
-          }
-          for (const subDirName of ['Subs', 'Subtitles']) {
-            const sd = path.join(dir, subDirName);
-            if (fs.existsSync(sd) && fs.statSync(sd).isDirectory()) {
-              const remainingSubFiles = fs.readdirSync(sd);
-              if (remainingSubFiles.length === 0) {
-                try {
-                  fs.rmdirSync(sd);
-                } catch {
-                  // ignore
-                }
-              }
-            }
-          }
-          if (fs.readdirSync(dir).length === 0) {
-            fs.rmdirSync(dir);
-          }
-        }
-      }
+    if (idStr in store) {
+      delete store[idStr];
+    }
+
+    return { ok: true, filename: path.basename(resolvedVideo) };
+  }
+
+  app.post('/api/library/delete', (req: Request, res: Response) => {
+    const { videoId } = req.body || {};
+    const cfg = loadConfig();
+    const idStr = String(videoId || '');
+    let store: Record<string, StoredMovieMeta> = {};
+    try {
+      store = loadMetadataStore();
     } catch {
-      // ignore folder cleanup errors
+      store = {};
+    }
+
+    const result = deleteSingleVideoById(idStr, cfg, store);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
     }
 
     try {
-      const store = loadMetadataStore();
-      if (idStr in store) {
-        delete store[idStr];
-        saveMetadataStore(store);
-      }
+      saveMetadataStore(store);
     } catch {
       // ignore metadata store cleanup errors
     }
@@ -6443,7 +6475,78 @@ async function startServer() {
     const refreshed = scanLibrary(cfg.mediaDirs);
     res.json({
       ok: true,
-      deletedFilename: path.basename(resolvedVideo),
+      deletedFilename: result.filename,
+      items: refreshed.items,
+      storage: refreshed.storage,
+    });
+  });
+
+  app.post('/api/library/delete-batch', (req: Request, res: Response) => {
+    const { videoIds, seriesKeys } = req.body || {};
+    if (!Array.isArray(videoIds) || videoIds.length === 0) {
+      res.status(400).json({ error: 'Selectează cel puțin un film sau serial pentru ștergere.' });
+      return;
+    }
+
+    const uniqueIds = Array.from(
+      new Set(videoIds.map((v) => String(v || '').trim()).filter(Boolean)),
+    );
+    if (uniqueIds.length === 0) {
+      res.status(400).json({ error: 'Lista de fișiere selectate este goală.' });
+      return;
+    }
+
+    const cfg = loadConfig();
+    let store: Record<string, StoredMovieMeta> = {};
+    try {
+      store = loadMetadataStore();
+    } catch {
+      store = {};
+    }
+
+    const deletedIds: string[] = [];
+    const errors: string[] = [];
+
+    for (const idStr of uniqueIds) {
+      const result = deleteSingleVideoById(idStr, cfg, store);
+      if (result.ok) {
+        deletedIds.push(idStr);
+      } else {
+        errors.push(result.error);
+      }
+    }
+
+    if (Array.isArray(seriesKeys)) {
+      for (const sk of seriesKeys) {
+        const keyStr = String(sk || '').trim();
+        if (keyStr && `series:${keyStr}` in store) {
+          delete store[`series:${keyStr}`];
+        }
+      }
+    }
+
+    try {
+      saveMetadataStore(store);
+    } catch {
+      // ignore metadata store cleanup errors
+    }
+
+    const refreshed = scanLibrary(cfg.mediaDirs);
+    if (deletedIds.length === 0 && errors.length > 0) {
+      res.status(400).json({
+        error: errors[0] || 'Nu s-au putut șterge fișierele selectate.',
+        items: refreshed.items,
+        storage: refreshed.storage,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      deletedCount: deletedIds.length,
+      failedCount: errors.length,
+      deletedIds,
+      errors: errors.slice(0, 5),
       items: refreshed.items,
       storage: refreshed.storage,
     });

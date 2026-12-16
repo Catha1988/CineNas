@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowUpDown,
+  Check,
+  CheckSquare,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -183,11 +185,21 @@ export default function App() {
   const [modalBusy, setModalBusy] = useState(false);
   const [modalErr, setModalErr] = useState<string | null>(null);
 
-  // Delete movie confirmation state
-  const [deleteTarget, setDeleteTarget] = useState<MediaItem | null>(null);
+  // Delete confirmation & multi-select state
+  const [deleteDialog, setDeleteDialog] = useState<{
+    title: string;
+    subtitle: string;
+    description: string;
+    videoIds: string[];
+    seriesKeys?: string[];
+  } | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteErr, setDeleteErr] = useState<string | null>(null);
   const [deleteFeedback, setDeleteFeedback] = useState<string | null>(null);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedMovieIds, setSelectedMovieIds] = useState<string[]>([]);
+  const [selectedSeriesKeys, setSelectedSeriesKeys] = useState<string[]>([]);
+  const [selectedEpisodeIds, setSelectedEpisodeIds] = useState<string[]>([]);
 
   const fetchConfig = useCallback(async () => {
     try {
@@ -502,6 +514,7 @@ export default function App() {
       setOpenSeriesKey(null);
       setSeriesSeasonFilter('ALL');
     }
+    exitSelectionMode();
     setActiveTab(tab);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -662,28 +675,65 @@ export default function App() {
     }
   };
 
-  const handleConfirmDeleteMovie = async () => {
-    if (!deleteTarget) return;
+  const exitSelectionMode = useCallback(() => {
+    setSelectionMode(false);
+    setSelectedMovieIds([]);
+    setSelectedSeriesKeys([]);
+    setSelectedEpisodeIds([]);
+  }, []);
+
+  const openDeleteMovieDialog = (item: MediaItem) => {
+    setDeleteErr(null);
+    setDeleteDialog({
+      title: 'Șterge filmul de pe NAS',
+      subtitle: `${item.filename} · ${formatBytes(item.size)}`,
+      description: `Sigur vrei să ștergi definitiv „${item.title}”? Fișierul video, subtitrările și posterul asociat vor fi eliminate de pe disc.`,
+      videoIds: [item.id],
+    });
+  };
+
+  const openDeleteSeriesDialog = (series: SeriesFolder) => {
+    setDeleteErr(null);
+    setDeleteDialog({
+      title: 'Șterge întregul serial de pe NAS',
+      subtitle: `${series.seasons.length} ${series.seasons.length === 1 ? 'sezon' : 'sezoane'} · ${series.episodes.length} ${series.episodes.length === 1 ? 'episod' : 'episoade'} · ${formatBytes(series.totalSize)}`,
+      description: `Sigur vrei să ștergi definitiv tot folderul serialului „${series.title}”? Toate cele ${series.episodes.length} episoade, subtitrările și coperțile vor fi eliminate de pe disc.`,
+      videoIds: series.episodes.map((ep) => ep.item.id),
+      seriesKeys: [series.key],
+    });
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteDialog || deleteDialog.videoIds.length === 0) return;
     setDeleteBusy(true);
     setDeleteErr(null);
     setDeleteFeedback(null);
     try {
-      const res = await apiFetch('/api/library/delete', {
+      const res = await apiFetch('/api/library/delete-batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ videoId: deleteTarget.id }),
+        body: JSON.stringify({
+          videoIds: deleteDialog.videoIds,
+          seriesKeys: deleteDialog.seriesKeys || [],
+        }),
       });
       const json = (await res.json()) as {
         ok?: boolean;
+        deletedCount?: number;
+        failedCount?: number;
+        deletedIds?: string[];
         error?: string;
         items?: MediaItem[];
         storage?: LibraryResponse['storage'];
       };
       if (!res.ok) {
-        throw new Error(json.error || 'Nu s-a putut șterge filmul');
+        throw new Error(json.error || 'Nu s-au putut șterge fișierele');
       }
-      clearSavedProgress(deleteTarget.id);
-      if (selectedItemId === deleteTarget.id) {
+      const deletedIds = Array.isArray(json.deletedIds) ? json.deletedIds : deleteDialog.videoIds;
+      for (const vid of deletedIds) {
+        clearSavedProgress(vid);
+      }
+      if (selectedItemId && deletedIds.includes(selectedItemId)) {
         setSelectedItemId('');
         if (activeTab === 'player') {
           setActiveTab('library');
@@ -698,10 +748,16 @@ export default function App() {
       } else {
         void fetchLibrary();
       }
-      setDeleteFeedback(`Am șters „${deleteTarget.title}” de pe NAS.`);
-      setDeleteTarget(null);
+      const count = json.deletedCount ?? deletedIds.length;
+      setDeleteFeedback(
+        count === 1
+          ? 'Am șters 1 fișier de pe NAS.'
+          : `Am șters definitiv ${count} fișiere de pe NAS.`,
+      );
+      setDeleteDialog(null);
+      exitSelectionMode();
     } catch (err) {
-      setDeleteErr(err instanceof Error ? err.message : 'Eroare la ștergerea filmului');
+      setDeleteErr(err instanceof Error ? err.message : 'Eroare la ștergere');
     } finally {
       setDeleteBusy(false);
     }
@@ -1009,6 +1065,109 @@ export default function App() {
 
   const existingStorage = library.storage.filter((s) => s.exists && s.totalBytes > 0);
 
+  const toggleEntrySelection = (entry: LibraryEntry) => {
+    if (entry.kind === 'series') {
+      setSelectedSeriesKeys((prev) =>
+        prev.includes(entry.key) ? prev.filter((k) => k !== entry.key) : [...prev, entry.key],
+      );
+    } else {
+      setSelectedMovieIds((prev) =>
+        prev.includes(entry.item.id)
+          ? prev.filter((id) => id !== entry.item.id)
+          : [...prev, entry.item.id],
+      );
+    }
+  };
+
+  const toggleEpisodeSelection = (episodeId: string) => {
+    setSelectedEpisodeIds((prev) =>
+      prev.includes(episodeId) ? prev.filter((id) => id !== episodeId) : [...prev, episodeId],
+    );
+  };
+
+  const selectedLibrarySummary = useMemo(() => {
+    const videoIdSet = new Set<string>(selectedMovieIds);
+    let totalSize = 0;
+    let movieCount = 0;
+    let seriesCountSel = 0;
+
+    for (const id of selectedMovieIds) {
+      const m = library.items.find((i) => i.id === id);
+      if (m) {
+        movieCount += 1;
+        totalSize += m.size;
+      }
+    }
+
+    const activeSeriesKeys: string[] = [];
+    for (const key of selectedSeriesKeys) {
+      const s = folderEntries.find((e): e is SeriesFolder => e.kind === 'series' && e.key === key);
+      if (s) {
+        seriesCountSel += 1;
+        activeSeriesKeys.push(s.key);
+        for (const ep of s.episodes) {
+          if (!videoIdSet.has(ep.item.id)) {
+            videoIdSet.add(ep.item.id);
+            totalSize += ep.item.size;
+          }
+        }
+      }
+    }
+
+    return {
+      movieCount,
+      seriesCount: seriesCountSel,
+      seriesKeys: activeSeriesKeys,
+      videoIds: Array.from(videoIdSet),
+      totalSize,
+    };
+  }, [folderEntries, library.items, selectedMovieIds, selectedSeriesKeys]);
+
+  const selectedEpisodeSummary = useMemo(() => {
+    if (!activeSeries) return { count: 0, videoIds: [] as string[], totalSize: 0 };
+    const selectedSet = new Set(selectedEpisodeIds);
+    const matching = activeSeries.episodes.filter((ep) => selectedSet.has(ep.item.id));
+    return {
+      count: matching.length,
+      videoIds: matching.map((ep) => ep.item.id),
+      totalSize: matching.reduce((sum, ep) => sum + ep.item.size, 0),
+    };
+  }, [activeSeries, selectedEpisodeIds]);
+
+  const openDeleteSelectionDialog = () => {
+    setDeleteErr(null);
+    if (activeSeries) {
+      if (selectedEpisodeSummary.count === 0) return;
+      setDeleteDialog({
+        title: `Șterge ${selectedEpisodeSummary.count} ${selectedEpisodeSummary.count === 1 ? 'episod selectat' : 'episoade selectate'}`,
+        subtitle: `${activeSeries.title} · ${formatBytes(selectedEpisodeSummary.totalSize)}`,
+        description: `Sigur vrei să ștergi definitiv cele ${selectedEpisodeSummary.count} episoade selectate de pe NAS?`,
+        videoIds: selectedEpisodeSummary.videoIds,
+      });
+      return;
+    }
+
+    if (selectedLibrarySummary.videoIds.length === 0) return;
+    const parts: string[] = [];
+    if (selectedLibrarySummary.seriesCount > 0) {
+      parts.push(
+        `${selectedLibrarySummary.seriesCount} ${selectedLibrarySummary.seriesCount === 1 ? 'serial' : 'seriale'}`,
+      );
+    }
+    if (selectedLibrarySummary.movieCount > 0) {
+      parts.push(
+        `${selectedLibrarySummary.movieCount} ${selectedLibrarySummary.movieCount === 1 ? 'film' : 'filme'}`,
+      );
+    }
+    setDeleteDialog({
+      title: `Șterge selecția (${parts.join(' + ')})`,
+      subtitle: `${selectedLibrarySummary.videoIds.length} fișiere video · ${formatBytes(selectedLibrarySummary.totalSize)}`,
+      description: `Sigur vrei să ștergi definitiv toate elementele selectate (${parts.join(' și ')}) împreună cu subtitrările și coperțile lor de pe NAS?`,
+      videoIds: selectedLibrarySummary.videoIds,
+      seriesKeys: selectedLibrarySummary.seriesKeys,
+    });
+  };
+
   const renderEpisodeCard = (ep: SeriesEpisode) => {
     const { item } = ep;
     const prog = getSavedProgress(item.id);
@@ -1018,15 +1177,34 @@ export default function App() {
         : 0;
     const langs = Array.from(new Set(item.subtitles.map((s) => s.lang.toUpperCase())));
     const displayTitle = ep.episodeTitle || item.title;
+    const isEpSelected = selectionMode && selectedEpisodeIds.includes(item.id);
 
     return (
       <article
         key={item.id}
-        className="flex flex-col justify-between gap-3 rounded-2xl sm:rounded-xl border border-white/10 bg-[#131722] p-3.5 sm:p-4 transition-colors hover:border-white/25"
+        onClick={selectionMode ? () => toggleEpisodeSelection(item.id) : undefined}
+        className={`flex flex-col justify-between gap-3 rounded-2xl sm:rounded-xl border p-3.5 sm:p-4 transition-colors ${
+          selectionMode ? 'cursor-pointer select-none' : ''
+        } ${
+          isEpSelected
+            ? 'border-red-500 bg-red-950/25 ring-2 ring-red-500/60'
+            : 'border-white/10 bg-[#131722] hover:border-white/25'
+        }`}
       >
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
-            <span className="font-mono-tabular text-xs font-semibold text-red-400">
+            <span className="inline-flex items-center gap-2 font-mono-tabular text-xs font-semibold text-red-400">
+              {selectionMode && (
+                <span
+                  className={`inline-flex h-5 w-5 items-center justify-center rounded-md border ${
+                    isEpSelected
+                      ? 'border-red-500 bg-red-600 text-white'
+                      : 'border-white/30 bg-[#090b10] text-transparent'
+                  }`}
+                >
+                  <Check className="h-3.5 w-3.5" />
+                </span>
+              )}
               {ep.episodeCode}
             </span>
             <span className="font-mono-tabular text-[11px] text-slate-400">
@@ -1090,9 +1268,9 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => {
-              setDeleteErr(null);
-              setDeleteTarget(item);
+            onClick={(e) => {
+              e.stopPropagation();
+              openDeleteMovieDialog(item);
             }}
             aria-label={`Șterge ${ep.episodeCode}`}
             title="Șterge episodul de pe NAS"
@@ -1125,7 +1303,15 @@ export default function App() {
         : []
       : Array.from(new Set(entry.item.subtitles.map((s) => `SUB ${s.lang.toUpperCase()}`)));
 
+    const isSelected =
+      selectionMode &&
+      (isSeries ? selectedSeriesKeys.includes(entry.key) : selectedMovieIds.includes(entry.item.id));
+
     const handlePrimary = () => {
+      if (selectionMode) {
+        toggleEntrySelection(entry);
+        return;
+      }
       if (isSeries) {
         setOpenSeriesKey(entry.key);
         setSeriesSeasonFilter('ALL');
@@ -1141,12 +1327,24 @@ export default function App() {
         key={isSeries ? `series-${entry.key}` : `movie-${entry.item.id}`}
         className="group relative w-[148px] sm:w-[172px] lg:w-[186px] shrink-0 snap-start space-y-2"
       >
-        <div className="relative aspect-[2/3] w-full overflow-hidden rounded-xl border border-white/10 bg-[#131722] transition-transform duration-200 group-hover:scale-[1.03] group-hover:border-white/30">
+        <div
+          className={`relative aspect-[2/3] w-full overflow-hidden rounded-xl border bg-[#131722] transition-transform duration-200 ${
+            isSelected
+              ? 'border-red-500 ring-2 ring-red-500 scale-[0.98]'
+              : 'border-white/10 group-hover:scale-[1.03] group-hover:border-white/30'
+          }`}
+        >
           <button
             type="button"
             onClick={handlePrimary}
             className="block h-full w-full text-left focus:outline-none"
-            aria-label={isSeries ? `Deschide serialul ${title}` : `Redă filmul ${title}`}
+            aria-label={
+              selectionMode
+                ? `Selectează ${title}`
+                : isSeries
+                  ? `Deschide serialul ${title}`
+                  : `Redă filmul ${title}`
+            }
           >
             {posterUrl && !brokenPosters[posterUrl] ? (
               <img
@@ -1173,27 +1371,61 @@ export default function App() {
             <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-black/20 opacity-75 transition-opacity group-hover:opacity-95" />
           </button>
 
-          {/* Subtle center Play button on hover/focus */}
-          <button
-            type="button"
-            onClick={() =>
-              isSeries ? handlePlayItem(entry.resumeEpisode.item) : handlePlayItem(entry.item)
-            }
-            aria-label={isSeries ? `Redă ${entry.resumeEpisode.episodeCode}` : `Redă ${title}`}
-            className="absolute left-1/2 top-1/2 flex h-11 w-11 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-red-600/95 text-white opacity-0 shadow-lg transition-all group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-red-500"
-          >
-            <Play className="h-5 w-5 fill-current pl-0.5" />
-          </button>
-
-          {!isSeries && (
+          {selectionMode ? (
             <button
               type="button"
-              onClick={() => handleOpenItemSubtitles(entry.item)}
-              aria-label={`Subtitrări ${title}`}
-              className="absolute right-2 top-2 flex h-8 w-8 items-center justify-center rounded-lg bg-black/75 text-slate-200 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-red-600 hover:text-white"
+              onClick={handlePrimary}
+              aria-label={isSelected ? `Deselectează ${title}` : `Selectează ${title}`}
+              className={`absolute left-2.5 top-2.5 flex h-7 w-7 items-center justify-center rounded-full border-2 shadow-lg transition-colors ${
+                isSelected
+                  ? 'border-red-400 bg-red-600 text-white'
+                  : 'border-white/80 bg-black/70 text-transparent hover:border-white'
+              }`}
             >
-              <Subtitles className="h-3.5 w-3.5" />
+              <Check className="h-4 w-4" />
             </button>
+          ) : (
+            <>
+              {/* Subtle center Play button on hover/focus */}
+              <button
+                type="button"
+                onClick={() =>
+                  isSeries ? handlePlayItem(entry.resumeEpisode.item) : handlePlayItem(entry.item)
+                }
+                aria-label={isSeries ? `Redă ${entry.resumeEpisode.episodeCode}` : `Redă ${title}`}
+                className="absolute left-1/2 top-1/2 flex h-11 w-11 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-red-600/95 text-white opacity-0 shadow-lg transition-all group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-red-500"
+              >
+                <Play className="h-5 w-5 fill-current pl-0.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (isSeries) {
+                    openDeleteSeriesDialog(entry);
+                  } else {
+                    openDeleteMovieDialog(entry.item);
+                  }
+                }}
+                aria-label={isSeries ? `Șterge serialul ${title}` : `Șterge filmul ${title}`}
+                title={isSeries ? 'Șterge tot serialul de pe NAS' : 'Șterge filmul de pe NAS'}
+                className="absolute left-2 top-2 flex h-8 w-8 items-center justify-center rounded-lg bg-black/75 text-slate-200 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-red-600 hover:text-white"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+
+              {!isSeries && (
+                <button
+                  type="button"
+                  onClick={() => handleOpenItemSubtitles(entry.item)}
+                  aria-label={`Subtitrări ${title}`}
+                  className="absolute right-2 top-2 flex h-8 w-8 items-center justify-center rounded-lg bg-black/75 text-slate-200 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-red-600 hover:text-white"
+                >
+                  <Subtitles className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </>
           )}
 
           {pct > 2 && pct < 98 && (
@@ -1280,7 +1512,16 @@ export default function App() {
   };
 
   const renderSeriesCard = (series: SeriesFolder) => {
+    const isSeriesSelected = selectionMode && selectedSeriesKeys.includes(series.key);
     const handleOpenFolder = () => {
+      if (selectionMode) {
+        setSelectedSeriesKeys((prev) =>
+          prev.includes(series.key)
+            ? prev.filter((k) => k !== series.key)
+            : [...prev, series.key],
+        );
+        return;
+      }
       setOpenSeriesKey(series.key);
       setSeriesSeasonFilter('ALL');
       setSeriesSortMode('episode-asc');
@@ -1290,13 +1531,20 @@ export default function App() {
     return (
       <article
         key={series.key}
-        className="flex gap-3 sm:gap-4 rounded-2xl sm:rounded-xl border border-white/10 bg-[#131722] p-3.5 sm:p-4 transition-colors hover:border-red-500/40"
+        onClick={selectionMode ? handleOpenFolder : undefined}
+        className={`flex gap-3 sm:gap-4 rounded-2xl sm:rounded-xl border p-3.5 sm:p-4 transition-colors ${
+          selectionMode ? 'cursor-pointer select-none' : ''
+        } ${
+          isSeriesSelected
+            ? 'border-red-500 bg-red-950/25 ring-2 ring-red-500/60'
+            : 'border-white/10 bg-[#131722] hover:border-red-500/40'
+        }`}
       >
         <button
           type="button"
           onClick={handleOpenFolder}
           className="relative h-[116px] w-[78px] sm:h-32 sm:w-[86px] shrink-0 overflow-hidden rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] text-left"
-          title={`Deschide folderul ${series.title}`}
+          title={selectionMode ? `Selectează ${series.title}` : `Deschide folderul ${series.title}`}
         >
           {series.posterUrl && !brokenPosters[series.posterUrl] ? (
             <img
@@ -1318,6 +1566,17 @@ export default function App() {
               </span>
             </div>
           )}
+          {selectionMode && (
+            <span
+              className={`absolute left-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full border-2 shadow ${
+                isSeriesSelected
+                  ? 'border-red-400 bg-red-600 text-white'
+                  : 'border-white/80 bg-black/75 text-transparent'
+              }`}
+            >
+              <Check className="h-3.5 w-3.5" />
+            </span>
+          )}
         </button>
 
         <div className="flex min-w-0 flex-1 flex-col justify-between">
@@ -1331,7 +1590,7 @@ export default function App() {
               </span>
             </div>
             <h3
-              onClick={handleOpenFolder}
+              onClick={selectionMode ? undefined : handleOpenFolder}
               className="font-display cursor-pointer line-clamp-2 text-[15px] sm:text-base font-semibold leading-snug text-slate-100 hover:text-white"
             >
               {series.title}
@@ -1373,7 +1632,10 @@ export default function App() {
           <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/5 pt-2.5">
             <button
               type="button"
-              onClick={handleOpenFolder}
+              onClick={(e) => {
+                e.stopPropagation();
+                handleOpenFolder();
+              }}
               className="inline-flex min-h-[44px] sm:min-h-[34px] min-w-[116px] flex-1 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-red-600 px-3 py-2 sm:py-1.5 text-xs font-semibold text-white transition-colors active:scale-[0.98] hover:bg-red-500 whitespace-nowrap"
             >
               <FolderOpen className="h-3.5 w-3.5" />
@@ -1381,7 +1643,10 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => handlePlayItem(series.resumeEpisode.item)}
+              onClick={(e) => {
+                e.stopPropagation();
+                handlePlayItem(series.resumeEpisode.item);
+              }}
               title={`Redă ${series.resumeEpisode.episodeCode}`}
               className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/5 whitespace-nowrap"
             >
@@ -1389,6 +1654,18 @@ export default function App() {
               {series.resumePercent > 2 && series.resumePercent < 98
                 ? `${series.resumeEpisode.episodeCode} (${series.resumePercent}%)`
                 : series.resumeEpisode.episodeCode}
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                openDeleteSeriesDialog(series);
+              }}
+              aria-label={`Șterge tot serialul ${series.title}`}
+              title="Șterge tot folderul serialului de pe NAS"
+              className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[34px] sm:min-w-[34px] items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] text-slate-400 transition-colors hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-300 shrink-0"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
             </button>
           </div>
         </div>
@@ -1403,29 +1680,57 @@ export default function App() {
         ? Math.min(100, Math.round((prog.time / prog.duration) * 100))
         : 0;
     const langs = Array.from(new Set(item.subtitles.map((s) => s.lang.toUpperCase())));
+    const isMovieSelected = selectionMode && selectedMovieIds.includes(item.id);
 
     return (
       <article
         key={item.id}
-        className="flex gap-3 sm:gap-4 rounded-2xl sm:rounded-xl border border-white/10 bg-[#131722] p-3.5 sm:p-4 transition-colors hover:border-white/25"
+        onClick={
+          selectionMode
+            ? () =>
+                setSelectedMovieIds((prev) =>
+                  prev.includes(item.id) ? prev.filter((id) => id !== item.id) : [...prev, item.id],
+                )
+            : undefined
+        }
+        className={`flex gap-3 sm:gap-4 rounded-2xl sm:rounded-xl border p-3.5 sm:p-4 transition-colors ${
+          selectionMode ? 'cursor-pointer select-none' : ''
+        } ${
+          isMovieSelected
+            ? 'border-red-500 bg-red-950/25 ring-2 ring-red-500/60'
+            : 'border-white/10 bg-[#131722] hover:border-white/25'
+        }`}
       >
-        {item.posterUrl && !brokenPosters[item.posterUrl] ? (
-          <img
-            src={withMediaToken(item.posterUrl)}
-            alt={item.title}
-            loading="lazy"
-            onError={() =>
-              setBrokenPosters((prev) =>
-                item.posterUrl ? { ...prev, [item.posterUrl]: true } : prev,
-              )
-            }
-            className="h-[116px] w-[78px] sm:h-32 sm:w-[86px] shrink-0 rounded-xl sm:rounded-lg border border-white/10 object-cover bg-[#090b10]"
-          />
-        ) : (
-          <div className="flex h-[116px] w-[78px] sm:h-32 sm:w-[86px] shrink-0 items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] text-slate-600">
-            <Film className="h-7 w-7" />
-          </div>
-        )}
+        <div className="relative h-[116px] w-[78px] sm:h-32 sm:w-[86px] shrink-0 overflow-hidden rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10]">
+          {item.posterUrl && !brokenPosters[item.posterUrl] ? (
+            <img
+              src={withMediaToken(item.posterUrl)}
+              alt={item.title}
+              loading="lazy"
+              onError={() =>
+                setBrokenPosters((prev) =>
+                  item.posterUrl ? { ...prev, [item.posterUrl]: true } : prev,
+                )
+              }
+              className="h-full w-full object-cover"
+            />
+          ) : (
+            <div className="flex h-full w-full items-center justify-center text-slate-600">
+              <Film className="h-7 w-7" />
+            </div>
+          )}
+          {selectionMode && (
+            <span
+              className={`absolute left-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full border-2 shadow ${
+                isMovieSelected
+                  ? 'border-red-400 bg-red-600 text-white'
+                  : 'border-white/80 bg-black/75 text-transparent'
+              }`}
+            >
+              <Check className="h-3.5 w-3.5" />
+            </span>
+          )}
+        </div>
 
         <div className="flex min-w-0 flex-1 flex-col justify-between">
           <div className="space-y-1.5">
@@ -1509,9 +1814,9 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => {
-                setDeleteErr(null);
-                setDeleteTarget(item);
+              onClick={(e) => {
+                e.stopPropagation();
+                openDeleteMovieDialog(item);
               }}
               aria-label={`Șterge ${item.title}`}
               title="Șterge filmul de pe NAS"
@@ -1898,6 +2203,7 @@ export default function App() {
                       onClick={() => {
                         setOpenSeriesKey(null);
                         setSeriesSeasonFilter('ALL');
+                        exitSelectionMode();
                       }}
                       className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center sm:justify-start gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/5"
                     >
@@ -1933,6 +2239,33 @@ export default function App() {
                       </button>
                       <button
                         type="button"
+                        onClick={() => {
+                          if (selectionMode) {
+                            exitSelectionMode();
+                          } else {
+                            setSelectionMode(true);
+                            setSelectedEpisodeIds([]);
+                          }
+                        }}
+                        className={`inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                          selectionMode
+                            ? 'border-red-500 bg-red-600/20 text-red-200'
+                            : 'border-white/15 bg-[#090b10] text-slate-200 hover:bg-white/5'
+                        }`}
+                      >
+                        <CheckSquare className="h-3.5 w-3.5 text-red-400" />
+                        {selectionMode ? 'Anulează selecția' : 'Selectează'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openDeleteSeriesDialog(activeSeries)}
+                        className="inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-red-500/35 bg-[#090b10] px-3 py-1.5 text-xs font-medium text-red-300 hover:bg-red-600 hover:text-white"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Șterge serial
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => handlePlayItem(activeSeries.resumeEpisode.item)}
                         className="col-span-2 sm:col-span-1 inline-flex min-h-[44px] sm:min-h-[34px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-red-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-red-500"
                       >
@@ -1943,6 +2276,46 @@ export default function App() {
                       </button>
                     </div>
                   </div>
+
+                  {selectionMode && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-500/35 bg-red-950/20 px-3.5 py-2.5">
+                      <span className="text-xs font-medium text-slate-200">
+                        {selectedEpisodeSummary.count > 0
+                          ? `Selectate: ${selectedEpisodeSummary.count} ${selectedEpisodeSummary.count === 1 ? 'episod' : 'episoade'} (${formatBytes(selectedEpisodeSummary.totalSize)})`
+                          : 'Apasă pe episoadele pe care vrei să le ștergi'}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSelectedEpisodeIds(activeSeriesEpisodes.map((ep) => ep.item.id))
+                          }
+                          className="min-h-[34px] rounded-lg border border-white/15 bg-[#090b10] px-3 py-1 text-xs font-medium text-slate-200 hover:bg-white/10"
+                        >
+                          Selectează tot ({activeSeriesEpisodes.length})
+                        </button>
+                        {selectedEpisodeSummary.count > 0 && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedEpisodeIds([])}
+                              className="min-h-[34px] rounded-lg border border-white/15 bg-[#090b10] px-3 py-1 text-xs font-medium text-slate-300 hover:bg-white/10"
+                            >
+                              Deselectează
+                            </button>
+                            <button
+                              type="button"
+                              onClick={openDeleteSelectionDialog}
+                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-red-600 px-3.5 py-1 text-xs font-semibold text-white hover:bg-red-500"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Șterge ({selectedEpisodeSummary.count})
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   {showSeriesSubPanel && (
                     <div className="space-y-2.5 rounded-xl sm:rounded-lg border border-red-500/25 bg-[#090b10] p-3.5">
@@ -2451,6 +2824,27 @@ export default function App() {
                               </>
                             )}
                           </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (selectionMode) {
+                                exitSelectionMode();
+                              } else {
+                                setSelectionMode(true);
+                                setSelectedMovieIds([]);
+                                setSelectedSeriesKeys([]);
+                              }
+                            }}
+                            className={`inline-flex min-h-[42px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              selectionMode
+                                ? 'border-red-500 bg-red-600 text-white font-semibold'
+                                : 'border-white/10 bg-[#131722] text-slate-200 hover:bg-white/10'
+                            }`}
+                          >
+                            <CheckSquare className={`h-3.5 w-3.5 ${selectionMode ? 'text-white' : 'text-red-400'}`} />
+                            {selectionMode ? 'Gata selecția' : 'Selectează'}
+                          </button>
                         </>
                       )}
 
@@ -2528,6 +2922,85 @@ export default function App() {
                           Fără gen ({noGenreCount})
                         </button>
                       )}
+                    </div>
+                  )}
+                  {selectionMode && library.items.length > 0 && (
+                    <div className="sticky top-16 z-20 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl sm:rounded-xl border border-red-500/40 bg-[#131722]/95 px-4 py-3 shadow-xl backdrop-blur">
+                      <div className="text-xs sm:text-sm font-medium text-slate-100">
+                        {selectedLibrarySummary.videoIds.length > 0 ? (
+                          <span>
+                            Selectate:{' '}
+                            <strong className="text-white">
+                              {[
+                                selectedLibrarySummary.seriesCount > 0
+                                  ? `${selectedLibrarySummary.seriesCount} ${selectedLibrarySummary.seriesCount === 1 ? 'serial' : 'seriale'}`
+                                  : '',
+                                selectedLibrarySummary.movieCount > 0
+                                  ? `${selectedLibrarySummary.movieCount} ${selectedLibrarySummary.movieCount === 1 ? 'film' : 'filme'}`
+                                  : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' + ')}
+                            </strong>{' '}
+                            <span className="font-mono-tabular text-xs text-slate-400">
+                              ({selectedLibrarySummary.videoIds.length} fișiere ·{' '}
+                              {formatBytes(selectedLibrarySummary.totalSize)})
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="text-slate-300">
+                            Apasă pe filme sau pe folderele de seriale pe care vrei să le ștergi.
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const movieIds = filteredEntries
+                              .filter((e): e is Extract<LibraryEntry, { kind: 'movie' }> => e.kind === 'movie')
+                              .map((e) => e.item.id);
+                            const seriesKeys = filteredEntries
+                              .filter((e): e is SeriesFolder => e.kind === 'series')
+                              .map((e) => e.key);
+                            setSelectedMovieIds(movieIds);
+                            setSelectedSeriesKeys(seriesKeys);
+                          }}
+                          className="min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg border border-white/15 bg-[#090b10] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10"
+                        >
+                          Selectează tot ({filteredEntries.length})
+                        </button>
+                        {selectedLibrarySummary.videoIds.length > 0 && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedMovieIds([]);
+                                setSelectedSeriesKeys([]);
+                              }}
+                              className="min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg border border-white/15 bg-[#090b10] px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-white/10"
+                            >
+                              Deselectează
+                            </button>
+                            <button
+                              type="button"
+                              onClick={openDeleteSelectionDialog}
+                              className="inline-flex min-h-[38px] sm:min-h-[34px] items-center gap-1.5 rounded-xl sm:rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-500"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Șterge selecția ({selectedLibrarySummary.videoIds.length})
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={exitSelectionMode}
+                          className="min-h-[38px] sm:min-h-[34px] rounded-xl sm:rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-white/5"
+                        >
+                          Anulează
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -2743,10 +3216,7 @@ export default function App() {
             onRefreshLibrary={() => void fetchLibrary()}
             onBackToLibrary={() => handleSwitchTab('library')}
             onOpenSubtitlesTab={() => handleSwitchTab('subtitles')}
-            onDeleteItem={(movie) => {
-              setDeleteErr(null);
-              setDeleteTarget(movie);
-            }}
+            onDeleteItem={(movie) => openDeleteMovieDialog(movie)}
           />
         )}
 
@@ -2909,20 +3379,20 @@ export default function App() {
         </div>
       )}
 
-      {/* Delete Movie Confirmation Modal / Mobile Bottom Sheet */}
-      {deleteTarget && (
+      {/* Unified Delete Confirmation Modal (Single movie, entire series folder, or batch selection) */}
+      {deleteDialog && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4">
-          <div className="max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-t-3xl border border-white/10 bg-[#121824] p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl sm:rounded-xl sm:p-6">
+          <div className="max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-t-3xl border border-white/10 bg-[#131722] p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl sm:rounded-xl sm:p-6">
             <div className="mx-auto mb-3 h-1.5 w-10 rounded-full bg-white/15 sm:hidden" />
 
             <div className="flex items-center justify-between border-b border-white/10 pb-3.5">
               <h2 className="font-display text-base sm:text-lg font-semibold text-slate-100">
-                Șterge filmul de pe NAS
+                {deleteDialog.title}
               </h2>
               <button
                 type="button"
                 disabled={deleteBusy}
-                onClick={() => setDeleteTarget(null)}
+                onClick={() => setDeleteDialog(null)}
                 aria-label="Închide"
                 className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-400 hover:bg-white/5 hover:text-slate-100 disabled:opacity-50"
               >
@@ -2931,15 +3401,9 @@ export default function App() {
             </div>
 
             <div className="mt-4 space-y-3">
-              <p className="text-sm text-slate-200">
-                Sigur vrei să ștergi definitiv{' '}
-                <strong className="font-semibold text-white">„{deleteTarget.title}”</strong>?
-              </p>
+              <p className="text-sm leading-relaxed text-slate-200">{deleteDialog.description}</p>
               <p className="font-mono-tabular break-all text-xs text-slate-400">
-                {deleteTarget.filename} · {formatBytes(deleteTarget.size)}
-              </p>
-              <p className="text-xs leading-relaxed text-slate-400">
-                Fișierul video, subtitrările și posterul asociat vor fi eliminate de pe disc pentru a elibera spațiu.
+                {deleteDialog.subtitle}
               </p>
 
               {deleteErr && <p className="text-xs font-medium text-red-400">{deleteErr}</p>}
@@ -2948,7 +3412,7 @@ export default function App() {
                 <button
                   type="button"
                   disabled={deleteBusy}
-                  onClick={() => setDeleteTarget(null)}
+                  onClick={() => setDeleteDialog(null)}
                   className="min-h-[44px] sm:min-h-[38px] rounded-xl sm:rounded-lg border border-white/10 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-white/5 disabled:opacity-50"
                 >
                   Anulează
@@ -2956,8 +3420,8 @@ export default function App() {
                 <button
                   type="button"
                   disabled={deleteBusy}
-                  onClick={() => void handleConfirmDeleteMovie()}
-                  className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-red-500 px-4 py-2 text-xs font-semibold text-white hover:bg-red-400 disabled:opacity-60"
+                  onClick={() => void handleConfirmDelete()}
+                  className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-60"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   {deleteBusy ? 'Se șterge...' : 'Șterge definitiv'}
