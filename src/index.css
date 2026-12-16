@@ -48,6 +48,17 @@
   display: none;
 }
 
+.cinenas-player-stage:fullscreen,
+.cinenas-player-stage:-webkit-full-screen,
+.cinenas-video:fullscreen,
+.cinenas-video:-webkit-full-screen {
+  width: 100vw !important;
+  height: 100vh !important;
+  max-height: 100vh !important;
+  aspect-ratio: auto !important;
+  background: #000 !important;
+}
+
 video::cue {
   background-color: rgba(9, 11, 16, 0.86);
   color: #f8fafc;
@@ -55,21 +66,18 @@ video::cue {
   line-height: 1.4;
 }
 
-video.cinenas-hide-native-cue::cue {
-  color: transparent !important;
-  background-color: transparent !important;
-  text-shadow: none !important;
-}
-
-.sub-size-sm video::cue {
+.sub-size-sm video::cue,
+video.sub-size-sm::cue {
   font-size: clamp(0.85rem, 2.2vw, 1rem);
 }
 
-.sub-size-md video::cue {
+.sub-size-md video::cue,
+video.sub-size-md::cue {
   font-size: clamp(1rem, 2.8vw, 1.25rem);
 }
 
-.sub-size-lg video::cue {
+.sub-size-lg video::cue,
+video.sub-size-lg::cue {
   font-size: clamp(1.15rem, 3.4vw, 1.55rem);
 }
 

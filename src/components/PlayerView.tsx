@@ -8,20 +8,15 @@ import {
   FileVideo,
   Languages,
   Maximize2,
-  Minimize2,
   Minus,
-  Pause,
   Play,
   Plus,
   RotateCcw,
-  RotateCw,
   SkipForward,
   Square,
   Subtitles,
   Trash2,
   Upload,
-  Volume2,
-  VolumeX,
   X,
 } from 'lucide-react';
 import type {
@@ -214,16 +209,6 @@ export function PlayerView({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const lastSavedSecRef = useRef<number>(0);
-  const osdTimerRef = useRef<number | null>(null);
-
-  // Universal fullscreen + Cinema OSD state
-  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
-  const [isTheaterFullscreen, setIsTheaterFullscreen] = useState(false);
-  const [iosNativeFs, setIosNativeFs] = useState(false);
-  const [showOsd, setShowOsd] = useState(true);
-  const [showSubDrawer, setShowSubDrawer] = useState(false);
-  const [isMuted, setIsMuted] = useState(false);
-  const [volume, setVolume] = useState(1);
 
   // Local browser preview state
   const [localVideoUrl, setLocalVideoUrl] = useState<string | null>(null);
@@ -231,7 +216,6 @@ export function PlayerView({
   const [localSubBase64, setLocalSubBase64] = useState<string | null>(null);
   const [localSubName, setLocalSubName] = useState<string>('');
   const [localSubBlobUrl, setLocalSubBlobUrl] = useState<string | null>(null);
-  const [localSubCues, setLocalSubCues] = useState<GeneratedSubtitleCue[]>([]);
   const [liveLocalActive, setLiveLocalActive] = useState(false);
   const [liveLocalBusy, setLiveLocalBusy] = useState(false);
   const [localAiCues, setLocalAiCues] = useState<GeneratedSubtitleCue[]>([]);
@@ -239,8 +223,6 @@ export function PlayerView({
 
   // NAS Subtitle cues & controls
   const [selectedSubId, setSelectedSubId] = useState<string>('none');
-  const [lastActiveSubId, setLastActiveSubId] = useState<string>('none');
-  const [nasCues, setNasCues] = useState<GeneratedSubtitleCue[]>([]);
   const [offsetSec, setOffsetSec] = useState<number>(0);
   const [subSize, setSubSize] = useState<SubSize>('md');
   const [uploadLang, setUploadLang] = useState<'ro' | 'en'>('ro');
@@ -251,18 +233,9 @@ export function PlayerView({
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [resumePromptSec, setResumePromptSec] = useState<number | null>(null);
   const [deleteOrigConvert, setDeleteOrigConvert] = useState(false);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTimeSec, setCurrentTimeSec] = useState(0);
   const [durationSec, setDurationSec] = useState(0);
-  const [isVideoElementFullscreen, setIsVideoElementFullscreen] = useState(false);
   const [showAdvancedPanel, setShowAdvancedPanel] = useState(false);
 
-  const isAnyFullscreen = isNativeFullscreen || isTheaterFullscreen;
-  const isSmartTvBrowser =
-    typeof navigator !== 'undefined' &&
-    /Tizen|SamsungBrowser|Web0S|WebOS|SmartTV|SMART-TV|HbbTV|BRAVIA|NetCast|Viera/i.test(
-      navigator.userAgent,
-    );
   const isIosBrowser =
     typeof navigator !== 'undefined' &&
     (/iPad|iPhone|iPod/i.test(navigator.userAgent) ||
@@ -272,82 +245,17 @@ export function PlayerView({
   currentItemRef.current = item;
   const currentItemId = item?.id || '';
 
-  const pokeOsd = useCallback(() => {
-    setShowOsd(true);
-    if (osdTimerRef.current) {
-      window.clearTimeout(osdTimerRef.current);
-      osdTimerRef.current = null;
-    }
-    osdTimerRef.current = window.setTimeout(() => {
-      const el = videoRef.current;
-      if (el && !el.paused && !showSubDrawer) {
-        setShowOsd(false);
-      }
-    }, 4000);
-  }, [showSubDrawer]);
-
-  useEffect(() => {
-    if (!isPlaying || showSubDrawer) {
-      setShowOsd(true);
-      if (osdTimerRef.current) {
-        window.clearTimeout(osdTimerRef.current);
-        osdTimerRef.current = null;
-      }
-    } else {
-      pokeOsd();
-    }
-    return () => {
-      if (osdTimerRef.current) {
-        window.clearTimeout(osdTimerRef.current);
-      }
-    };
-  }, [isPlaying, showSubDrawer, pokeOsd]);
-
-  // Lock body scroll during CSS Theater Fullscreen
-  useEffect(() => {
-    if (!isTheaterFullscreen) return;
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = prev;
-    };
-  }, [isTheaterFullscreen]);
-
-  // Listen to native Fullscreen API changes across desktop, Android, and Smart TVs
-  useEffect(() => {
-    const onFsChange = () => {
-      const fsEl = getNativeFullscreenEl();
-      setIsNativeFullscreen(Boolean(fsEl));
-      setIsVideoElementFullscreen(Boolean(fsEl && fsEl === videoRef.current));
-    };
-    document.addEventListener('fullscreenchange', onFsChange);
-    document.addEventListener('webkitfullscreenchange', onFsChange);
-    document.addEventListener('mozfullscreenchange', onFsChange);
-    document.addEventListener('MSFullscreenChange', onFsChange);
-    return () => {
-      document.removeEventListener('fullscreenchange', onFsChange);
-      document.removeEventListener('webkitfullscreenchange', onFsChange);
-      document.removeEventListener('mozfullscreenchange', onFsChange);
-      document.removeEventListener('MSFullscreenChange', onFsChange);
-    };
-  }, []);
-
   // Initialize player & subtitle choice ONLY when switching to a different movie ID (never on background library refresh!)
   useEffect(() => {
     const active = currentItemRef.current;
     setOffsetSec(0);
     setStatusMsg(null);
     setErrorMsg(null);
-    setIsPlaying(false);
-    setCurrentTimeSec(0);
     setDurationSec(0);
-    setNasCues([]);
-    setShowSubDrawer(false);
     lastSavedSecRef.current = 0;
 
     if (!active) {
       setSelectedSubId('none');
-      setLastActiveSubId('none');
       setResumePromptSec(null);
       return;
     }
@@ -363,7 +271,6 @@ export function PlayerView({
       nextId = best ? best.id : 'none';
     }
     setSelectedSubId(nextId);
-    setLastActiveSubId(nextId);
 
     const saved = getSavedProgress(active.id);
     if (saved && saved.time > 10 && saved.duration > 0 && saved.time / saved.duration < 0.96) {
@@ -392,13 +299,6 @@ export function PlayerView({
     },
     [item],
   );
-
-  // Remember last non-'none' track so user can quickly toggle ON/OFF
-  useEffect(() => {
-    if (selectedSubId !== 'none') {
-      setLastActiveSubId(selectedSubId);
-    }
-  }, [selectedSubId]);
 
   // Clean up object URLs
   useEffect(() => {
@@ -537,11 +437,10 @@ export function PlayerView({
     };
   }, [liveLocalActive, item, localVideoUrl, autoLang]);
 
-  // Convert local .srt -> WebVTT + JSON cues whenever localSubBase64 changes
+  // Convert local .srt -> WebVTT whenever localSubBase64 or offsetSec changes
   useEffect(() => {
     if (!localSubBase64) {
       setLocalSubBlobUrl(null);
-      setLocalSubCues([]);
       return;
     }
     let cancelled = false;
@@ -550,13 +449,10 @@ export function PlayerView({
         const res = await apiFetch('/api/subtitle/convert-preview', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ contentBase64: localSubBase64, offsetSeconds: 0 }),
+          body: JSON.stringify({ contentBase64: localSubBase64, offsetSeconds: offsetSec }),
         });
         const json = await res.json();
         if (!res.ok || cancelled) return;
-        if (Array.isArray(json.cues)) {
-          setLocalSubCues(json.cues);
-        }
         const blob = new Blob([json.vtt], { type: 'text/vtt;charset=utf-8' });
         const nextUrl = URL.createObjectURL(blob);
         setLocalSubBlobUrl((prev) => {
@@ -570,7 +466,7 @@ export function PlayerView({
     return () => {
       cancelled = true;
     };
-  }, [localSubBase64]);
+  }, [localSubBase64, offsetSec]);
 
   const activeSubGenForItem =
     item && subtitleGenStatus?.activeJob?.videoId === item.id ? subtitleGenStatus.activeJob : null;
@@ -595,32 +491,6 @@ export function PlayerView({
       ? activeSubGenForItem.cuesCount
       : 0;
 
-  // Fetch parsed cues from NAS for rock-solid in-stage HTML subtitle rendering (works on all TVs & Fullscreen)
-  useEffect(() => {
-    if (!item || selectedSubId === 'none') {
-      setNasCues([]);
-      return;
-    }
-    let cancelled = false;
-    (async () => {
-      try {
-        const res = await apiFetch(
-          `/api/subtitle/cues?id=${encodeURIComponent(selectedSubId)}&v=${liveSubRevision}`,
-        );
-        if (!res.ok || cancelled) return;
-        const json = (await res.json()) as { cues?: GeneratedSubtitleCue[] };
-        if (!cancelled && Array.isArray(json.cues)) {
-          setNasCues(json.cues);
-        }
-      } catch {
-        // Fallback still exists via <track>
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [item, selectedSubId, liveSubRevision]);
-
   const videoSrc = useMemo(() => {
     if (item) return withMediaToken(`/api/stream?id=${encodeURIComponent(item.id)}`) || null;
     return localVideoUrl;
@@ -638,18 +508,10 @@ export function PlayerView({
     return localSubBlobUrl || localAiBlobUrl;
   }, [item, selectedSubId, offsetSec, liveSubRevision, localSubBlobUrl, localAiBlobUrl]);
 
-  const activeCuesSource = useMemo(() => {
-    if (item) return selectedSubId === 'none' ? [] : nasCues;
-    return localSubCues.length > 0 ? localSubCues : localAiCues;
-  }, [item, selectedSubId, nasCues, localSubCues, localAiCues]);
-
-  const useCustomCueOverlay = activeCuesSource.length > 0 && !iosNativeFs && !isVideoElementFullscreen;
-  const useNativeVideoSubtitles = Boolean(trackSrc && (!useCustomCueOverlay || iosNativeFs || isVideoElementFullscreen));
-
   const syncNativeTrackModes = useCallback(() => {
     const el = videoRef.current;
     if (!el || !el.textTracks) return;
-    const enableTrack = useNativeVideoSubtitles && Boolean(trackSrc);
+    const enableTrack = Boolean(trackSrc);
     let matchedCustom = false;
     for (let i = 0; i < el.textTracks.length; i++) {
       const t = el.textTracks[i];
@@ -663,46 +525,14 @@ export function PlayerView({
     if (enableTrack && !matchedCustom && el.textTracks.length > 0) {
       el.textTracks[el.textTracks.length - 1].mode = 'showing';
     }
-  }, [useNativeVideoSubtitles, trackSrc]);
+  }, [trackSrc]);
 
-  // Force native HTML5 TextTrack sync when subtitle or fullscreen mode changes
+  // Force native HTML5 TextTrack sync whenever subtitle changes
   useEffect(() => {
     syncNativeTrackModes();
     const timer = window.setTimeout(syncNativeTrackModes, 250);
     return () => window.clearTimeout(timer);
-  }, [syncNativeTrackModes, iosNativeFs, isVideoElementFullscreen]);
-
-  // Listen to iOS / WebKit webkitbeginfullscreen / webkitendfullscreen on <video>
-  useEffect(() => {
-    const el = videoRef.current as IosVideoElement | null;
-    if (!el) return;
-    const onBegin = () => {
-      setIosNativeFs(true);
-      setIsVideoElementFullscreen(true);
-    };
-    const onEnd = () => {
-      setIosNativeFs(false);
-      setIsVideoElementFullscreen(Boolean(getNativeFullscreenEl() === el));
-    };
-    el.addEventListener('webkitbeginfullscreen', onBegin);
-    el.addEventListener('webkitendfullscreen', onEnd);
-    return () => {
-      el.removeEventListener('webkitbeginfullscreen', onBegin);
-      el.removeEventListener('webkitendfullscreen', onEnd);
-    };
-  }, [videoSrc]);
-
-  const activeSubtitleLines = useMemo(() => {
-    if (!useCustomCueOverlay) return [];
-    const adjustedTime = currentTimeSec - offsetSec;
-    const hits: string[] = [];
-    for (const cue of activeCuesSource) {
-      if (adjustedTime >= cue.startSec && adjustedTime <= cue.endSec) {
-        hits.push(cue.text);
-      }
-    }
-    return hits.slice(0, 2);
-  }, [useCustomCueOverlay, activeCuesSource, currentTimeSec, offsetSec]);
+  }, [syncNativeTrackModes]);
 
   const directStreamUrl = useMemo(() => {
     if (!item || typeof window === 'undefined') return '';
@@ -713,7 +543,6 @@ export function PlayerView({
     const el = videoRef.current;
     if (!el) return;
     syncNativeTrackModes();
-    setCurrentTimeSec(el.currentTime || 0);
     if (Number.isFinite(el.duration) && el.duration > 0) {
       setDurationSec(el.duration);
     }
@@ -725,47 +554,6 @@ export function PlayerView({
     }
   };
 
-  const handleTogglePlayPause = useCallback(() => {
-    const el = videoRef.current;
-    if (!el) return;
-    pokeOsd();
-    if (el.paused || el.ended) {
-      void el.play().catch(() => {});
-    } else {
-      el.pause();
-    }
-  }, [pokeOsd]);
-
-  const handleSeekBy = useCallback(
-    (deltaSec: number) => {
-      const el = videoRef.current;
-      if (!el) return;
-      pokeOsd();
-      const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 999999;
-      el.currentTime = Math.max(0, Math.min(maxDur, el.currentTime + deltaSec));
-      setCurrentTimeSec(el.currentTime);
-    },
-    [pokeOsd],
-  );
-
-  const handleSeekTo = (sec: number) => {
-    const el = videoRef.current;
-    if (!el) return;
-    pokeOsd();
-    el.currentTime = sec;
-    setCurrentTimeSec(sec);
-  };
-
-  const handleToggleMute = useCallback(() => {
-    const el = videoRef.current;
-    if (!el) return;
-    const nextMuted = !el.muted;
-    el.muted = nextMuted;
-    setIsMuted(nextMuted);
-    pokeOsd();
-  }, [pokeOsd]);
-
-
   const handleResumePlayback = () => {
     const el = videoRef.current;
     if (!el || resumePromptSec === null) return;
@@ -774,163 +562,72 @@ export function PlayerView({
     void el.play().catch(() => {});
   };
 
-  // Universal Fullscreen:
-  // - Smart TV / iOS: prioritize hardware <video> fullscreen directly inside click gesture (hides TV browser bar completely)
-  // - Desktop / Android Chrome: stage container fullscreen (custom clean OSD + HTML subtitles), fallback to <video> or CSS theater
-  const handleToggleFullscreen = useCallback(async () => {
-    pokeOsd();
+  // Standard Video.js / JWPlayer Fullscreen cascade (no CSS fake-theater hijack)
+  const handleToggleFullscreen = useCallback(() => {
     const doc = document as FullscreenDoc;
     const stageEl = stageRef.current as FullscreenEl | null;
     const vidEl = videoRef.current as IosVideoElement | null;
 
-    if (isTheaterFullscreen || getNativeFullscreenEl()) {
-      setIsTheaterFullscreen(false);
-      setIsVideoElementFullscreen(false);
-      if (getNativeFullscreenEl()) {
-        try {
-          if (document.exitFullscreen) await document.exitFullscreen();
-          else if (doc.webkitExitFullscreen) await doc.webkitExitFullscreen();
-          else if (doc.mozCancelFullScreen) await doc.mozCancelFullScreen();
-          else if (doc.msExitFullscreen) await doc.msExitFullscreen();
-        } catch {
-          // ignore exit failure
-        }
+    if (getNativeFullscreenEl()) {
+      try {
+        if (document.exitFullscreen) void document.exitFullscreen();
+        else if (doc.webkitExitFullscreen) void doc.webkitExitFullscreen();
+        else if (doc.mozCancelFullScreen) void doc.mozCancelFullScreen();
+        else if (doc.msExitFullscreen) void doc.msExitFullscreen();
+      } catch {
+        // ignore exit error
       }
       return;
     }
 
-    const enterNativeVideoFs = (): boolean => {
-      if (!vidEl) return false;
-      setIsVideoElementFullscreen(true);
-      if (vidEl.textTracks) {
-        for (let i = 0; i < vidEl.textTracks.length; i++) {
-          const t = vidEl.textTracks[i];
-          t.mode = trackSrc && t.label === ACTIVE_TRACK_LABEL ? 'showing' : 'disabled';
-        }
+    if (isIosBrowser && vidEl && typeof vidEl.webkitEnterFullscreen === 'function') {
+      try {
+        vidEl.webkitEnterFullscreen();
+        return;
+      } catch {
+        // fall through
       }
-      if (isIosBrowser && typeof vidEl.webkitEnterFullscreen === 'function') {
-        try {
-          vidEl.webkitEnterFullscreen();
-          return true;
-        } catch {
-          // continue
-        }
-      }
-      const p = trySyncFullscreen(vidEl as unknown as FullscreenEl);
+    }
+
+    const targets = [stageEl, vidEl as unknown as FullscreenEl | null].filter(Boolean) as FullscreenEl[];
+    for (const el of targets) {
+      const p = trySyncFullscreen(el);
       if (p) {
         p.catch(() => {
-          if (typeof vidEl.webkitEnterFullscreen === 'function') {
+          if (vidEl && typeof vidEl.webkitEnterFullscreen === 'function') {
             try {
               vidEl.webkitEnterFullscreen();
-              return;
             } catch {
               // ignore
             }
-          }
-          setIsVideoElementFullscreen(false);
-          setIsTheaterFullscreen(true);
-        });
-        return true;
-      }
-      if (typeof vidEl.webkitEnterFullscreen === 'function') {
-        try {
-          vidEl.webkitEnterFullscreen();
-          return true;
-        } catch {
-          // ignore
-        }
-      }
-      setIsVideoElementFullscreen(false);
-      return false;
-    };
-
-    if (isSmartTvBrowser || isIosBrowser) {
-      if (enterNativeVideoFs()) return;
-    }
-
-    if (stageEl) {
-      const p = trySyncFullscreen(stageEl);
-      if (p) {
-        p.then(() => {
-          window.setTimeout(() => {
-            if (!getNativeFullscreenEl()) {
-              setIsTheaterFullscreen(true);
-            }
-          }, 350);
-        }).catch(() => {
-          if (!enterNativeVideoFs()) {
-            setIsTheaterFullscreen(true);
           }
         });
         return;
       }
     }
 
-    const rootP = trySyncFullscreen(document.documentElement as FullscreenEl);
-    if (rootP) {
-      rootP.then(() => setIsTheaterFullscreen(true)).catch(() => setIsTheaterFullscreen(true));
-      return;
+    if (vidEl && typeof vidEl.webkitEnterFullscreen === 'function') {
+      try {
+        vidEl.webkitEnterFullscreen();
+      } catch {
+        // ignore
+      }
     }
+  }, [isIosBrowser]);
 
-    setIsTheaterFullscreen(true);
-  }, [isTheaterFullscreen, isSmartTvBrowser, isIosBrowser, trackSrc, pokeOsd]);
-
-  // TV Remote / Keyboard navigation inside Player
   useEffect(() => {
     if (!videoSrc) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-
-      if (e.key === 'Escape') {
-        if (showSubDrawer) {
-          setShowSubDrawer(false);
-          e.preventDefault();
-          return;
-        }
-        if (isTheaterFullscreen) {
-          setIsTheaterFullscreen(false);
-          e.preventDefault();
-          return;
-        }
-      }
-
-      if (isAnyFullscreen) {
-        if (e.key === ' ' || e.key === 'MediaPlayPause') {
-          e.preventDefault();
-          handleTogglePlayPause();
-        } else if (e.key === 'ArrowLeft' || e.key === 'MediaRewind') {
-          e.preventDefault();
-          handleSeekBy(-10);
-        } else if (e.key === 'ArrowRight' || e.key === 'MediaFastForward') {
-          e.preventDefault();
-          handleSeekBy(10);
-        } else if (e.key.toLowerCase() === 'f') {
-          e.preventDefault();
-          void handleToggleFullscreen();
-        } else if (e.key.toLowerCase() === 'c' || e.key.toLowerCase() === 's') {
-          e.preventDefault();
-          setShowSubDrawer((v) => !v);
-          pokeOsd();
-        } else if (e.key.toLowerCase() === 'm') {
-          e.preventDefault();
-          handleToggleMute();
-        }
+      if (e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        handleToggleFullscreen();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    videoSrc,
-    isAnyFullscreen,
-    isTheaterFullscreen,
-    showSubDrawer,
-    handleTogglePlayPause,
-    handleSeekBy,
-    handleToggleFullscreen,
-    handleToggleMute,
-    pokeOsd,
-  ]);
+  }, [videoSrc, handleToggleFullscreen]);
 
   const handleLocalVideoSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1108,16 +805,6 @@ export function PlayerView({
   const sizeClass =
     subSize === 'sm' ? 'sub-size-sm' : subSize === 'lg' ? 'sub-size-lg' : 'sub-size-md';
 
-  const overlayFontClass =
-    subSize === 'sm'
-      ? 'text-sm sm:text-base md:text-lg'
-      : subSize === 'lg'
-        ? 'text-lg sm:text-2xl md:text-3xl'
-        : 'text-base sm:text-xl md:text-2xl';
-
-  const progressPct =
-    durationSec > 0 ? Math.min(100, Math.max(0, (currentTimeSec / durationSec) * 100)) : 0;
-
   return (
     <div className="space-y-4 sm:space-y-5">
       {/* Minimal Header bar */}
@@ -1144,13 +831,23 @@ export function PlayerView({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {videoSrc && (
+            <button
+              type="button"
+              onClick={handleToggleFullscreen}
+              className="inline-flex min-h-[42px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-red-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-500 whitespace-nowrap"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+              Ecran complet
+            </button>
+          )}
           {nextEpisode && onSelectItem && (
             <button
               type="button"
               onClick={() => onSelectItem(nextEpisode.item)}
-              className="inline-flex min-h-[42px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-red-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-500 whitespace-nowrap"
+              className="inline-flex min-h-[42px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/15 bg-[#131722] px-3.5 py-2 text-xs font-semibold text-white hover:bg-white/10 whitespace-nowrap"
             >
-              <SkipForward className="h-3.5 w-3.5" />
+              <SkipForward className="h-3.5 w-3.5 text-red-400" />
               {nextEpisode.label}
             </button>
           )}
@@ -1265,47 +962,22 @@ export function PlayerView({
         );
       })()}
 
-      {/* Universal Cinema Video Stage (supports Native Fullscreen, iOS Safari, & TV CSS Theater Fullscreen) */}
+      {/* Clean Native HTML5 Player (minimal standard controls + native hardware Fullscreen) */}
       <div className={`-mx-4 sm:mx-0 overflow-hidden border-y sm:border border-white/10 bg-black sm:rounded-xl ${sizeClass}`}>
         {videoSrc ? (
           <div>
             <div
               ref={stageRef}
-              onMouseMove={pokeOsd}
-              onTouchStart={pokeOsd}
-              onClick={(e) => {
-                if ((e.target as HTMLElement).closest('[data-osd-panel="true"]')) return;
-                if (showSubDrawer) {
-                  setShowSubDrawer(false);
-                  return;
-                }
-                pokeOsd();
-              }}
-              onDoubleClick={(e) => {
-                if ((e.target as HTMLElement).closest('[data-osd-panel="true"]')) return;
-                void handleToggleFullscreen();
-              }}
-              className={
-                isTheaterFullscreen
-                  ? 'fixed inset-0 z-[100] flex h-[100dvh] w-screen flex-col items-center justify-center bg-black select-none'
-                  : isNativeFullscreen
-                    ? 'relative flex h-screen w-screen flex-col items-center justify-center bg-black select-none'
-                    : 'relative flex w-full items-center justify-center bg-black select-none aspect-video max-h-[58vh] sm:max-h-[68vh]'
-              }
+              className="cinenas-player-stage relative flex w-full items-center justify-center bg-black aspect-video max-h-[65vh] sm:max-h-[72vh]"
             >
               <video
                 ref={videoRef}
                 key={videoSrc || 'empty'}
                 src={videoSrc}
-                controls={iosNativeFs || isVideoElementFullscreen}
+                controls
                 playsInline
                 autoPlay
-                onPlay={() => {
-                  setIsPlaying(true);
-                  syncNativeTrackModes();
-                }}
-                onPause={() => setIsPlaying(false)}
-                onEnded={() => setIsPlaying(false)}
+                onPlay={() => syncNativeTrackModes()}
                 onSeeked={() => syncNativeTrackModes()}
                 onLoadedMetadata={() => {
                   const el = videoRef.current;
@@ -1315,10 +987,7 @@ export function PlayerView({
                   }
                 }}
                 onTimeUpdate={handleTimeUpdate}
-                onClick={() => handleTogglePlayPause()}
-                className={`h-full w-full bg-black object-contain ${
-                  useCustomCueOverlay ? 'cinenas-hide-native-cue' : ''
-                }`}
+                className={`cinenas-video h-full w-full bg-black object-contain ${sizeClass}`}
               >
                 {trackSrc && (
                   <track
@@ -1331,303 +1000,6 @@ export function PlayerView({
                   />
                 )}
               </video>
-
-              {/* Synchronized Cinema HTML Subtitle Overlay (reliable across Smart TVs, Fullscreen, Phones, Desktops) */}
-              {activeSubtitleLines.length > 0 && (
-                <div
-                  className={`pointer-events-none absolute inset-x-4 sm:inset-x-10 z-20 flex flex-col items-center text-center transition-all duration-200 ${
-                    showOsd ? 'bottom-20 sm:bottom-24' : 'bottom-6 sm:bottom-10'
-                  }`}
-                >
-                  <div className="max-w-4xl rounded-lg bg-black/80 px-3.5 py-1.5 backdrop-blur-sm shadow-[0_4px_24px_rgba(0,0,0,0.85)]">
-                    {activeSubtitleLines.map((line, i) => (
-                      <p
-                        key={i}
-                        className={`whitespace-pre-line font-semibold leading-snug text-white drop-shadow-[0_2px_4px_rgba(0,0,0,0.95)] ${overlayFontClass}`}
-                      >
-                        {line}
-                      </p>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Minimal Top Overlay Bar inside Player Stage */}
-              <div
-                data-osd-panel="true"
-                className={`absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-3 bg-gradient-to-b from-black/80 via-black/35 to-transparent px-4 py-3 transition-opacity duration-200 ${
-                  showOsd || !isPlaying ? 'opacity-100' : 'pointer-events-none opacity-0'
-                }`}
-              >
-                <div className="flex min-w-0 items-center gap-2.5">
-                  {isAnyFullscreen && (
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleFullscreen()}
-                      className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-black/55 text-white hover:bg-white/20 shrink-0"
-                      aria-label="Ieși din ecran complet"
-                    >
-                      <ArrowLeft className="h-5 w-5" />
-                    </button>
-                  )}
-                  <div className="truncate font-display text-sm sm:text-base font-semibold text-white drop-shadow">
-                    {item ? item.title : localVideoName || 'Redare video'}
-                  </div>
-                </div>
-
-                {nextEpisode && onSelectItem && isAnyFullscreen && (
-                  <button
-                    type="button"
-                    onClick={() => onSelectItem(nextEpisode.item)}
-                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-white/15 px-3 py-1 text-xs font-semibold text-white backdrop-blur hover:bg-red-600 whitespace-nowrap shrink-0"
-                  >
-                    <SkipForward className="h-3.5 w-3.5" />
-                    {nextEpisode.label}
-                  </button>
-                )}
-              </div>
-
-              {/* In-Player Subtitle Popover Drawer (accessible directly inside Fullscreen) */}
-              {showSubDrawer && (
-                <div
-                  data-osd-panel="true"
-                  className="absolute bottom-16 right-3 left-3 sm:left-auto sm:right-5 z-40 sm:w-[370px] max-h-[68vh] overflow-y-auto rounded-2xl border border-white/15 bg-[#11141d]/95 p-4 text-left shadow-2xl backdrop-blur-md space-y-3"
-                >
-                  <div className="flex items-center justify-between border-b border-white/10 pb-2">
-                    <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                      <Subtitles className="h-4 w-4 text-red-500" />
-                      Subtitrare
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setShowSubDrawer(false)}
-                      aria-label="Închide panoul subtitrări"
-                      className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-white"
-                    >
-                      <X className="h-4 w-4" />
-                    </button>
-                  </div>
-
-                  {item ? (
-                    <div className="space-y-3">
-                      <select
-                        value={selectedSubId}
-                        onChange={(e) => handleSelectSubtitle(e.target.value)}
-                        className="min-h-[42px] w-full rounded-xl border border-white/15 bg-[#090b10] px-3 py-2 text-sm text-white focus:border-red-500 focus:outline-none"
-                      >
-                        <option value="none">Fără subtitrare (Oprit)</option>
-                        {item.subtitles.map((sub) => (
-                          <option key={sub.id} value={sub.id}>
-                            {sub.label}
-                          </option>
-                        ))}
-                      </select>
-
-                      <div className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#090b10] px-3 py-2">
-                        <div className="text-xs text-slate-300">
-                          Sincronizare:{' '}
-                          <span className="font-mono-tabular font-semibold text-white">
-                            {offsetSec > 0 ? `+${offsetSec.toFixed(1)}s` : `${offsetSec.toFixed(1)}s`}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setOffsetSec((v) => Math.round((v - 0.5) * 10) / 10)}
-                            className="min-h-[34px] rounded-lg border border-white/15 bg-[#171c29] px-2.5 text-xs font-semibold text-white hover:bg-white/15"
-                          >
-                            -0.5s
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setOffsetSec((v) => Math.round((v + 0.5) * 10) / 10)}
-                            className="min-h-[34px] rounded-lg border border-white/15 bg-[#171c29] px-2.5 text-xs font-semibold text-white hover:bg-white/15"
-                          >
-                            +0.5s
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-white/10 bg-[#090b10] p-1">
-                        {(['sm', 'md', 'lg'] as const).map((sz) => (
-                          <button
-                            key={sz}
-                            type="button"
-                            onClick={() => setSubSize(sz)}
-                            className={`min-h-[32px] rounded-lg text-xs font-semibold transition-colors ${
-                              subSize === sz ? 'bg-red-600 text-white' : 'text-slate-300 hover:bg-white/10'
-                            }`}
-                          >
-                            {sz === 'sm' ? 'Mic' : sz === 'md' ? 'Normal' : 'Mare'}
-                          </button>
-                        ))}
-                      </div>
-
-                      <div className="flex flex-col gap-2">
-                        <button
-                          type="button"
-                          disabled={busyAction !== null}
-                          onClick={() => void handleAutoSubliminal()}
-                          className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl bg-red-600 px-3 py-2 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50"
-                        >
-                          <Download className="h-4 w-4" />
-                          {busyAction === 'auto' ? 'Se descarcă...' : 'Descarcă automat RO'}
-                        </button>
-
-                        {selectedSubtitleObj && selectedSubtitleObj.lang !== 'ro' && (
-                          <button
-                            type="button"
-                            disabled={busyAction !== null}
-                            onClick={() => void handleTranslateActiveSubtitle()}
-                            className="inline-flex min-h-[38px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-[#171c29] px-3 py-2 text-xs font-medium text-white hover:bg-white/10 disabled:opacity-50"
-                          >
-                            <Languages className="h-4 w-4 text-red-400" />
-                            {busyAction === 'translate' ? 'Se traduce...' : 'Tradu în Română'}
-                          </button>
-                        )}
-
-                        {selectedSubtitleObj && (
-                          <button
-                            type="button"
-                            disabled={busyAction !== null}
-                            onClick={() => void handleDeleteActiveSubtitle()}
-                            className="inline-flex min-h-[36px] w-full items-center justify-center gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 hover:bg-red-500/20 disabled:opacity-50"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            {busyAction === 'delete-sub' ? 'Se șterge...' : 'Șterge subtitrarea'}
-                          </button>
-                        )}
-                      </div>
-
-                      {statusMsg && <p className="text-xs font-medium text-emerald-400">{statusMsg}</p>}
-                      {errorMsg && <p className="text-xs font-medium text-red-400">{errorMsg}</p>}
-                    </div>
-                  ) : (
-                    <p className="text-xs text-slate-300">Deschide un .srt/.vtt local de mai jos.</p>
-                  )}
-                </div>
-              )}
-
-              {/* Minimal Bottom Cinema OSD Control Bar (Clean like Netflix / modern players) */}
-              <div
-                data-osd-panel="true"
-                className={`absolute inset-x-0 bottom-0 z-30 space-y-1.5 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-3 sm:px-5 pt-7 pb-2.5 transition-opacity duration-200 ${
-                  showOsd || !isPlaying || showSubDrawer ? 'opacity-100' : 'pointer-events-none opacity-0'
-                }`}
-              >
-                {/* Seek bar */}
-                <div className="flex items-center gap-2.5">
-                  <span className="font-mono-tabular text-[11px] font-medium text-slate-200 min-w-[42px]">
-                    {formatDuration(currentTimeSec)}
-                  </span>
-                  <div className="relative flex-1 flex items-center h-5">
-                    <input
-                      type="range"
-                      min={0}
-                      max={durationSec > 0 ? durationSec : 100}
-                      step={0.5}
-                      value={Math.min(currentTimeSec, durationSec > 0 ? durationSec : 100)}
-                      onChange={(e) => handleSeekTo(Number(e.target.value))}
-                      aria-label="Derulează"
-                      className="w-full h-1.5 cursor-pointer appearance-none rounded-full bg-white/25 accent-red-600"
-                      style={{
-                        background: `linear-gradient(to right, #dc2626 0%, #dc2626 ${progressPct}%, rgba(255,255,255,0.25) ${progressPct}%, rgba(255,255,255,0.25) 100%)`,
-                      }}
-                    />
-                  </div>
-                  <span className="font-mono-tabular text-[11px] text-slate-300 min-w-[42px] text-right">
-                    {durationSec > 0 ? formatDuration(durationSec) : '--:--'}
-                  </span>
-                </div>
-
-                {/* Clean Minimal OSD Buttons: Play, -10s, +10s, Volume  ---  CC, Fullscreen */}
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 sm:gap-2">
-                    <button
-                      type="button"
-                      onClick={handleTogglePlayPause}
-                      aria-label={isPlaying ? 'Pauză' : 'Redă'}
-                      className="inline-flex h-9 w-10 items-center justify-center rounded-lg bg-red-600 text-white hover:bg-red-500"
-                    >
-                      {isPlaying ? <Pause className="h-4 w-4 fill-current" /> : <Play className="h-4 w-4 fill-current" />}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSeekBy(-10)}
-                      aria-label="Înapoi 10 secunde"
-                      className="inline-flex h-9 items-center justify-center gap-1 rounded-lg bg-white/10 px-2.5 text-xs font-medium text-white hover:bg-white/20"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" />
-                      <span>10</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSeekBy(10)}
-                      aria-label="Înainte 10 secunde"
-                      className="inline-flex h-9 items-center justify-center gap-1 rounded-lg bg-white/10 px-2.5 text-xs font-medium text-white hover:bg-white/20"
-                    >
-                      <RotateCw className="h-3.5 w-3.5" />
-                      <span>10</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleToggleMute}
-                      aria-label={isMuted ? 'Pornește sunetul' : 'Mut'}
-                      className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-white/10 text-white hover:bg-white/20"
-                    >
-                      {isMuted || volume === 0 ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-                    </button>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={isMuted ? 0 : volume}
-                      onChange={(e) => {
-                        const v = Number(e.target.value);
-                        setVolume(v);
-                        setIsMuted(v === 0);
-                        if (videoRef.current) {
-                          videoRef.current.volume = v;
-                          videoRef.current.muted = v === 0;
-                        }
-                      }}
-                      aria-label="Volum"
-                      className="hidden md:block w-20 h-1 cursor-pointer accent-red-600"
-                    />
-                  </div>
-
-                  <div className="flex items-center gap-1.5 sm:gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowSubDrawer((v) => !v);
-                        pokeOsd();
-                      }}
-                      aria-label="Subtitrări"
-                      className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition-colors ${
-                        showSubDrawer
-                          ? 'bg-red-600 text-white'
-                          : selectedSubId !== 'none'
-                            ? 'bg-white text-slate-950 hover:bg-slate-200'
-                            : 'bg-white/15 text-white hover:bg-white/25'
-                      }`}
-                    >
-                      <Subtitles className="h-4 w-4" />
-                      <span>CC</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleFullscreen()}
-                      aria-label={isAnyFullscreen ? 'Ieși din ecran complet' : 'Ecran complet'}
-                      className="inline-flex h-9 w-9 sm:w-auto sm:px-2.5 items-center justify-center gap-1.5 rounded-lg bg-white/15 text-xs font-semibold text-white hover:bg-red-600"
-                    >
-                      {isAnyFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
-                    </button>
-                  </div>
-                </div>
-              </div>
             </div>
 
             {resumePromptSec !== null && (
@@ -1781,7 +1153,7 @@ export function PlayerView({
           )}
         </div>
 
-        {(statusMsg || errorMsg) && !showSubDrawer && (
+        {(statusMsg || errorMsg) && (
           <div className="px-1">
             {statusMsg && <p className="text-xs font-medium text-emerald-400">{statusMsg}</p>}
             {errorMsg && <p className="text-xs font-medium text-red-400">{errorMsg}</p>}
