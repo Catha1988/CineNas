@@ -3179,10 +3179,15 @@ async function startServer() {
 
     updatingFromGit = true;
     const npmBin = fs.existsSync('/usr/local/bin/npm') ? '/usr/local/bin/npm' : 'npm';
-    const buildEnv = {
+    const buildEnv: NodeJS.ProcessEnv = {
       ...process.env,
-      NODE_OPTIONS: '--max-old-space-size=384',
+      NODE_OPTIONS: '--max-old-space-size=256',
+      VITE_CONFIG_NATIVE_IGNORE_WARNING: 'true',
+      RAYON_NUM_THREADS: '1',
+      UV_THREADPOOL_SIZE: '2',
     };
+    const builtCommitFile = path.join(__dirname, 'dist', '.built-commit');
+    const distIndexFile = path.join(__dirname, 'dist', 'index.html');
 
     try {
       const { stdout: prevHeadRaw } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
@@ -3202,8 +3207,12 @@ async function startServer() {
       });
       const nextHead = nextHeadRaw.trim();
       const forceRebuild = Boolean(req.body?.forceRebuild);
+      const lastBuiltCommit = fs.existsSync(builtCommitFile)
+        ? fs.readFileSync(builtCommitFile, 'utf8').trim()
+        : '';
+      const hasBuiltDist = fs.existsSync(distIndexFile) && lastBuiltCommit === nextHead;
 
-      if (prevHead === nextHead && !forceRebuild) {
+      if (prevHead === nextHead && hasBuiltDist && !forceRebuild) {
         res.json({
           ok: true,
           alreadyUpToDate: true,
@@ -3212,26 +3221,48 @@ async function startServer() {
         return;
       }
 
-      if (prevHead !== nextHead) {
+      const viteBin = path.join(__dirname, 'node_modules', 'vite', 'bin', 'vite.js');
+      let needNpmInstall = !fs.existsSync(viteBin);
+      if (!needNpmInstall && prevHead !== nextHead) {
         const { stdout: changedFiles } = await execFileAsync(
           'git',
           ['diff', '--name-only', prevHead, nextHead],
           { cwd: __dirname, timeout: 5000 },
         );
-        if (changedFiles.split('\n').some((f) => f.trim() === 'package.json')) {
-          await execFileAsync(npmBin, ['install', '--legacy-peer-deps', '--no-audit', '--no-fund'], {
-            cwd: __dirname,
-            env: buildEnv,
-            timeout: 300000,
-          });
-        }
+        needNpmInstall = changedFiles.split('\n').some((f) => f.trim() === 'package.json');
       }
 
-      await execFileAsync(npmBin, ['run', 'build'], {
-        cwd: __dirname,
-        env: buildEnv,
-        timeout: 180000,
-      });
+      if (needNpmInstall) {
+        await execFileAsync(npmBin, ['install', '--legacy-peer-deps', '--no-audit', '--no-fund'], {
+          cwd: __dirname,
+          env: buildEnv,
+          timeout: 360000,
+          maxBuffer: 4 * 1024 * 1024,
+        });
+      }
+
+      if (fs.existsSync(viteBin)) {
+        await execFileAsync(process.execPath, [viteBin, 'build'], {
+          cwd: __dirname,
+          env: buildEnv,
+          timeout: 480000,
+          maxBuffer: 4 * 1024 * 1024,
+        });
+      } else {
+        await execFileAsync(npmBin, ['run', 'build'], {
+          cwd: __dirname,
+          env: buildEnv,
+          timeout: 480000,
+          maxBuffer: 4 * 1024 * 1024,
+        });
+      }
+
+      try {
+        fs.mkdirSync(path.join(__dirname, 'dist'), { recursive: true });
+        fs.writeFileSync(builtCommitFile, nextHead, 'utf8');
+      } catch {
+        // ignore marker write failure
+      }
 
       res.json({
         ok: true,
@@ -3245,9 +3276,41 @@ async function startServer() {
         process.exit(0);
       }, 800);
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Actualizarea din GitHub a eșuat.',
-      });
+      const execErr = err as {
+        message?: string;
+        code?: number | string | null;
+        signal?: string | null;
+        killed?: boolean;
+        stdout?: string;
+        stderr?: string;
+      };
+      const stderrTail = String(execErr?.stderr || '')
+        .split('\n')
+        .map((l) => l.trimEnd())
+        .filter(Boolean)
+        .slice(-8)
+        .join('\n');
+      const stdoutTail = String(execErr?.stdout || '')
+        .split('\n')
+        .map((l) => l.trimEnd())
+        .filter(Boolean)
+        .slice(-5)
+        .join('\n');
+
+      let msg = execErr?.message || 'Actualizarea din GitHub a eșuat.';
+      if (execErr?.signal === 'SIGKILL' || execErr?.code === 137) {
+        msg =
+          'Compilarea a fost oprită din lipsă de memorie RAM (OOM / SIGKILL).\n' +
+          'Rulează o singură dată prin SSH (oprește temporar serverul cât compilează):\n' +
+          'systemctl stop cinenas && cd /opt/cinenas && git pull --ff-only && npm run build && systemctl start cinenas';
+      } else if (execErr?.killed) {
+        msg = `Compilarea a depășit timpul maxim (${execErr.signal || 'timeout'}).`;
+      } else if (stderrTail || stdoutTail) {
+        const details = [stderrTail, stdoutTail].filter(Boolean).join('\n');
+        msg = `Eroare compilare (code=${execErr?.code ?? '?'}${execErr?.signal ? `, signal=${execErr.signal}` : ''}):\n${details}`;
+      }
+
+      res.status(500).json({ error: msg });
     } finally {
       updatingFromGit = false;
     }

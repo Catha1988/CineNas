@@ -278,7 +278,7 @@ export function SettingsView({
     }
   };
 
-  const handleGitUpdate = async () => {
+  const handleGitUpdate = async (forceRebuild = false) => {
     setUpdatingGit(true);
     setGitMsg(null);
     setGitErr(null);
@@ -286,7 +286,7 @@ export function SettingsView({
       const res = await apiFetch('/api/system/update', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
+        body: JSON.stringify({ forceRebuild }),
       });
       const json = (await res.json()) as {
         ok?: boolean;
@@ -895,7 +895,7 @@ systemctl enable --now cinenas
               <button
                 type="button"
                 disabled={updatingGit}
-                onClick={handleGitUpdate}
+                onClick={() => void handleGitUpdate(false)}
                 className="inline-flex min-h-[44px] sm:min-h-[38px] w-full sm:w-auto items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-60 whitespace-nowrap"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${updatingGit ? 'animate-spin' : ''}`} />
@@ -920,7 +920,22 @@ systemctl enable --now cinenas
           )}
 
           {gitMsg && <p className="text-xs font-medium text-emerald-400">{gitMsg}</p>}
-          {gitErr && <p className="text-xs font-medium text-red-400">{gitErr}</p>}
+          {gitErr && (
+            <div className="space-y-2 rounded-xl border border-red-500/30 bg-red-500/10 p-3">
+              <p className="whitespace-pre-wrap break-words text-xs font-medium text-red-300">{gitErr}</p>
+              {gitStatus?.isGitRepo && (
+                <button
+                  type="button"
+                  disabled={updatingGit}
+                  onClick={() => void handleGitUpdate(true)}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-red-400/30 bg-[#0b0f17] px-3 py-1.5 text-xs font-medium text-red-200 hover:bg-red-500/20 disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${updatingGit ? 'animate-spin' : ''}`} />
+                  Reîncearcă compilarea
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="rounded-2xl sm:rounded-xl border border-white/10 bg-[#121824] p-4 sm:p-6">
