@@ -61,7 +61,7 @@ interface PlayerViewProps {
 
 type SubSize = 'sm' | 'md' | 'lg';
 
-type FullscreenDiv = HTMLDivElement & {
+type FullscreenEl = HTMLElement & {
   webkitRequestFullscreen?: () => Promise<void> | void;
   mozRequestFullScreen?: () => Promise<void> | void;
   msRequestFullscreen?: () => Promise<void> | void;
@@ -80,7 +80,86 @@ type IosVideoElement = HTMLVideoElement & {
   webkitEnterFullscreen?: () => void;
   webkitExitFullscreen?: () => void;
   webkitDisplayingFullscreen?: boolean;
+  webkitRequestFullscreen?: () => Promise<void> | void;
 };
+
+const SUB_PREF_STORAGE_KEY = 'cinenas_sub_pref_v1';
+
+function readSubPrefsMap(): Record<string, string> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(SUB_PREF_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function getSavedSubPref(videoId: string): string | null {
+  const map = readSubPrefsMap();
+  return typeof map[videoId] === 'string' ? map[videoId] : null;
+}
+
+function saveSubPref(videoId: string, subId: string): void {
+  if (typeof window === 'undefined' || !videoId) return;
+  try {
+    const map = readSubPrefsMap();
+    map[videoId] = subId;
+    const keys = Object.keys(map);
+    if (keys.length > 400) {
+      for (const k of keys.slice(0, keys.length - 400)) {
+        delete map[k];
+      }
+    }
+    window.localStorage.setItem(SUB_PREF_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function isAiSubtitleName(filename: string): boolean {
+  return /(^|[._-])ai([._-]|$)/i.test(filename);
+}
+
+function pickBestDefaultSubtitle(
+  subtitles: MediaItem['subtitles'],
+): MediaItem['subtitles'][number] | null {
+  if (!subtitles || subtitles.length === 0) return null;
+  return (
+    subtitles.find((s) => s.lang === 'ro' && !isAiSubtitleName(s.filename)) ||
+    subtitles.find((s) => s.lang === 'ro') ||
+    subtitles.find((s) => !isAiSubtitleName(s.filename)) ||
+    subtitles[0] ||
+    null
+  );
+}
+
+async function tryNativeRequestFullscreen(target: FullscreenEl): Promise<boolean> {
+  if (typeof target.requestFullscreen === 'function') {
+    try {
+      await target.requestFullscreen({ navigationUI: 'hide' } as FullscreenOptions);
+      return true;
+    } catch {
+      try {
+        await target.requestFullscreen();
+        return true;
+      } catch {
+        // continue to vendor prefixes
+      }
+    }
+  }
+  const vendorFn =
+    target.webkitRequestFullscreen || target.mozRequestFullScreen || target.msRequestFullscreen;
+  if (typeof vendorFn === 'function') {
+    try {
+      await vendorFn.call(target);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
 
 function formatMsVtt(ms: number): string {
   const c = Math.max(0, Math.round(ms));
@@ -167,7 +246,7 @@ export function PlayerView({
   const [subSize, setSubSize] = useState<SubSize>('md');
   const [uploadLang, setUploadLang] = useState<'ro' | 'en'>('ro');
   const [autoLang, setAutoLang] = useState<'ro' | 'en'>('ro');
-  const [busyAction, setBusyAction] = useState<'upload' | 'auto' | 'translate' | null>(null);
+  const [busyAction, setBusyAction] = useState<'upload' | 'auto' | 'translate' | 'delete-sub' | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -176,8 +255,18 @@ export function PlayerView({
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
   const [durationSec, setDurationSec] = useState(0);
+  const [isVideoElementFullscreen, setIsVideoElementFullscreen] = useState(false);
 
   const isAnyFullscreen = isNativeFullscreen || isTheaterFullscreen;
+  const isSmartTvBrowser =
+    typeof navigator !== 'undefined' &&
+    /Tizen|SamsungBrowser|Web0S|WebOS|SmartTV|SMART-TV|HbbTV|BRAVIA|NetCast|Viera/i.test(
+      navigator.userAgent,
+    );
+
+  const currentItemRef = useRef<MediaItem | null>(item);
+  currentItemRef.current = item;
+  const currentItemId = item?.id || '';
 
   const pokeOsd = useCallback(() => {
     setShowOsd(true);
@@ -223,7 +312,9 @@ export function PlayerView({
   // Listen to native Fullscreen API changes across desktop, Android, and Smart TVs
   useEffect(() => {
     const onFsChange = () => {
-      setIsNativeFullscreen(Boolean(getNativeFullscreenEl()));
+      const fsEl = getNativeFullscreenEl();
+      setIsNativeFullscreen(Boolean(fsEl));
+      setIsVideoElementFullscreen(Boolean(fsEl && fsEl === videoRef.current));
     };
     document.addEventListener('fullscreenchange', onFsChange);
     document.addEventListener('webkitfullscreenchange', onFsChange);
@@ -237,8 +328,9 @@ export function PlayerView({
     };
   }, []);
 
-  // Pick best default subtitle when switching NAS movie
+  // Initialize player & subtitle choice ONLY when switching to a different movie ID (never on background library refresh!)
   useEffect(() => {
+    const active = currentItemRef.current;
     setOffsetSec(0);
     setStatusMsg(null);
     setErrorMsg(null);
@@ -249,26 +341,53 @@ export function PlayerView({
     setShowSubDrawer(false);
     lastSavedSecRef.current = 0;
 
-    if (!item) {
+    if (!active) {
       setSelectedSubId('none');
       setLastActiveSubId('none');
       setResumePromptSec(null);
       return;
     }
 
-    const roTrack = item.subtitles.find((s) => s.lang === 'ro');
-    const firstTrack = roTrack || item.subtitles[0];
-    const nextId = firstTrack ? firstTrack.id : 'none';
+    const savedSubPref = getSavedSubPref(active.id);
+    let nextId = 'none';
+    if (savedSubPref === 'none') {
+      nextId = 'none';
+    } else if (savedSubPref && active.subtitles.some((s) => s.id === savedSubPref)) {
+      nextId = savedSubPref;
+    } else {
+      const best = pickBestDefaultSubtitle(active.subtitles);
+      nextId = best ? best.id : 'none';
+    }
     setSelectedSubId(nextId);
     setLastActiveSubId(nextId);
 
-    const saved = getSavedProgress(item.id);
+    const saved = getSavedProgress(active.id);
     if (saved && saved.time > 10 && saved.duration > 0 && saved.time / saved.duration < 0.96) {
       setResumePromptSec(saved.time);
     } else {
       setResumePromptSec(null);
     }
-  }, [item]);
+  }, [currentItemId]);
+
+  // If the currently chosen subtitle track gets deleted from disk, fall back cleanly without overriding user picks
+  useEffect(() => {
+    if (!item || selectedSubId === 'none') return;
+    if (item.subtitles.some((s) => s.id === selectedSubId)) return;
+    const fallback = pickBestDefaultSubtitle(item.subtitles);
+    const nextId = fallback ? fallback.id : 'none';
+    setSelectedSubId(nextId);
+    saveSubPref(item.id, nextId);
+  }, [item, selectedSubId]);
+
+  const handleSelectSubtitle = useCallback(
+    (subId: string) => {
+      setSelectedSubId(subId);
+      if (item) {
+        saveSubPref(item.id, subId);
+      }
+    },
+    [item],
+  );
 
   // Remember last non-'none' track so user can quickly toggle ON/OFF
   useEffect(() => {
@@ -515,26 +634,42 @@ export function PlayerView({
     return localSubBlobUrl || localAiBlobUrl;
   }, [item, selectedSubId, offsetSec, liveSubRevision, localSubBlobUrl, localAiBlobUrl]);
 
-  // Force native HTML5 TextTrack showing when track changes (critical for iOS native player fullscreen)
+  const activeCuesSource = useMemo(() => {
+    if (item) return selectedSubId === 'none' ? [] : nasCues;
+    return localSubCues.length > 0 ? localSubCues : localAiCues;
+  }, [item, selectedSubId, nasCues, localSubCues, localAiCues]);
+
+  const useCustomCueOverlay = activeCuesSource.length > 0 && !iosNativeFs && !isVideoElementFullscreen;
+  const shouldRenderNativeTrack = Boolean(
+    trackSrc && (!useCustomCueOverlay || iosNativeFs || isVideoElementFullscreen),
+  );
+
+  // Force native HTML5 TextTrack showing when native video fullscreen is active
   useEffect(() => {
     const el = videoRef.current;
     if (!el || !el.textTracks) return;
     const applyShowing = () => {
       for (let i = 0; i < el.textTracks.length; i++) {
-        el.textTracks[i].mode = trackSrc ? 'showing' : 'disabled';
+        el.textTracks[i].mode = shouldRenderNativeTrack && trackSrc ? 'showing' : 'disabled';
       }
     };
     applyShowing();
     const timer = window.setTimeout(applyShowing, 250);
     return () => window.clearTimeout(timer);
-  }, [trackSrc, iosNativeFs]);
+  }, [trackSrc, shouldRenderNativeTrack, iosNativeFs, isVideoElementFullscreen]);
 
-  // Listen to iOS webkitbeginfullscreen / webkitendfullscreen on <video>
+  // Listen to iOS / WebKit webkitbeginfullscreen / webkitendfullscreen on <video>
   useEffect(() => {
     const el = videoRef.current as IosVideoElement | null;
     if (!el) return;
-    const onBegin = () => setIosNativeFs(true);
-    const onEnd = () => setIosNativeFs(false);
+    const onBegin = () => {
+      setIosNativeFs(true);
+      setIsVideoElementFullscreen(true);
+    };
+    const onEnd = () => {
+      setIosNativeFs(false);
+      setIsVideoElementFullscreen(Boolean(getNativeFullscreenEl() === el));
+    };
     el.addEventListener('webkitbeginfullscreen', onBegin);
     el.addEventListener('webkitendfullscreen', onEnd);
     return () => {
@@ -542,13 +677,6 @@ export function PlayerView({
       el.removeEventListener('webkitendfullscreen', onEnd);
     };
   }, [videoSrc]);
-
-  const activeCuesSource = useMemo(() => {
-    if (item) return selectedSubId === 'none' ? [] : nasCues;
-    return localSubCues.length > 0 ? localSubCues : localAiCues;
-  }, [item, selectedSubId, nasCues, localSubCues, localAiCues]);
-
-  const useCustomCueOverlay = activeCuesSource.length > 0 && !iosNativeFs;
 
   const activeSubtitleLines = useMemo(() => {
     if (!useCustomCueOverlay) return [];
@@ -567,9 +695,21 @@ export function PlayerView({
     return withMediaToken(`${window.location.origin}/api/stream?id=${encodeURIComponent(item.id)}`) || '';
   }, [item]);
 
+  const syncNativeTrackModes = useCallback(() => {
+    const el = videoRef.current;
+    if (!el || !el.textTracks) return;
+    const targetMode: TextTrackMode = shouldRenderNativeTrack && trackSrc ? 'showing' : 'disabled';
+    for (let i = 0; i < el.textTracks.length; i++) {
+      if (el.textTracks[i].mode !== targetMode) {
+        el.textTracks[i].mode = targetMode;
+      }
+    }
+  }, [shouldRenderNativeTrack, trackSrc]);
+
   const handleTimeUpdate = () => {
     const el = videoRef.current;
     if (!el) return;
+    syncNativeTrackModes();
     setCurrentTimeSec(el.currentTime || 0);
     if (Number.isFinite(el.duration) && el.duration > 0) {
       setDurationSec(el.duration);
@@ -651,15 +791,39 @@ export function PlayerView({
     void el.play().catch(() => {});
   };
 
-  // Universal Fullscreen (Native API + iOS Safari fallback + Smart TV CSS Theater Fullscreen fallback)
+  // Launch native hardware <video> fullscreen (hides stubborn Smart TV top browser chrome on Tizen/WebOS/iOS)
+  const handleNativeTvVideoFullscreen = useCallback(async () => {
+    const vidEl = videoRef.current as IosVideoElement | null;
+    if (!vidEl) return;
+    setIsVideoElementFullscreen(true);
+    if (vidEl.textTracks) {
+      for (let i = 0; i < vidEl.textTracks.length; i++) {
+        vidEl.textTracks[i].mode = trackSrc ? 'showing' : 'disabled';
+      }
+    }
+    const okDom = await tryNativeRequestFullscreen(vidEl as unknown as FullscreenEl);
+    if (okDom) return;
+    if (typeof vidEl.webkitEnterFullscreen === 'function') {
+      try {
+        vidEl.webkitEnterFullscreen();
+        return;
+      } catch {
+        // ignore if unsupported
+      }
+    }
+    setIsVideoElementFullscreen(false);
+  }, [trackSrc]);
+
+  // Universal Fullscreen (Stage Native -> DocumentElement Native -> iOS Safari -> Smart TV CSS Theater Fullscreen)
   const handleToggleFullscreen = useCallback(async () => {
     pokeOsd();
     const doc = document as FullscreenDoc;
-    const stageEl = stageRef.current as FullscreenDiv | null;
+    const stageEl = stageRef.current as FullscreenEl | null;
     const vidEl = videoRef.current as IosVideoElement | null;
 
     if (isTheaterFullscreen || getNativeFullscreenEl()) {
       setIsTheaterFullscreen(false);
+      setIsVideoElementFullscreen(false);
       if (getNativeFullscreenEl()) {
         try {
           if (document.exitFullscreen) await document.exitFullscreen();
@@ -674,50 +838,37 @@ export function PlayerView({
     }
 
     if (stageEl) {
-      const reqFn =
-        stageEl.requestFullscreen ||
-        stageEl.webkitRequestFullscreen ||
-        stageEl.mozRequestFullScreen ||
-        stageEl.msRequestFullscreen;
-
-      if (typeof reqFn === 'function') {
-        try {
-          await reqFn.call(stageEl);
-          // Double check on TVs where Promise resolves without actually entering OS fullscreen
-          window.setTimeout(() => {
-            if (!getNativeFullscreenEl()) {
-              setIsTheaterFullscreen(true);
-            }
-          }, 180);
-          return;
-        } catch {
-          // Fallback to theater / iOS below
-        }
+      const okStage = await tryNativeRequestFullscreen(stageEl);
+      if (okStage) {
+        window.setTimeout(() => {
+          if (!getNativeFullscreenEl()) {
+            setIsTheaterFullscreen(true);
+          }
+        }, 380);
+        return;
       }
     }
 
-    // iOS Safari fallback when div.requestFullscreen is absent
+    // Try fullscreening the whole root document paired with Theater mode (many TV browsers allow documentElement even when <div> fails)
+    const okRoot = await tryNativeRequestFullscreen(document.documentElement as FullscreenEl);
+    if (okRoot) {
+      setIsTheaterFullscreen(true);
+      return;
+    }
+
+    // iOS Safari fallback when DOM requestFullscreen is absent
     const isIos =
       typeof navigator !== 'undefined' &&
       (/iPad|iPhone|iPod/i.test(navigator.userAgent) ||
         (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
     if (isIos && vidEl && typeof vidEl.webkitEnterFullscreen === 'function') {
-      try {
-        if (vidEl.textTracks) {
-          for (let i = 0; i < vidEl.textTracks.length; i++) {
-            vidEl.textTracks[i].mode = trackSrc ? 'showing' : 'disabled';
-          }
-        }
-        vidEl.webkitEnterFullscreen();
-        return;
-      } catch {
-        // Fallback to theater mode
-      }
+      await handleNativeTvVideoFullscreen();
+      return;
     }
 
-    // Universal TV & WebView theater fullscreen (always works on Tizen, WebOS, Android TV, etc.)
+    // Universal TV & WebView theater fullscreen
     setIsTheaterFullscreen(true);
-  }, [isTheaterFullscreen, pokeOsd, trackSrc]);
+  }, [isTheaterFullscreen, pokeOsd, handleNativeTvVideoFullscreen]);
 
   // TV Remote / Keyboard navigation inside Player
   useEffect(() => {
@@ -826,7 +977,9 @@ export function PlayerView({
           ? `Subtitrarea „${json.filename}” a fost salvată lângă film și se integrează automat în video.`
           : `Subtitrarea „${json.filename}” a fost salvată lângă film.`,
       );
-      if (json.id) setSelectedSubId(json.id);
+      if (json.id) {
+        handleSelectSubtitle(json.id);
+      }
       onRefreshLibrary();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Eroare la încărcare');
@@ -860,8 +1013,12 @@ export function PlayerView({
           : `Subtitrarea a fost descărcată (${json.provider || 'online'})${embedNote}.`,
       );
       if (Array.isArray(json.subtitles) && json.subtitles.length > 0) {
-        const match = json.subtitles.find((s: { lang: string }) => s.lang === autoLang) || json.subtitles[0];
-        setSelectedSubId(match.id);
+        const subs = json.subtitles as MediaItem['subtitles'];
+        const match =
+          subs.find((s) => s.lang === autoLang && !isAiSubtitleName(s.filename)) ||
+          subs.find((s) => s.lang === autoLang) ||
+          subs[0];
+        handleSelectSubtitle(match.id);
       }
       onRefreshLibrary();
     } catch (err) {
@@ -898,10 +1055,38 @@ export function PlayerView({
           ? `Subtitrare tradusă în română (${json.filename}) și salvată automat în film.`
           : `Subtitrare tradusă și salvată în română: ${json.filename}`,
       );
-      if (json.id) setSelectedSubId(json.id);
+      if (json.id) handleSelectSubtitle(json.id);
       onRefreshLibrary();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Eroare la traducere');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDeleteActiveSubtitle = async () => {
+    if (!item || !selectedSubtitleObj) return;
+    setBusyAction('delete-sub');
+    setStatusMsg(null);
+    setErrorMsg(null);
+    try {
+      const res = await apiFetch('/api/subtitle/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subtitleId: selectedSubtitleObj.id,
+          videoId: item.id,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Nu s-a putut șterge subtitrarea');
+      const remaining = Array.isArray(json.subtitles) ? (json.subtitles as MediaItem['subtitles']) : [];
+      const best = pickBestDefaultSubtitle(remaining);
+      handleSelectSubtitle(best ? best.id : 'none');
+      setStatusMsg(`Am șters subtitrarea „${selectedSubtitleObj.filename}”.`);
+      onRefreshLibrary();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Eroare la ștergerea subtitrării');
     } finally {
       setBusyAction(null);
     }
@@ -918,12 +1103,12 @@ export function PlayerView({
     pokeOsd();
     if (!item) return;
     if (selectedSubId !== 'none') {
-      setSelectedSubId('none');
+      handleSelectSubtitle('none');
     } else if (lastActiveSubId !== 'none' && item.subtitles.some((s) => s.id === lastActiveSubId)) {
-      setSelectedSubId(lastActiveSubId);
+      handleSelectSubtitle(lastActiveSubId);
     } else if (item.subtitles.length > 0) {
-      const ro = item.subtitles.find((s) => s.lang === 'ro') || item.subtitles[0];
-      setSelectedSubId(ro.id);
+      const best = pickBestDefaultSubtitle(item.subtitles);
+      if (best) handleSelectSubtitle(best.id);
     } else {
       setShowSubDrawer(true);
     }
@@ -1149,18 +1334,18 @@ export function PlayerView({
                 src={videoSrc}
                 playsInline
                 autoPlay
-                onPlay={() => setIsPlaying(true)}
+                onPlay={() => {
+                  setIsPlaying(true);
+                  syncNativeTrackModes();
+                }}
                 onPause={() => setIsPlaying(false)}
                 onEnded={() => setIsPlaying(false)}
+                onSeeked={() => syncNativeTrackModes()}
                 onLoadedMetadata={() => {
                   const el = videoRef.current;
                   if (el) {
                     if (Number.isFinite(el.duration)) setDurationSec(el.duration);
-                    if (el.textTracks) {
-                      for (let i = 0; i < el.textTracks.length; i++) {
-                        el.textTracks[i].mode = trackSrc ? 'showing' : 'disabled';
-                      }
-                    }
+                    syncNativeTrackModes();
                   }
                 }}
                 onTimeUpdate={handleTimeUpdate}
@@ -1169,7 +1354,7 @@ export function PlayerView({
                   useCustomCueOverlay ? 'cinenas-hide-native-cue' : ''
                 }`}
               >
-                {trackSrc && (
+                {shouldRenderNativeTrack && trackSrc && (
                   <track
                     key={trackSrc}
                     kind="subtitles"
@@ -1273,7 +1458,7 @@ export function PlayerView({
                         </label>
                         <select
                           value={selectedSubId}
-                          onChange={(e) => setSelectedSubId(e.target.value)}
+                          onChange={(e) => handleSelectSubtitle(e.target.value)}
                           className="min-h-[42px] w-full rounded-xl border border-white/15 bg-[#090b10] px-3 py-2 text-sm text-white focus:border-red-500 focus:outline-none"
                         >
                           <option value="none">Fără subtitrare (Oprit)</option>
@@ -1356,6 +1541,20 @@ export function PlayerView({
                             {busyAction === 'translate'
                               ? 'Se traduce în română...'
                               : 'Tradu în Română și salvează în film'}
+                          </button>
+                        )}
+
+                        {selectedSubtitleObj && (
+                          <button
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={() => void handleDeleteActiveSubtitle()}
+                            className="inline-flex min-h-[38px] w-full items-center justify-center gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 hover:bg-red-500/20 disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            {busyAction === 'delete-sub'
+                              ? 'Se șterge subtitrarea...'
+                              : 'Șterge această subtitrare de pe NAS'}
                           </button>
                         )}
                       </div>
@@ -1504,6 +1703,18 @@ export function PlayerView({
                       <span>Subtitrări</span>
                     </button>
 
+                    {(isSmartTvBrowser || (isTheaterFullscreen && !isNativeFullscreen)) && (
+                      <button
+                        type="button"
+                        onClick={() => void handleNativeTvVideoFullscreen()}
+                        title="Deschide playerul nativ al televizorului pentru a ascunde complet bara browserului"
+                        className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-600/25 px-3 text-xs font-semibold text-white hover:bg-red-600"
+                      >
+                        <Maximize2 className="h-4 w-4" />
+                        <span>TV Nativ</span>
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       onClick={() => void handleToggleFullscreen()}
@@ -1517,6 +1728,11 @@ export function PlayerView({
                     </button>
                   </div>
                 </div>
+                {isTheaterFullscreen && !isNativeFullscreen && isSmartTvBrowser && (
+                  <p className="text-[11px] text-slate-300/90 text-right">
+                    Dacă bara de sus a browserului TV rămâne vizibilă, apasă <strong className="text-white">TV Nativ</strong> sau activează din meniul browserului TV (<strong className="text-white">≡ → Setări → Ascunde automat barele</strong>).
+                  </p>
+                )}
               </div>
             </div>
 
@@ -1618,7 +1834,7 @@ export function PlayerView({
                 <div className="space-y-2">
                   <select
                     value={selectedSubId}
-                    onChange={(e) => setSelectedSubId(e.target.value)}
+                    onChange={(e) => handleSelectSubtitle(e.target.value)}
                     className="min-h-[44px] sm:min-h-[38px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-3 py-2 text-base sm:text-sm text-slate-100 focus:border-red-500 focus:outline-none"
                   >
                     <option value="none">Fără subtitrare</option>
@@ -1639,6 +1855,19 @@ export function PlayerView({
                       {busyAction === 'translate'
                         ? 'Se traduce în română...'
                         : 'Tradu pista activă în română'}
+                    </button>
+                  )}
+                  {selectedSubtitleObj && (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleDeleteActiveSubtitle()}
+                      className="inline-flex min-h-[40px] sm:min-h-[34px] w-full items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-red-500/25 bg-[#090b10] px-3 py-1.5 text-xs font-medium text-red-300 hover:bg-red-500/15 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      {busyAction === 'delete-sub'
+                        ? 'Se șterge...'
+                        : 'Șterge subtitrarea selectată'}
                     </button>
                   )}
                 </div>

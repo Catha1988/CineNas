@@ -814,7 +814,7 @@ function collectSubtitlesForVideo(videoPath: string) {
   scanSubDir(path.join(dir, 'Subs'), true);
   scanSubDir(path.join(dir, 'Subtitles'), true);
 
-  return candidates.map((sub) => {
+  const mapped = candidates.map((sub) => {
     const tag = detectLanguageTag(sub.name);
     return {
       id: encodeId(sub.fullPath),
@@ -825,6 +825,20 @@ function collectSubtitlesForVideo(videoPath: string) {
       size: sub.size,
     };
   });
+
+  const rankSub = (sub: { filename: string; lang: string; size: number }) => {
+    const lower = sub.filename.toLowerCase();
+    const isAi = /(^|[._-])ai([._-]|$)/.test(lower);
+    const hasExplicitRo = /(^|[._-])(ro|ron|rum|romanian|romana)([._-]|$)/.test(lower);
+    if (sub.lang === 'ro' && !isAi && hasExplicitRo) return 0;
+    if (sub.lang === 'ro' && !isAi) return 1;
+    if (sub.lang === 'ro') return 2;
+    if (sub.lang === 'en' && !isAi) return 3;
+    if (sub.lang === 'en') return 4;
+    return 5;
+  };
+
+  return mapped.sort((a, b) => rankSub(a) - rankSub(b) || b.size - a.size || a.filename.localeCompare(b.filename));
 }
 
 function isDedicatedMovieFolder(dirPath: string, mediaDirs: string[]): boolean {
@@ -4268,6 +4282,39 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'Traducerea subtitrării a eșuat',
       });
     }
+  });
+
+  app.post('/api/subtitle/delete', (req: Request, res: Response) => {
+    const { subtitleId, videoId } = req.body || {};
+    const cfg = loadConfig();
+    const subPath = decodeId(String(subtitleId || ''));
+    if (!subPath || !isInsideAllowedDirs(subPath, cfg.mediaDirs)) {
+      res.status(403).json({ error: 'Acces refuzat la fișierul de subtitrare.' });
+      return;
+    }
+    const ext = path.extname(subPath).toLowerCase();
+    if (!SUB_EXTS.has(ext)) {
+      res.status(400).json({ error: 'Fișierul selectat nu este o subtitrare validă.' });
+      return;
+    }
+    if (!fs.existsSync(subPath)) {
+      res.status(404).json({ error: 'Subtitrarea nu mai există pe disc.' });
+      return;
+    }
+    try {
+      fs.unlinkSync(subPath);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Nu s-a putut șterge subtitrarea.',
+      });
+      return;
+    }
+    const vPath = videoId ? decodeId(String(videoId)) : '';
+    const updatedSubtitles =
+      vPath && isInsideAllowedDirs(vPath, cfg.mediaDirs) && fs.existsSync(vPath)
+        ? collectSubtitlesForVideo(vPath)
+        : [];
+    res.json({ ok: true, subtitles: updatedSubtitles });
   });
 
   // Series-wide batch subtitle downloader & translator (RegieLive + SubtitleCat)
