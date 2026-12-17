@@ -3253,13 +3253,16 @@ async function startServer() {
     }
 
     updatingFromGit = true;
+    req.setTimeout(0);
+    res.setTimeout(0);
     const npmBin = fs.existsSync('/usr/local/bin/npm') ? '/usr/local/bin/npm' : 'npm';
     const buildEnv: NodeJS.ProcessEnv = {
       ...process.env,
-      NODE_OPTIONS: '--max-old-space-size=256',
+      NODE_OPTIONS: '--max-old-space-size=320',
       VITE_CONFIG_NATIVE_IGNORE_WARNING: 'true',
       RAYON_NUM_THREADS: '1',
       UV_THREADPOOL_SIZE: '2',
+      CI: 'true',
     };
     const builtCommitFile = path.join(__dirname, 'dist', '.built-commit');
     const distIndexFile = path.join(__dirname, 'dist', 'index.html');
@@ -3320,14 +3323,14 @@ async function startServer() {
         await execFileAsync(process.execPath, [viteBin, 'build'], {
           cwd: __dirname,
           env: buildEnv,
-          timeout: 480000,
+          timeout: 1200000,
           maxBuffer: 4 * 1024 * 1024,
         });
       } else {
         await execFileAsync(npmBin, ['run', 'build'], {
           cwd: __dirname,
           env: buildEnv,
-          timeout: 480000,
+          timeout: 1200000,
           maxBuffer: 4 * 1024 * 1024,
         });
       }
@@ -3379,7 +3382,10 @@ async function startServer() {
           'Rulează o singură dată prin SSH (oprește temporar serverul cât compilează):\n' +
           'systemctl stop cinenas && cd /opt/cinenas && git pull --ff-only && npm run build && systemctl start cinenas';
       } else if (execErr?.killed) {
-        msg = `Compilarea a depășit timpul maxim (${execErr.signal || 'timeout'}).`;
+        msg =
+          `Compilarea a depășit timpul maxim (${execErr.signal || 'timeout'}) pe cei 512MB RAM ai NAS-ului.\n` +
+          'Rulează o singură dată prin SSH (oprește temporar serverul cât compilează ca să termine în ~1 minut):\n' +
+          'systemctl stop cinenas && cd /opt/cinenas && git pull --ff-only && NODE_OPTIONS="--max-old-space-size=384" npm run build && systemctl start cinenas';
       } else if (stderrTail || stdoutTail) {
         const details = [stderrTail, stdoutTail].filter(Boolean).join('\n');
         msg = `Eroare compilare (code=${execErr?.code ?? '?'}${execErr?.signal ? `, signal=${execErr.signal}` : ''}):\n${details}`;
