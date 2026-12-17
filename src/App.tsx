@@ -31,6 +31,7 @@ import {
   X,
 } from 'lucide-react';
 import { PlayerView } from './components/PlayerView';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { SettingsView } from './components/SettingsView';
 import { SubtitlesView } from './components/SubtitlesView';
 import { TorrentSearchView } from './components/TorrentSearchView';
@@ -1989,6 +1990,7 @@ export default function App() {
 
           {/* Right actions */}
           <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
             {authStatus?.passwordEnabled && (
               <button
                 type="button"
