@@ -216,7 +216,10 @@ export interface RemoteAccessStatus {
   tailscaleConnected: boolean;
   tailscaleIp?: string;
   tailscaleDns?: string;
+  tailscaleHttpsUrl?: string;
   tailscaleAuthUrl?: string;
+  tailscaleServeActionUrl?: string;
+  serverPort?: number;
   tunSupported: boolean;
   startedAt?: number;
   logs: string[];

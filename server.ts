@@ -2719,6 +2719,7 @@ async function detectTailscaleInfo(): Promise<{
   tailscaleConnected: boolean;
   tailscaleIp?: string;
   tailscaleDns?: string;
+  tailscaleHttpsUrl?: string;
   tailscaleAuthUrl?: string;
   tunSupported: boolean;
 }> {
@@ -2746,11 +2747,33 @@ async function detectTailscaleInfo(): Promise<{
     };
     const ip4 = parsed.Self?.TailscaleIPs?.find((ip) => /^\d+\.\d+\.\d+\.\d+$/.test(ip));
     const dns = parsed.Self?.DNSName ? parsed.Self.DNSName.replace(/\.$/, '') : undefined;
+    const connected = parsed.BackendState === 'Running' && Boolean(ip4);
+
+    let tailscaleHttpsUrl: string | undefined;
+    if (connected && dns) {
+      try {
+        const { stdout: serveOut } = await execFileAsync(bin, ['serve', 'status', '--json'], {
+          timeout: 2000,
+        });
+        const serveJson = JSON.parse(serveOut || '{}') as {
+          Web?: Record<string, unknown>;
+          TCP?: Record<string, unknown>;
+        };
+        const webKeys = Object.keys(serveJson.Web || {});
+        if (webKeys.some((k) => k.endsWith(':443') || k.includes(dns))) {
+          tailscaleHttpsUrl = `https://${dns}`;
+        }
+      } catch {
+        // serve status unavailable or no serve configured
+      }
+    }
+
     return {
       tailscaleInstalled: true,
-      tailscaleConnected: parsed.BackendState === 'Running' && Boolean(ip4),
+      tailscaleConnected: connected,
       tailscaleIp: ip4,
       tailscaleDns: dns,
+      tailscaleHttpsUrl,
       tailscaleAuthUrl: parsed.AuthURL || undefined,
       tunSupported,
     };
@@ -2763,6 +2786,7 @@ async function buildRemoteStatusPayload() {
   const cfg = loadConfig();
   const binPath = detectCloudflaredBinary();
   const ts = await detectTailscaleInfo();
+  const serverPort = Number(process.env.PORT || 3000);
   return {
     cloudflaredInstalled: Boolean(binPath),
     cloudflaredPath: binPath || undefined,
@@ -2777,7 +2801,9 @@ async function buildRemoteStatusPayload() {
     tailscaleConnected: ts.tailscaleConnected,
     tailscaleIp: ts.tailscaleIp,
     tailscaleDns: ts.tailscaleDns,
+    tailscaleHttpsUrl: ts.tailscaleHttpsUrl,
     tailscaleAuthUrl: ts.tailscaleAuthUrl,
+    serverPort,
     tunSupported: ts.tunSupported,
     startedAt: remoteTunnelState.startedAt,
     logs: remoteTunnelState.logs,
@@ -3134,6 +3160,55 @@ async function startServer() {
     res.json({
       ...payload,
       tailscaleAuthUrl: authUrl || payload.tailscaleAuthUrl,
+    });
+  });
+
+  app.post('/api/remote/tailscale-serve', async (_req: Request, res: Response) => {
+    const ts = await detectTailscaleInfo();
+    if (!ts.tailscaleInstalled || !ts.tailscaleConnected) {
+      res.status(400).json({
+        error: 'Conectează mai întâi NAS-ul la Tailscale înainte de a activa HTTPS.',
+      });
+      return;
+    }
+
+    const serverPort = Number(process.env.PORT || 3000);
+    const runServe = async (args: string[]) => {
+      try {
+        const { stdout, stderr } = await execFileAsync('tailscale', args, { timeout: 10000 });
+        return { ok: true, output: `${stdout}\n${stderr}`.trim() };
+      } catch (e) {
+        const err = e as { stdout?: string; stderr?: string; message?: string };
+        return {
+          ok: false,
+          output: `${err.stdout || ''}\n${err.stderr || ''}\n${err.message || ''}`.trim(),
+        };
+      }
+    };
+
+    let attempt = await runServe(['serve', '--bg', String(serverPort)]);
+    if (!attempt.ok && /unknown flag|flag provided|usage/i.test(attempt.output)) {
+      attempt = await runServe(['serve', 'https', '/', `http://127.0.0.1:${serverPort}`]);
+    }
+
+    const actionMatch = attempt.output.match(/https:\/\/login\.tailscale\.com\/\S+/i);
+    const actionUrl = actionMatch ? actionMatch[0].replace(/[.,);]+$/, '') : undefined;
+    const payload = await buildRemoteStatusPayload();
+
+    if (payload.tailscaleHttpsUrl || attempt.ok) {
+      res.json({
+        ...payload,
+        tailscaleServeActionUrl: actionUrl,
+      });
+      return;
+    }
+
+    res.status(actionUrl ? 200 : 400).json({
+      ...payload,
+      tailscaleServeActionUrl: actionUrl,
+      error: actionUrl
+        ? 'Tailscale cere activarea „HTTPS Certificates” o singură dată în panoul tău Tailscale. Apasă link-ul de mai jos, dă Enable, apoi apasă din nou Activează HTTPS.'
+        : attempt.output.slice(0, 320) || 'Nu s-a putut porni Tailscale Serve HTTPS.',
     });
   });
 

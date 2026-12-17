@@ -70,6 +70,10 @@ export function SettingsView({
   const [copiedTailscaleCmd, setCopiedTailscaleCmd] = useState(false);
   const [showRemoteLogs, setShowRemoteLogs] = useState(false);
   const [tailscaleBusy, setTailscaleBusy] = useState(false);
+  const [tailscaleServeBusy, setTailscaleServeBusy] = useState(false);
+  const [tailscaleServeErr, setTailscaleServeErr] = useState<string | null>(null);
+  const [tailscaleServeActionUrl, setTailscaleServeActionUrl] = useState<string | null>(null);
+  const [copiedTailscaleHttps, setCopiedTailscaleHttps] = useState(false);
 
   useEffect(() => {
     if (authStatus?.username) {
@@ -278,6 +282,29 @@ export function SettingsView({
     }
   };
 
+  const handleEnableTailscaleHttps = async () => {
+    setTailscaleServeBusy(true);
+    setTailscaleServeErr(null);
+    setTailscaleServeActionUrl(null);
+    try {
+      const res = await apiFetch('/api/remote/tailscale-serve', { method: 'POST' });
+      const json = (await res.json()) as RemoteAccessStatus & { error?: string };
+      if (json && typeof json.tailscaleInstalled === 'boolean') {
+        setRemoteStatus(json);
+      }
+      if (json.tailscaleServeActionUrl) {
+        setTailscaleServeActionUrl(json.tailscaleServeActionUrl);
+      }
+      if (!res.ok || json.error) {
+        setTailscaleServeErr(json.error || 'Nu s-a putut activa HTTPS prin Tailscale');
+      }
+    } catch (err) {
+      setTailscaleServeErr(err instanceof Error ? err.message : 'Eroare la activarea HTTPS Tailscale');
+    } finally {
+      setTailscaleServeBusy(false);
+    }
+  };
+
   const handleGitUpdate = async (forceRebuild = false) => {
     setUpdatingGit(true);
     setGitMsg(null);
@@ -401,8 +428,9 @@ systemctl enable --now cinenas
     remoteStatus?.status === 'starting' ||
     remoteStatus?.status === 'installing';
 
+  const effectivePort = remoteStatus?.serverPort || 8080;
   const tailscaleHttpUrl = remoteStatus?.tailscaleIp
-    ? `http://${remoteStatus.tailscaleIp}:8080`
+    ? `http://${remoteStatus.tailscaleIp}:${effectivePort}`
     : undefined;
 
   return (
@@ -814,23 +842,94 @@ systemctl enable --now cinenas
             </p>
 
             {remoteStatus?.tailscaleConnected && tailscaleHttpUrl ? (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl sm:rounded-lg border border-emerald-500/30 bg-[#0b0f17] px-3.5 py-2.5">
-                <div className="font-mono-tabular text-xs text-emerald-300">
-                  {tailscaleHttpUrl}
-                  {remoteStatus.tailscaleDns ? ` · http://${remoteStatus.tailscaleDns}:8080` : ''}
+              <div className="space-y-2">
+                {remoteStatus.tailscaleHttpsUrl ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl sm:rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300">
+                        <Lock className="h-3.5 w-3.5" />
+                        HTTPS securizat activ (Tailscale)
+                      </div>
+                      <a
+                        href={remoteStatus.tailscaleHttpsUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="font-mono-tabular inline-flex items-center gap-1.5 break-all text-xs font-medium text-white underline decoration-emerald-400/50 hover:text-emerald-200"
+                      >
+                        <span>{remoteStatus.tailscaleHttpsUrl}</span>
+                        <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                      </a>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!remoteStatus.tailscaleHttpsUrl) return;
+                        void navigator.clipboard.writeText(remoteStatus.tailscaleHttpsUrl);
+                        setCopiedTailscaleHttps(true);
+                        window.setTimeout(() => setCopiedTailscaleHttps(false), 2000);
+                      }}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-emerald-400/30 bg-[#0b0f17] px-2.5 py-1 text-xs text-emerald-200 hover:bg-emerald-500/20"
+                    >
+                      {copiedTailscaleHttps ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copiedTailscaleHttps ? 'Copiat' : 'Copiază HTTPS'}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2.5">
+                    <div className="space-y-0.5">
+                      <p className="text-xs font-medium text-slate-200">
+                        Vrei adresă securizată <code className="text-emerald-300">https://</code> fără avertismente?
+                      </p>
+                      <p className="text-[11px] text-slate-400">
+                        Activează Tailscale Serve pentru portul {effectivePort} (necesită „HTTPS Certificates” pornit în panoul Tailscale).
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={tailscaleServeBusy}
+                      onClick={() => void handleEnableTailscaleHttps()}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
+                    >
+                      <Lock className="h-3.5 w-3.5" />
+                      {tailscaleServeBusy ? 'Se activează...' : 'Activează HTTPS'}
+                    </button>
+                  </div>
+                )}
+
+                {tailscaleServeErr && (
+                  <p className="text-xs font-medium text-amber-300">{tailscaleServeErr}</p>
+                )}
+
+                {tailscaleServeActionUrl && (
+                  <a
+                    href={tailscaleServeActionUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-300 underline"
+                  >
+                    Activează HTTPS Certificates în Tailscale (1 click)
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl sm:rounded-lg border border-emerald-500/20 bg-[#0b0f17] px-3.5 py-2">
+                  <div className="font-mono-tabular text-[11px] text-slate-300 break-all">
+                    {tailscaleHttpUrl}
+                    {remoteStatus.tailscaleDns ? ` · http://${remoteStatus.tailscaleDns}:${effectivePort}` : ''}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(tailscaleHttpUrl);
+                      setCopiedTailscaleCmd(true);
+                      window.setTimeout(() => setCopiedTailscaleCmd(false), 2000);
+                    }}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-white/10 px-2.5 py-1 text-xs text-slate-200 hover:bg-white/5"
+                  >
+                    {copiedTailscaleCmd ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedTailscaleCmd ? 'Copiat' : 'Copiază IP'}
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(tailscaleHttpUrl);
-                    setCopiedTailscaleCmd(true);
-                    window.setTimeout(() => setCopiedTailscaleCmd(false), 2000);
-                  }}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/10 px-2.5 py-1 text-xs text-slate-200 hover:bg-white/5"
-                >
-                  {copiedTailscaleCmd ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                  {copiedTailscaleCmd ? 'Copiat' : 'Copiază IP'}
-                </button>
               </div>
             ) : remoteStatus?.tailscaleInstalled ? (
               <div className="space-y-2">
