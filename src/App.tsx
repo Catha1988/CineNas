@@ -215,10 +215,10 @@ export default function App() {
     }
   }, []);
 
-  const fetchLibrary = useCallback(async () => {
+  const fetchLibrary = useCallback(async (forceRefresh = false) => {
     setLibraryLoading(true);
     try {
-      const res = await apiFetch('/api/library');
+      const res = await apiFetch(forceRefresh ? '/api/library?refresh=1' : '/api/library');
       if (res.ok) {
         const json = (await res.json()) as LibraryResponse;
         setLibrary(json);
@@ -338,10 +338,13 @@ export default function App() {
     if (!authStatus?.authenticated || authStatus.blockedExternalUnsecured) return;
     void fetchConfig();
     void fetchLibrary();
-    void fetchTorrents();
-    void fetchConvertStatus();
-    void fetchSubtitleGenStatus();
-    void fetchSeriesSubStatus();
+    const timer = window.setTimeout(() => {
+      void fetchTorrents();
+      void fetchConvertStatus();
+      void fetchSubtitleGenStatus();
+      void fetchSeriesSubStatus();
+    }, 350);
+    return () => window.clearTimeout(timer);
   }, [
     authStatus?.authenticated,
     authStatus?.blockedExternalUnsecured,

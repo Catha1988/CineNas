@@ -106,6 +106,7 @@ function loadMetadataStore(): Record<string, StoredMovieMeta> {
 function saveMetadataStore(store: Record<string, StoredMovieMeta>): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.writeFileSync(METADATA_FILE, JSON.stringify(store, null, 2), 'utf8');
+  invalidateLibraryCache();
 }
 
 function extractYearFromText(text: string): number | undefined {
@@ -968,34 +969,323 @@ function inferGenreFromFolder(folderRel: string): string[] {
   return Array.from(new Set(found));
 }
 
-function scanLibrary(mediaDirs: string[]) {
-  const metaStore = loadMetadataStore();
-  const items: Array<{
-    id: string;
-    title: string;
-    filename: string;
-    relativePath: string;
-    folder: string;
-    rootLabel: string;
-    ext: string;
-    size: number;
-    mtimeMs: number;
-    browserPlayable: boolean;
-    subtitles: ReturnType<typeof collectSubtitlesForVideo>;
-    genres?: string[];
-    year?: number;
-    rating?: number;
-    posterUrl?: string;
-    overview?: string;
-  }> = [];
+interface LibraryScanCacheEntry {
+  key: string;
+  at: number;
+  data: {
+    items: Array<{
+      id: string;
+      title: string;
+      filename: string;
+      relativePath: string;
+      folder: string;
+      rootLabel: string;
+      ext: string;
+      size: number;
+      mtimeMs: number;
+      browserPlayable: boolean;
+      subtitles: ReturnType<typeof collectSubtitlesForVideo>;
+      genres?: string[];
+      year?: number;
+      rating?: number;
+      posterUrl?: string;
+      overview?: string;
+    }>;
+    storage: Array<{
+      path: string;
+      label: string;
+      exists: boolean;
+      totalBytes: number;
+      freeBytes: number;
+    }>;
+  };
+}
 
-  const storage: Array<{
-    path: string;
-    label: string;
-    exists: boolean;
-    totalBytes: number;
-    freeBytes: number;
-  }> = [];
+let libraryScanCache: LibraryScanCacheEntry | null = null;
+const LIBRARY_CACHE_TTL_MS = 20_000;
+
+function invalidateLibraryCache(): void {
+  libraryScanCache = null;
+}
+
+function scanLibrary(mediaDirs: string[], forceRefresh = false) {
+  const cacheKey = mediaDirs.map((d) => path.resolve(d)).join('|');
+  if (
+    !forceRefresh &&
+    libraryScanCache &&
+    libraryScanCache.key === cacheKey &&
+    Date.now() - libraryScanCache.at < LIBRARY_CACHE_TTL_MS
+  ) {
+    return libraryScanCache.data;
+  }
+
+  const metaStore = loadMetadataStore();
+  const dirEntriesCache = new Map<string, fs.Dirent[]>();
+  const dedicatedCache = new Map<string, boolean>();
+  const folderMetaCache = new Map<string, Partial<StoredMovieMeta> | null>();
+  const folderPosterCache = new Map<string, string | null>();
+  const subFilesCache = new Map<
+    string,
+    Array<{
+      fullPath: string;
+      name: string;
+      lower: string;
+      ext: '.srt' | '.vtt' | '.ass' | '.ssa' | '.sub';
+      size: number;
+    }>
+  >();
+  const cachedPosterKeyMap = new Map<string, string | null>();
+
+  const readDirCached = (dirPath: string): fs.Dirent[] => {
+    const cached = dirEntriesCache.get(dirPath);
+    if (cached) return cached;
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      entries = [];
+    }
+    dirEntriesCache.set(dirPath, entries);
+    return entries;
+  };
+
+  const getSubFilesInDir = (targetDir: string) => {
+    const cached = subFilesCache.get(targetDir);
+    if (cached) return cached;
+    const list: Array<{
+      fullPath: string;
+      name: string;
+      lower: string;
+      ext: '.srt' | '.vtt' | '.ass' | '.ssa' | '.sub';
+      size: number;
+    }> = [];
+    const entries = readDirCached(targetDir);
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!SUB_EXTS.has(ext)) continue;
+      const fullPath = path.join(targetDir, entry.name);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (ext === '.sub' && stat.size > 2 * 1024 * 1024) continue;
+        if (stat.size < 16) continue;
+        list.push({
+          fullPath,
+          name: entry.name,
+          lower: entry.name.toLowerCase(),
+          ext: ext as '.srt' | '.vtt' | '.ass' | '.ssa' | '.sub',
+          size: stat.size,
+        });
+      } catch {
+        // skip unreadable file
+      }
+    }
+    subFilesCache.set(targetDir, list);
+    return list;
+  };
+
+  const rankSub = (sub: { filename: string; lang: string; size: number }) => {
+    const lower = sub.filename.toLowerCase();
+    const isAi = /(^|[._-])ai([._-]|$)/.test(lower);
+    const hasExplicitRo = /(^|[._-])(ro|ron|rum|romanian|romana)([._-]|$)/.test(lower);
+    if (sub.lang === 'ro' && !isAi && hasExplicitRo) return 0;
+    if (sub.lang === 'ro' && !isAi) return 1;
+    if (sub.lang === 'ro') return 2;
+    if (sub.lang === 'en' && !isAi) return 3;
+    if (sub.lang === 'en') return 4;
+    return 5;
+  };
+
+  const collectSubsFast = (videoPath: string) => {
+    const dir = path.dirname(videoPath);
+    const videoBase = path.basename(videoPath, path.extname(videoPath)).toLowerCase();
+    const matched: Array<{
+      fullPath: string;
+      name: string;
+      ext: '.srt' | '.vtt' | '.ass' | '.ssa' | '.sub';
+      size: number;
+    }> = [];
+    for (const s of getSubFilesInDir(dir)) {
+      if (s.lower.startsWith(videoBase)) matched.push(s);
+    }
+    const entries = readDirCached(dir);
+    for (const subName of ['Subs', 'Subtitles']) {
+      if (entries.some((e) => e.isDirectory() && e.name === subName)) {
+        for (const s of getSubFilesInDir(path.join(dir, subName))) {
+          matched.push(s);
+        }
+      }
+    }
+    return matched
+      .map((sub) => {
+        const tag = detectLanguageTag(sub.name);
+        return {
+          id: encodeId(sub.fullPath),
+          filename: sub.name,
+          label: `${tag.label} (${sub.name})`,
+          lang: tag.lang,
+          format: sub.ext.slice(1) as 'srt' | 'vtt' | 'ass' | 'ssa' | 'sub',
+          size: sub.size,
+        };
+      })
+      .sort((a, b) => rankSub(a) - rankSub(b) || b.size - a.size || a.filename.localeCompare(b.filename));
+  };
+
+  const isDedicatedFast = (dirPath: string): boolean => {
+    const cached = dedicatedCache.get(dirPath);
+    if (cached !== undefined) return cached;
+    const resolved = path.resolve(dirPath);
+    if (mediaDirs.some((m) => path.resolve(m) === resolved)) {
+      dedicatedCache.set(dirPath, false);
+      return false;
+    }
+    const dirBase = path.basename(resolved);
+    if (KNOWN_RO_GENRES.has(translateGenre(dirBase))) {
+      dedicatedCache.set(dirPath, false);
+      return false;
+    }
+    const distinctKeys = new Set<string>();
+    for (const entry of readDirCached(resolved)) {
+      if (!entry.isFile() || entry.name.startsWith('.')) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!VIDEO_EXTS.has(ext)) continue;
+      const cleaned = cleanMovieTitle(entry.name);
+      const sInfo = extractServerSeriesInfo(cleaned, dirBase);
+      const key = sInfo.isSeries
+        ? `series:${sInfo.seriesKey}`
+        : normalizeTitleKey(cleaned) || entry.name.toLowerCase();
+      distinctKeys.add(key);
+      if (distinctKeys.size > 1) {
+        dedicatedCache.set(dirPath, false);
+        return false;
+      }
+    }
+    dedicatedCache.set(dirPath, true);
+    return true;
+  };
+
+  const findFolderPosterFast = (dir: string): string | null => {
+    if (folderPosterCache.has(dir)) return folderPosterCache.get(dir) || null;
+    const entries = readDirCached(dir);
+    const fileSet = new Set<string>();
+    for (const e of entries) {
+      if (e.isFile()) fileSet.add(e.name.toLowerCase());
+    }
+    for (const base of ['poster', 'cover', 'folder']) {
+      for (const ext of POSTER_EXTS) {
+        const name = `${base}${ext}`;
+        if (fileSet.has(name.toLowerCase())) {
+          const match = entries.find((e) => e.isFile() && e.name.toLowerCase() === name.toLowerCase());
+          if (match) {
+            const full = path.join(dir, match.name);
+            try {
+              if (fs.statSync(full).size > 512) {
+                folderPosterCache.set(dir, full);
+                return full;
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    }
+    const dirName = path.basename(dir);
+    if (/^(?:season|sezon(?:ul)?|s)\s*0*\d{1,2}$/i.test(dirName)) {
+      const parentDir = path.dirname(dir);
+      if (
+        !mediaDirs.some((m) => path.resolve(m) === path.resolve(parentDir)) &&
+        !KNOWN_RO_GENRES.has(translateGenre(path.basename(parentDir)))
+      ) {
+        const parentPoster = findFolderPosterFast(parentDir);
+        folderPosterCache.set(dir, parentPoster);
+        return parentPoster;
+      }
+    }
+    folderPosterCache.set(dir, null);
+    return null;
+  };
+
+  const findPosterFast = (
+    videoPath: string,
+    allowFolderFallback: boolean,
+    cacheKeys: string[],
+  ): string | null => {
+    const dir = path.dirname(videoPath);
+    const videoBase = path.basename(videoPath, path.extname(videoPath)).toLowerCase();
+    const entries = readDirCached(dir);
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!POSTER_EXTS.includes(ext)) continue;
+      const base = path.basename(entry.name, ext).toLowerCase();
+      if (base === videoBase) {
+        const full = path.join(dir, entry.name);
+        try {
+          if (fs.statSync(full).size > 512) return full;
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (allowFolderFallback) {
+      const fp = findFolderPosterFast(dir);
+      if (fp) return fp;
+    }
+    for (const ck of cacheKeys) {
+      if (cachedPosterKeyMap.has(ck)) {
+        const hit = cachedPosterKeyMap.get(ck);
+        if (hit) return hit;
+        continue;
+      }
+      const p = getCachedPosterPathForKey(ck);
+      cachedPosterKeyMap.set(ck, p);
+      if (p) return p;
+    }
+    return null;
+  };
+
+  const readFolderMetaFast = (dir: string): Partial<StoredMovieMeta> | null => {
+    if (folderMetaCache.has(dir)) return folderMetaCache.get(dir) || null;
+    const entries = readDirCached(dir);
+    if (!entries.some((e) => e.isFile() && e.name === 'cinenas-meta.json')) {
+      folderMetaCache.set(dir, null);
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(
+        fs.readFileSync(path.join(dir, 'cinenas-meta.json'), 'utf8'),
+      ) as Partial<StoredMovieMeta>;
+      folderMetaCache.set(dir, parsed);
+      return parsed;
+    } catch {
+      folderMetaCache.set(dir, null);
+      return null;
+    }
+  };
+
+  const readMetaFast = (
+    videoPath: string,
+    allowFolderFallback: boolean,
+  ): Partial<StoredMovieMeta> | null => {
+    const dir = path.dirname(videoPath);
+    const sidecarName = `${path.basename(videoPath, path.extname(videoPath))}.cinenas.json`;
+    const entries = readDirCached(dir);
+    if (entries.some((e) => e.isFile() && e.name === sidecarName)) {
+      try {
+        return JSON.parse(
+          fs.readFileSync(path.join(dir, sidecarName), 'utf8'),
+        ) as Partial<StoredMovieMeta>;
+      } catch {
+        // fallback below
+      }
+    }
+    if (!allowFolderFallback) return null;
+    return readFolderMetaFast(dir);
+  };
+
+  const items: LibraryScanCacheEntry['data']['items'] = [];
+  const storage: LibraryScanCacheEntry['data']['storage'] = [];
 
   for (const rootDir of mediaDirs) {
     const resolvedRoot = path.resolve(rootDir);
@@ -1017,12 +1307,7 @@ function scanLibrary(mediaDirs: string[]) {
 
     const walk = (currentDir: string, depth: number) => {
       if (depth > 5) return;
-      let entries: fs.Dirent[] = [];
-      try {
-        entries = fs.readdirSync(currentDir, { withFileTypes: true });
-      } catch {
-        return;
-      }
+      const entries = readDirCached(currentDir);
       for (const entry of entries) {
         if (entry.name.startsWith('.')) continue;
         const full = path.join(currentDir, entry.name);
@@ -1043,24 +1328,18 @@ function scanLibrary(mediaDirs: string[]) {
             const sInfo = extractServerSeriesInfo(cleanedTitle, folderLabel);
 
             const id = encodeId(full);
-            const allowFolderFallback = isDedicatedMovieFolder(path.dirname(full), mediaDirs);
+            const allowFolderFallback = isDedicatedFast(path.dirname(full));
             const cacheKeys = sInfo.isSeries
               ? [`series-${sInfo.seriesKey}`, `item-${titleKey}`]
               : [`item-${titleKey}`];
-            const localPoster = findLocalPosterForVideo(
-              full,
-              allowFolderFallback,
-              mediaDirs,
-              cacheKeys,
-            );
-            const localMeta = readLocalVideoMeta(full, allowFolderFallback);
+            const localPoster = findPosterFast(full, allowFolderFallback, cacheKeys);
+            const localMeta = readMetaFast(full, allowFolderFallback);
             const stored =
               (sInfo.isSeries ? metaStore[`series:${sInfo.seriesKey}`] : null) ||
               metaStore[id] ||
               metaStore[titleKey] ||
               null;
 
-            // Ignore mismatched stored metadata from older noisy lookups
             const matchTarget = sInfo.isSeries ? sInfo.seriesTitle : cleanedTitle;
             const storedMatches =
               !stored?.title || isReasonableTitleMatch(matchTarget, stored.title);
@@ -1092,7 +1371,7 @@ function scanLibrary(mediaDirs: string[]) {
               size: st.size,
               mtimeMs: st.mtimeMs,
               browserPlayable: BROWSER_PLAYABLE_EXTS.has(ext),
-              subtitles: collectSubtitlesForVideo(full),
+              subtitles: collectSubsFast(full),
               genres: mergedGenres.length > 0 ? mergedGenres : undefined,
               year: validLocalMeta?.year || validStored?.year || extractYearFromText(entry.name),
               rating: validLocalMeta?.rating || validStored?.rating,
@@ -1112,7 +1391,9 @@ function scanLibrary(mediaDirs: string[]) {
   }
 
   items.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return { items, storage };
+  const data = { items, storage };
+  libraryScanCache = { key: cacheKey, at: Date.now(), data };
+  return data;
 }
 
 export function decodeSubtitleBuffer(buf: Buffer): string {
@@ -2826,11 +3107,36 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '25mb' }));
 
-  app.use((_req: Request, res: Response, next: NextFunction) => {
+  app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+
+    const acceptEnc = String(req.headers['accept-encoding'] || '');
+    const isMediaPath =
+      req.path.startsWith('/api/stream') ||
+      req.path.startsWith('/api/poster') ||
+      req.path.startsWith('/api/subtitle');
+    if (req.method === 'GET' && !isMediaPath && acceptEnc.includes('gzip')) {
+      const origJson = res.json.bind(res);
+      res.json = (body: unknown) => {
+        try {
+          const jsonStr = JSON.stringify(body);
+          if (jsonStr && jsonStr.length > 1024 && !res.headersSent) {
+            const compressed = zlib.gzipSync(jsonStr, { level: 4 });
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.setHeader('Content-Encoding', 'gzip');
+            res.setHeader('Vary', 'Accept-Encoding');
+            return res.send(compressed);
+          }
+        } catch {
+          // fallback to uncompressed JSON
+        }
+        return origJson(body);
+      };
+    }
+
     next();
   });
 
@@ -3441,12 +3747,14 @@ async function startServer() {
           : current.filelistPasskey || '',
     };
     saveConfig(next);
+    invalidateLibraryCache();
     res.json(sanitizePublicConfig(next));
   });
 
-  app.get('/api/library', (_req: Request, res: Response) => {
+  app.get('/api/library', (req: Request, res: Response) => {
     const cfg = loadConfig();
-    const { items, storage } = scanLibrary(cfg.mediaDirs);
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const { items, storage } = scanLibrary(cfg.mediaDirs, forceRefresh);
     const hasExistingDir = storage.some((s) => s.exists);
     res.json({
       items,
@@ -3796,6 +4104,7 @@ async function startServer() {
       fs.writeFileSync(targetPath, normalizeRomanianCedillas(decoded), 'utf8');
     }
     enqueueSubtitleMux(videoPath, targetPath, cleanLang);
+    invalidateLibraryCache();
 
     res.json({
       ok: true,
@@ -4478,6 +4787,7 @@ async function startServer() {
       vPath && isInsideAllowedDirs(vPath, cfg.mediaDirs) && fs.existsSync(vPath)
         ? collectSubtitlesForVideo(vPath)
         : [];
+    invalidateLibraryCache();
     res.json({ ok: true, subtitles: updatedSubtitles });
   });
 
@@ -6873,7 +7183,7 @@ async function startServer() {
       // ignore metadata store cleanup errors
     }
 
-    const refreshed = scanLibrary(cfg.mediaDirs);
+    const refreshed = scanLibrary(cfg.mediaDirs, true);
     res.json({
       ok: true,
       deletedFilename: result.filename,
@@ -6932,7 +7242,7 @@ async function startServer() {
       // ignore metadata store cleanup errors
     }
 
-    const refreshed = scanLibrary(cfg.mediaDirs);
+    const refreshed = scanLibrary(cfg.mediaDirs, true);
     if (deletedIds.length === 0 && errors.length > 0) {
       res.status(400).json({
         error: errors[0] || 'Nu s-au putut șterge fișierele selectate.',
@@ -6962,8 +7272,23 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        etag: true,
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (base === 'index.html' || base === 'sw.js' || base.endsWith('.webmanifest')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+          }
+        },
+      }),
+    );
     app.get('/{*path}', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
