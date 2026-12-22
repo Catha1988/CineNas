@@ -24,6 +24,8 @@ interface TorrentSearchViewProps {
   initialSearchSeq?: number;
   defaultDownloadDir: string;
   mediaDirs: string[];
+  filelistConfigured?: boolean;
+  onOpenSettings?: () => void;
   onAddedTorrent: () => void;
   onGoToTorrents: () => void;
 }
@@ -45,9 +47,11 @@ const QUICK_PICKS: Array<{
   label: string;
   query: string;
   category: SearchCategory;
+  roOnly?: boolean;
 }> = [
-  { label: 'Filme populare', query: '', category: 'movies' },
+  { label: 'Desene dublate RO', query: 'dublat', category: 'animation', roOnly: true },
   { label: 'Desene animate populare', query: '', category: 'animation' },
+  { label: 'Filme populare', query: '', category: 'movies' },
   { label: 'Frozen', query: 'Frozen', category: 'animation' },
   { label: 'Tom and Jerry', query: 'Tom and Jerry', category: 'animation' },
   { label: 'Dune Part Two', query: 'Dune Part Two', category: 'movies' },
@@ -58,11 +62,14 @@ export function TorrentSearchView({
   initialSearchSeq = 0,
   defaultDownloadDir,
   mediaDirs,
+  filelistConfigured = false,
+  onOpenSettings,
   onAddedTorrent,
   onGoToTorrents,
 }: TorrentSearchViewProps) {
   const [query, setQuery] = useState(initialQuery);
   const [category, setCategory] = useState<SearchCategory>('all');
+  const [roAudioOnly, setRoAudioOnly] = useState(false);
   const [targetDir, setTargetDir] = useState(defaultDownloadDir);
   const [showFolderEditor, setShowFolderEditor] = useState(false);
   const [organizeByGenre, setOrganizeByGenre] = useState(true);
@@ -73,6 +80,7 @@ export function TorrentSearchView({
   const [hasSearched, setHasSearched] = useState(false);
   const [results, setResults] = useState<TorrentSearchItem[]>([]);
   const [sourcesChecked, setSourcesChecked] = useState<string[]>([]);
+  const [filelistWarning, setFilelistWarning] = useState<string | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
 
   const [addingId, setAddingId] = useState<string | null>(null);
@@ -84,30 +92,39 @@ export function TorrentSearchView({
     setTargetDir(defaultDownloadDir);
   }, [defaultDownloadDir]);
 
-  const executeSearch = useCallback(async (searchText: string, cat: SearchCategory) => {
-    const trimmed = searchText.trim();
-    if (!trimmed && cat !== 'movies' && cat !== 'animation') return;
-    setSearching(true);
-    setHasSearched(true);
-    setSearchError(null);
-    setActionError(null);
-    setQualityFilter('ALL');
-    setSourceFilter('ALL');
-    try {
-      const res = await apiFetch(
-        `/api/torrents/search?q=${encodeURIComponent(trimmed)}&category=${encodeURIComponent(cat)}`,
-      );
-      const json = (await res.json()) as TorrentSearchResponse;
-      if (!res.ok) throw new Error(json.error || 'Eroare la căutarea pe torrent');
-      setResults(json.results || []);
-      setSourcesChecked(json.sourcesChecked || []);
-    } catch (err) {
-      setSearchError(err instanceof Error ? err.message : 'Nu s-a putut efectua căutarea');
-      setResults([]);
-    } finally {
-      setSearching(false);
-    }
-  }, []);
+  const executeSearch = useCallback(
+    async (searchText: string, cat: SearchCategory, onlyRoAudio?: boolean) => {
+      const trimmed = searchText.trim();
+      const useRoOnly = onlyRoAudio ?? roAudioOnly;
+      if (!trimmed && cat !== 'movies' && cat !== 'animation' && !(filelistConfigured && useRoOnly)) {
+        return;
+      }
+      setSearching(true);
+      setHasSearched(true);
+      setSearchError(null);
+      setActionError(null);
+      setFilelistWarning(null);
+      setQualityFilter('ALL');
+      setSourceFilter('ALL');
+      try {
+        const roParam = useRoOnly ? '&roAudioOnly=1' : '';
+        const res = await apiFetch(
+          `/api/torrents/search?q=${encodeURIComponent(trimmed)}&category=${encodeURIComponent(cat)}${roParam}`,
+        );
+        const json = (await res.json()) as TorrentSearchResponse;
+        if (!res.ok) throw new Error(json.error || 'Eroare la căutarea pe torrent');
+        setResults(json.results || []);
+        setSourcesChecked(json.sourcesChecked || []);
+        setFilelistWarning(json.filelistWarning || null);
+      } catch (err) {
+        setSearchError(err instanceof Error ? err.message : 'Nu s-a putut efectua căutarea');
+        setResults([]);
+      } finally {
+        setSearching(false);
+      }
+    },
+    [roAudioOnly, filelistConfigured],
+  );
 
   useEffect(() => {
     if (initialSearchSeq > 0 && initialQuery.trim()) {
@@ -128,10 +145,18 @@ export function TorrentSearchView({
     }
   };
 
-  const handleQuickPick = (pickQuery: string, pickCat: SearchCategory) => {
+  const handleQuickPick = (pickQuery: string, pickCat: SearchCategory, roOnly = false) => {
     setQuery(pickQuery);
     setCategory(pickCat);
-    void executeSearch(pickQuery, pickCat);
+    setRoAudioOnly(roOnly);
+    void executeSearch(pickQuery, pickCat, roOnly);
+  };
+
+  const handleToggleRoAudio = (checked: boolean) => {
+    setRoAudioOnly(checked);
+    if (hasSearched && (query.trim() || category === 'movies' || category === 'animation' || (filelistConfigured && checked))) {
+      void executeSearch(query, category, checked);
+    }
   };
 
   const handleSaveToNas = async (item: TorrentSearchItem) => {
@@ -142,7 +167,8 @@ export function TorrentSearchView({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          magnet: item.magnet,
+          magnet: item.magnet || undefined,
+          filelistId: item.filelistId || undefined,
           downloadDir: targetDir.trim() || defaultDownloadDir,
           organizeByGenre,
           genres: item.genres || [],
@@ -163,7 +189,9 @@ export function TorrentSearchView({
     } catch (err) {
       setActionError(
         err instanceof Error
-          ? `${err.message} (pe NAS326 rulează automat prin Transmission; în previzualizare poți folosi „Magnet”).`
+          ? item.filelistId
+            ? err.message
+            : `${err.message} (pe NAS326 rulează automat prin Transmission; în previzualizare poți folosi „Magnet”).`
           : 'Eroare Transmission',
       );
     } finally {
@@ -284,7 +312,13 @@ export function TorrentSearchView({
 
           <button
             type="submit"
-            disabled={searching || (!query.trim() && category !== 'movies' && category !== 'animation')}
+            disabled={
+              searching ||
+              (!query.trim() &&
+                category !== 'movies' &&
+                category !== 'animation' &&
+                !(filelistConfigured && roAudioOnly))
+            }
             className="inline-flex min-h-[46px] sm:min-h-[42px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-amber-500 px-5 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap sm:w-auto"
           >
             <Search className="h-4 w-4" />
@@ -344,19 +378,54 @@ export function TorrentSearchView({
             </div>
           )}
 
-          <label className="flex min-h-[44px] sm:min-h-[36px] cursor-pointer items-center gap-2.5 text-xs text-slate-300 select-none">
-            <input
-              type="checkbox"
-              checked={organizeByGenre}
-              onChange={(e) => setOrganizeByGenre(e.target.checked)}
-              className="h-4 w-4 rounded border-white/20 bg-[#0b0f17] accent-amber-500 shrink-0"
-            />
-            <span>
-              Așază automat pe gen (ex. <code className="font-mono-tabular text-amber-400">Cinema/Animație</code>) cu copertă lângă film
-            </span>
-          </label>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="flex min-h-[44px] sm:min-h-[36px] cursor-pointer items-center gap-2.5 text-xs text-slate-300 select-none">
+              <input
+                type="checkbox"
+                checked={organizeByGenre}
+                onChange={(e) => setOrganizeByGenre(e.target.checked)}
+                className="h-4 w-4 rounded border-white/20 bg-[#0b0f17] accent-amber-500 shrink-0"
+              />
+              <span>
+                Așază automat pe gen (ex. <code className="font-mono-tabular text-amber-400">Cinema/Animație</code>) cu copertă lângă film
+              </span>
+            </label>
+
+            <label className="flex min-h-[40px] sm:min-h-[34px] cursor-pointer items-center gap-2 rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-1.5 text-xs text-slate-200 select-none">
+              <input
+                type="checkbox"
+                checked={roAudioOnly}
+                onChange={(e) => handleToggleRoAudio(e.target.checked)}
+                className="h-4 w-4 rounded border-white/20 bg-[#121824] accent-emerald-500 shrink-0"
+              />
+              <span>Doar dublat / audio RO</span>
+            </label>
+          </div>
         </div>
       </form>
+
+      {!filelistConfigured && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#121824] px-4 py-2.5 text-xs text-slate-300">
+          <span>
+            Pentru <strong className="text-slate-100">desene animate dublate în română</strong> de pe <strong className="text-amber-300">FileList.io</strong>, adaugă Username și Passkey (nu parola) în Setări.
+          </span>
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-300 hover:bg-amber-500/20 whitespace-nowrap"
+            >
+              Configurează FileList
+            </button>
+          )}
+        </div>
+      )}
+
+      {filelistWarning && (
+        <div className="rounded-xl border border-amber-500/25 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+          {filelistWarning}
+        </div>
+      )}
 
       {actionError && (
         <div className="rounded-xl border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
@@ -483,7 +552,7 @@ export function TorrentSearchView({
               Începe rapid cu o categorie sau scrie un titlu mai sus:
             </p>
             <p className="mt-1 text-xs text-slate-400">
-              Căutăm simultan pe YTS, Knaben (1337x, TorrentGalaxy, RARBG), Torrents-CSV și The Pirate Bay.
+              Căutăm simultan pe FileList.io (dacă e configurat), YTS, Knaben (1337x, TorrentGalaxy, RARBG), Torrents-CSV și The Pirate Bay.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -491,7 +560,7 @@ export function TorrentSearchView({
               <button
                 key={pick.label}
                 type="button"
-                onClick={() => handleQuickPick(pick.query, pick.category)}
+                onClick={() => handleQuickPick(pick.query, pick.category, Boolean(pick.roOnly))}
                 className="min-h-[44px] sm:min-h-[38px] rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-amber-300 transition-colors hover:border-amber-500/40 hover:bg-amber-500/10"
               >
                 {pick.label}
@@ -533,7 +602,19 @@ export function TorrentSearchView({
                       {item.title}
                     </div>
                     <div className="font-mono-tabular flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-400">
-                      <span className="text-slate-200">{item.source}</span>
+                      <span className={item.source === 'FileList' ? 'text-amber-300 font-semibold' : 'text-slate-200'}>
+                        {item.source}
+                      </span>
+                      {item.audioRo && (
+                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                          Audio RO
+                        </span>
+                      )}
+                      {item.freeleech && (
+                        <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
+                          FreeLeech
+                        </span>
+                      )}
                       {item.quality && <span>· {item.quality}</span>}
                       {item.genres && item.genres.length > 0 && (
                         <span>· {item.genres.slice(0, 2).join(', ')}</span>
@@ -548,19 +629,25 @@ export function TorrentSearchView({
                 </div>
 
                 <div className="flex w-full sm:w-auto shrink-0 items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyMagnet(item)}
-                    title="Copiază link Magnet"
-                    className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-white/5 whitespace-nowrap"
-                  >
-                    {isCopied ? (
-                      <Check className="h-3.5 w-3.5 text-emerald-400" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" />
-                    )}
-                    {isCopied ? 'Copiat' : 'Magnet'}
-                  </button>
+                  {item.magnet ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyMagnet(item)}
+                      title="Copiază link Magnet"
+                      className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-white/5 whitespace-nowrap"
+                    >
+                      {isCopied ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-400" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      {isCopied ? 'Copiat' : 'Magnet'}
+                    </button>
+                  ) : (
+                    <span className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-[11px] text-slate-400 whitespace-nowrap">
+                      Tracker privat
+                    </span>
+                  )}
 
                   {isAdded ? (
                     <button

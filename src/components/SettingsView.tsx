@@ -44,6 +44,9 @@ export function SettingsView({
   const [transmissionPassword, setTransmissionPassword] = useState(config.transmissionPassword);
   const [defaultDownloadDir, setDefaultDownloadDir] = useState(config.defaultDownloadDir);
   const [openSubtitlesApiKey, setOpenSubtitlesApiKey] = useState(config.openSubtitlesApiKey);
+  const [filelistUsername, setFilelistUsername] = useState(config.filelistUsername || '');
+  const [filelistPasskey, setFilelistPasskey] = useState('');
+  const [clearFilelistPasskey, setClearFilelistPasskey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [copiedBlock, setCopiedBlock] = useState(false);
@@ -80,6 +83,12 @@ export function SettingsView({
       setAuthUsernameInput(authStatus.username);
     }
   }, [authStatus?.username]);
+
+  useEffect(() => {
+    if (typeof config.filelistUsername === 'string') {
+      setFilelistUsername(config.filelistUsername);
+    }
+  }, [config.filelistUsername]);
 
   const fetchRemoteStatus = useCallback(async () => {
     try {
@@ -410,7 +419,12 @@ systemctl enable --now cinenas
         transmissionPassword,
         defaultDownloadDir: defaultDownloadDir.trim(),
         openSubtitlesApiKey: openSubtitlesApiKey.trim(),
+        filelistUsername: filelistUsername.trim(),
+        filelistPasskey: filelistPasskey.trim() || undefined,
+        clearFilelistPasskey: clearFilelistPasskey || undefined,
       });
+      setFilelistPasskey('');
+      setClearFilelistPasskey(false);
       setSavedMsg('Configurația a fost salvată.');
     } finally {
       setSaving(false);
@@ -520,6 +534,71 @@ systemctl enable --now cinenas
               placeholder="Opțional — pe NAS funcționează și Subliminal fără cheie"
               className="min-h-[44px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3.5 py-2.5 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
             />
+          </div>
+
+          <div className="space-y-3 rounded-xl border border-white/10 bg-[#0b0f17]/70 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-200">
+                FileList.io (desene animate & filme cu audio RO)
+              </span>
+              {config.hasFilelistPasskey && !clearFilelistPasskey && (
+                <span className="text-[11px] font-medium text-emerald-400">
+                  Passkey salvat
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] leading-relaxed text-slate-400">
+              Introdu <strong className="text-slate-200">Username</strong> și <strong className="text-slate-200">Passkey</strong> (din Profil → API pe filelist.io, <span className="underline">nu parola contului</span>). Passkey-ul rămâne salvat doar pe NAS și nu este afișat înapoi în browser.
+            </p>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                  Username FileList
+                </label>
+                <input
+                  type="text"
+                  autoComplete="off"
+                  value={filelistUsername}
+                  onChange={(e) => setFilelistUsername(e.target.value)}
+                  placeholder="ex. utilizatorul_tau"
+                  className="min-h-[42px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                  Passkey FileList
+                </label>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={filelistPasskey}
+                  onChange={(e) => {
+                    setFilelistPasskey(e.target.value);
+                    if (e.target.value) setClearFilelistPasskey(false);
+                  }}
+                  placeholder={
+                    config.hasFilelistPasskey && !clearFilelistPasskey
+                      ? '•••••••• (lăsat gol = păstrat)'
+                      : 'Passkey din profilul FileList'
+                  }
+                  className="min-h-[42px] w-full rounded-xl sm:rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                />
+              </div>
+            </div>
+            {config.hasFilelistPasskey && (
+              <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-slate-400 select-none">
+                <input
+                  type="checkbox"
+                  checked={clearFilelistPasskey}
+                  onChange={(e) => {
+                    setClearFilelistPasskey(e.target.checked);
+                    if (e.target.checked) setFilelistPasskey('');
+                  }}
+                  className="h-3.5 w-3.5 rounded border-white/20 bg-[#0b0f17] accent-red-500"
+                />
+                <span>Șterge passkey-ul FileList la salvare</span>
+              </label>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2">

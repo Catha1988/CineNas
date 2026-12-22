@@ -83,12 +83,18 @@ export interface TorrentSearchItem {
   magnet: string;
   coverImage?: string;
   imdb?: string;
+  filelistId?: number;
+  audioRo?: boolean;
+  smallDescription?: string;
+  freeleech?: boolean;
 }
 
 export interface TorrentSearchResponse {
   query: string;
   results: TorrentSearchItem[];
   sourcesChecked: string[];
+  filelistConfigured?: boolean;
+  filelistWarning?: string;
   error?: string;
 }
 
@@ -100,6 +106,10 @@ export interface AppConfig {
   defaultDownloadDir: string;
   openSubtitlesApiKey: string;
   preferredSubLangs: string[];
+  filelistUsername?: string;
+  hasFilelistPasskey?: boolean;
+  filelistPasskey?: string;
+  clearFilelistPasskey?: boolean;
 }
 
 export interface SubtitleSearchResult {

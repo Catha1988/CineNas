@@ -629,12 +629,19 @@ interface ServerConfig {
   defaultDownloadDir: string;
   openSubtitlesApiKey: string;
   preferredSubLangs: string[];
+  filelistUsername?: string;
+  filelistPasskey?: string;
   remoteAutoStart?: boolean;
   remoteMode?: 'quick' | 'token';
   remoteTunnelToken?: string;
 }
 
-function sanitizePublicConfig(cfg: ServerConfig): Omit<ServerConfig, 'remoteTunnelToken' | 'remoteAutoStart' | 'remoteMode'> {
+function sanitizePublicConfig(
+  cfg: ServerConfig,
+): Omit<ServerConfig, 'remoteTunnelToken' | 'remoteAutoStart' | 'remoteMode' | 'filelistPasskey'> & {
+  filelistUsername: string;
+  hasFilelistPasskey: boolean;
+} {
   return {
     mediaDirs: cfg.mediaDirs,
     transmissionRpcUrl: cfg.transmissionRpcUrl,
@@ -643,6 +650,8 @@ function sanitizePublicConfig(cfg: ServerConfig): Omit<ServerConfig, 'remoteTunn
     defaultDownloadDir: cfg.defaultDownloadDir,
     openSubtitlesApiKey: cfg.openSubtitlesApiKey,
     preferredSubLangs: cfg.preferredSubLangs,
+    filelistUsername: cfg.filelistUsername || '',
+    hasFilelistPasskey: Boolean(cfg.filelistPasskey),
   };
 }
 
@@ -687,6 +696,8 @@ function getDefaultConfig(): ServerConfig {
     defaultDownloadDir: process.env.DEFAULT_DOWNLOAD_DIR || cinemaDir,
     openSubtitlesApiKey: process.env.OPENSUBTITLES_API_KEY || '',
     preferredSubLangs: ['ro', 'en'],
+    filelistUsername: process.env.FILELIST_USERNAME || '',
+    filelistPasskey: process.env.FILELIST_PASSKEY || '',
   };
 }
 
@@ -3419,6 +3430,15 @@ async function startServer() {
         : current.defaultDownloadDir,
       openSubtitlesApiKey: typeof body.openSubtitlesApiKey === 'string' ? body.openSubtitlesApiKey.trim() : current.openSubtitlesApiKey,
       preferredSubLangs: Array.isArray(body.preferredSubLangs) ? body.preferredSubLangs : current.preferredSubLangs,
+      filelistUsername:
+        typeof body.filelistUsername === 'string'
+          ? body.filelistUsername.trim().slice(0, 120)
+          : current.filelistUsername || '',
+      filelistPasskey: body.clearFilelistPasskey
+        ? ''
+        : typeof body.filelistPasskey === 'string' && body.filelistPasskey.trim()
+          ? body.filelistPasskey.trim().slice(0, 128)
+          : current.filelistPasskey || '',
     };
     saveConfig(next);
     res.json(sanitizePublicConfig(next));
@@ -4811,7 +4831,13 @@ async function startServer() {
   app.get('/api/torrents/search', async (req: Request, res: Response) => {
     const q = String(req.query.q || '').trim();
     const category = String(req.query.category || 'all');
-    if (!q && category !== 'movies' && category !== 'animation') {
+    const roAudioOnly = req.query.roAudioOnly === '1' || req.query.roAudioOnly === 'true';
+    const cfg = loadConfig();
+    const filelistUser = (cfg.filelistUsername || '').trim();
+    const filelistKey = (cfg.filelistPasskey || '').trim();
+    const filelistConfigured = Boolean(filelistUser && filelistKey);
+
+    if (!q && category !== 'movies' && category !== 'animation' && !(filelistConfigured && roAudioOnly)) {
       res.status(400).json({ error: 'Introdu numele filmului sau alege Film / Desen animat pentru recomandări' });
       return;
     }
@@ -4832,10 +4858,145 @@ async function startServer() {
       magnet: string;
       coverImage?: string;
       imdb?: string;
+      filelistId?: number;
+      audioRo?: boolean;
+      smallDescription?: string;
+      freeleech?: boolean;
     };
+
+    const RO_AUDIO_RE =
+      /\b(dublat|audio[.\s_-]*ro|rom[aâ]n[aă]|romanian|ro[.\s_-]*dub|dub[.\s_-]*ro|ro[.\s_-]*audio|hd-ro|dvd-ro|blu-ray-ro)\b/i;
 
     const byHash = new Map<string, SearchRow>();
     const sourcesChecked = new Set<string>();
+    let filelistWarning: string | undefined;
+
+    const fetchFilelist = async (): Promise<SearchRow[]> => {
+      if (!filelistConfigured) return [];
+      const flCategory =
+        category === 'animation'
+          ? '15,24'
+          : category === 'movies'
+            ? '1,2,3,4,6,19,20,25,26'
+            : category === 'series'
+              ? '21,23,27'
+              : '1,2,3,4,6,15,19,20,21,23,24,25,26,27';
+
+      const params = new URLSearchParams({
+        username: filelistUser,
+        passkey: filelistKey,
+        category: flCategory,
+        output: 'json',
+      });
+
+      if (q) {
+        params.set('action', 'search-torrents');
+        params.set('type', 'name');
+        params.set('query', q);
+      } else {
+        params.set('action', 'latest-torrents');
+        params.set('limit', '60');
+      }
+
+      try {
+        const r = await fetch(`https://filelist.io/api.php?${params.toString()}`, {
+          headers: { 'User-Agent': 'CineNAS/1.0' },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (r.status === 401 || r.status === 403) {
+          filelistWarning = 'FileList.io a refuzat autentificarea (verifică Username și Passkey în Setări).';
+          return [];
+        }
+        if (r.status === 429) {
+          filelistWarning = 'FileList.io a atins limita temporară de cereri API (150/oră).';
+          return [];
+        }
+        if (!r.ok) {
+          filelistWarning = `FileList.io nu a răspuns (HTTP ${r.status}).`;
+          return [];
+        }
+
+        const payload = (await r.json()) as
+          | Array<{
+              id?: number;
+              name?: string;
+              size?: number;
+              category?: string;
+              seeders?: number;
+              leechers?: number;
+              small_description?: string;
+              imdb?: string | null;
+              freeleech?: number | boolean;
+            }>
+          | { error?: string };
+
+        if (!Array.isArray(payload)) {
+          if (payload && typeof payload.error === 'string' && payload.error.trim()) {
+            filelistWarning = `FileList.io: ${payload.error.trim().slice(0, 120)}`;
+          }
+          return [];
+        }
+
+        sourcesChecked.add('FileList');
+        const out: SearchRow[] = [];
+        for (const row of payload) {
+          const flId = Number(row.id);
+          if (!Number.isInteger(flId) || flId <= 0 || !row.name) continue;
+          const desc = String(row.small_description || '').trim();
+          const catName = String(row.category || '').trim();
+          const isDesene = /desene|anime/i.test(catName);
+          const audioRo =
+            RO_AUDIO_RE.test(row.name) ||
+            RO_AUDIO_RE.test(desc) ||
+            RO_AUDIO_RE.test(catName);
+          const qualityMatch = row.name.match(/\b(2160p|4K|1080p|720p|480p)\b/i);
+          const yearMatch = row.name.match(/\b(19\d{2}|20\d{2})\b/);
+          const imdbRaw = row.imdb ? String(row.imdb).trim() : '';
+          const imdbCode = imdbRaw
+            ? imdbRaw.startsWith('tt')
+              ? imdbRaw
+              : /^\d+$/.test(imdbRaw)
+                ? `tt${imdbRaw}`
+                : undefined
+            : undefined;
+          const descGenres = desc
+            ? desc
+                .split(/[|,;/]+/)
+                .map((s) => translateGenre(s.trim()))
+                .filter(Boolean)
+            : [];
+          const rowGenres = Array.from(
+            new Set([
+              ...(isDesene || category === 'animation' ? ['Animație'] : []),
+              ...descGenres,
+            ]),
+          );
+
+          out.push({
+            id: `fl-${flId}`,
+            filelistId: flId,
+            title: row.name,
+            year: yearMatch ? Number(yearMatch[1]) : undefined,
+            genres: rowGenres.length > 0 ? rowGenres : undefined,
+            quality: qualityMatch ? qualityMatch[1].toUpperCase() : undefined,
+            sizeBytes: Number(row.size || 0),
+            seeders: Number(row.seeders || 0),
+            leechers: Number(row.leechers || 0),
+            source: 'FileList',
+            infoHash: `FL-${flId}`,
+            magnet: '',
+            imdb: imdbCode,
+            audioRo,
+            smallDescription: desc || undefined,
+            freeleech: Boolean(row.freeleech),
+          });
+        }
+        return out;
+      } catch {
+        filelistWarning = 'FileList.io nu a putut fi contactat (verifică DNS/conexiunea NAS-ului).';
+        return [];
+      }
+    };
 
     const fetchYts = async (): Promise<SearchRow[]> => {
       if (category === 'series') return [];
@@ -4979,6 +5140,7 @@ async function startServer() {
           source: trackerName,
           infoHash: hash,
           magnet: hit.magnetUrl || buildMagnet(hash, hit.title),
+          audioRo: RO_AUDIO_RE.test(hit.title),
         });
       }
       return out;
@@ -5019,6 +5181,7 @@ async function startServer() {
           source: 'Torrents-CSV',
           infoHash: hash,
           magnet: buildMagnet(hash, t.name),
+          audioRo: RO_AUDIO_RE.test(t.name),
         });
       }
       return out;
@@ -5065,20 +5228,23 @@ async function startServer() {
           infoHash: hash,
           magnet: buildMagnet(hash, row.name),
           imdb: row.imdb || undefined,
+          audioRo: RO_AUDIO_RE.test(row.name),
         });
       }
       return out.slice(0, 35);
     };
 
-    const [ytsSettled, knabenSettled, csvSettled, tpbSettled, queryMetaSettled] = await Promise.allSettled([
-      fetchYts(),
-      fetchKnaben(),
-      fetchTorrentsCsv(),
-      fetchApibay(),
-      q ? lookupCinemetaMetadata(q, undefined, category) : Promise.resolve(null),
-    ]);
+    const [flSettled, ytsSettled, knabenSettled, csvSettled, tpbSettled, queryMetaSettled] =
+      await Promise.allSettled([
+        fetchFilelist(),
+        fetchYts(),
+        fetchKnaben(),
+        fetchTorrentsCsv(),
+        fetchApibay(),
+        q ? lookupCinemetaMetadata(q, undefined, category) : Promise.resolve(null),
+      ]);
 
-    const orderedBatches = [ytsSettled, knabenSettled, csvSettled, tpbSettled];
+    const orderedBatches = [flSettled, ytsSettled, knabenSettled, csvSettled, tpbSettled];
     for (const batch of orderedBatches) {
       if (batch.status !== 'fulfilled') continue;
       for (const item of batch.value) {
@@ -5103,6 +5269,7 @@ async function startServer() {
 
     const results = Array.from(byHash.values())
       .filter((item) => !/\b(flac|mp3|320kbps|lossless|discography|ost|soundtrack)\b/i.test(item.title))
+      .filter((item) => (!roAudioOnly ? true : Boolean(item.audioRo)))
       .map((item) => ({
         ...item,
         movieTitle: item.movieTitle || fallbackMovieTitle,
@@ -5112,12 +5279,16 @@ async function startServer() {
         coverImage: item.coverImage || fallbackCover,
       }))
       .sort((a, b) => {
+        if (Boolean(a.audioRo) !== Boolean(b.audioRo)) {
+          return a.audioRo ? -1 : 1;
+        }
         if (category === 'animation') {
-          const isAnimeOrYts = (row: typeof a) =>
+          const isAnim = (row: typeof a) =>
+            row.source === 'FileList' ||
             row.source === 'YTS' ||
             /\b(animat|cartoon|disney|pixar|dreamworks|illumination|dublat|anime)\b/i.test(row.title);
-          const aAnim = isAnimeOrYts(a);
-          const bAnim = isAnimeOrYts(b);
+          const aAnim = isAnim(a);
+          const bAnim = isAnim(b);
           if (aAnim !== bAnim) return aAnim ? -1 : 1;
         }
         return b.seeders - a.seeders;
@@ -5128,6 +5299,8 @@ async function startServer() {
       category,
       results,
       sourcesChecked: Array.from(sourcesChecked),
+      filelistConfigured,
+      filelistWarning,
     });
   });
 
@@ -5135,6 +5308,7 @@ async function startServer() {
     const {
       magnet,
       metainfoBase64,
+      filelistId,
       downloadDir,
       organizeByGenre,
       genres,
@@ -5218,7 +5392,43 @@ async function startServer() {
     const args: Record<string, unknown> = {
       'download-dir': targetDir,
     };
-    if (typeof magnet === 'string' && magnet.trim()) {
+    if (filelistId !== undefined && filelistId !== null && filelistId !== '') {
+      const safeId = Number(filelistId);
+      if (!Number.isInteger(safeId) || safeId <= 0) {
+        res.status(400).json({ error: 'ID FileList invalid.' });
+        return;
+      }
+      const passkey = (cfg.filelistPasskey || '').trim();
+      if (!passkey) {
+        res.status(400).json({ error: 'Configurează mai întâi FileList Username și Passkey în Setări.' });
+        return;
+      }
+      try {
+        const dlParams = new URLSearchParams({
+          id: String(safeId),
+          passkey,
+        });
+        const dlRes = await fetch(`https://filelist.io/download.php?${dlParams.toString()}`, {
+          headers: { 'User-Agent': 'CineNAS/1.0' },
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!dlRes.ok) {
+          res.status(502).json({ error: `FileList.io a refuzat descărcarea .torrent (HTTP ${dlRes.status}).` });
+          return;
+        }
+        const buf = Buffer.from(await dlRes.arrayBuffer());
+        if (buf.length < 32 || buf.length > 5 * 1024 * 1024 || buf[0] !== 0x64) {
+          res.status(502).json({
+            error: 'Răspunsul FileList.io nu este un fișier .torrent valid (verifică Passkey-ul din Setări).',
+          });
+          return;
+        }
+        args.metainfo = buf.toString('base64');
+      } catch {
+        res.status(502).json({ error: 'Nu s-a putut descărca fișierul .torrent de pe FileList.io.' });
+        return;
+      }
+    } else if (typeof magnet === 'string' && magnet.trim()) {
       args.filename = magnet.trim();
     } else if (typeof metainfoBase64 === 'string' && metainfoBase64.trim()) {
       args.metainfo = metainfoBase64.trim();

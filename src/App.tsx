@@ -3193,6 +3193,8 @@ export default function App() {
             initialSearchSeq={torrentSearchSeq}
             defaultDownloadDir={config.defaultDownloadDir}
             mediaDirs={config.mediaDirs}
+            filelistConfigured={Boolean(config.filelistUsername && config.hasFilelistPasskey)}
+            onOpenSettings={() => handleSwitchTab('settings')}
             onAddedTorrent={() => void fetchTorrents(true)}
             onGoToTorrents={() => handleSwitchTab('torrents')}
           />
