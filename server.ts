@@ -5138,6 +5138,78 @@ async function startServer() {
     return `magnet:?xt=urn:btih:${infoHash}&dn=${encodeURIComponent(name)}${tr}`;
   }
 
+  app.post('/api/torrents/filelist-test', async (req: Request, res: Response) => {
+    const cfg = loadConfig();
+    const user =
+      typeof req.body?.username === 'string' && req.body.username.trim()
+        ? req.body.username.trim().slice(0, 120)
+        : (cfg.filelistUsername || '').trim();
+    const key =
+      typeof req.body?.passkey === 'string' && req.body.passkey.trim()
+        ? req.body.passkey.trim().slice(0, 128)
+        : (cfg.filelistPasskey || '').trim();
+
+    if (!user || !key) {
+      res.status(400).json({ error: 'Introdu mai întâi Username și Passkey FileList.' });
+      return;
+    }
+
+    const basicAuth = Buffer.from(`${user}:${key}`, 'utf8').toString('base64');
+    const params = new URLSearchParams({
+      action: 'latest-torrents',
+      category: '15',
+      limit: '1',
+      output: 'json',
+    });
+
+    try {
+      const r = await fetch(`https://filelist.io/api.php?${params.toString()}`, {
+        headers: {
+          Authorization: `Basic ${basicAuth}`,
+          'User-Agent': 'Mozilla/5.0 (compatible; CineNAS/1.0)',
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+      const raw = (await r.text()).trim().split(key).join('***');
+      if (!r.ok) {
+        let detail = '';
+        try {
+          const parsed = JSON.parse(raw) as { error?: string };
+          if (parsed?.error) detail = String(parsed.error).trim().slice(0, 160);
+        } catch {
+          if (/cloudflare|just a moment|attention required|cf-ray/i.test(raw)) {
+            detail = 'blocat temporar de Cloudflare';
+          }
+        }
+        res.status(r.status === 429 ? 429 : 400).json({
+          ok: false,
+          error: detail
+            ? `FileList.io (HTTP ${r.status}): ${detail}`
+            : `FileList.io a refuzat conexiunea (HTTP ${r.status}). Verifică Username și Passkey-ul din Profil → API (nu parola contului).`,
+        });
+        return;
+      }
+
+      const data = JSON.parse(raw) as unknown;
+      if (!Array.isArray(data)) {
+        const errText =
+          data && typeof data === 'object' && 'error' in data
+            ? String((data as { error?: unknown }).error || '').slice(0, 160)
+            : 'Răspuns neașteptat de la FileList.';
+        res.status(400).json({ ok: false, error: `FileList.io: ${errText}` });
+        return;
+      }
+
+      res.json({ ok: true, count: data.length });
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error: 'Nu s-a putut contacta filelist.io (verifică DNS / internetul NAS-ului).',
+      });
+    }
+  });
+
   app.get('/api/torrents/search', async (req: Request, res: Response) => {
     const q = String(req.query.q || '').trim();
     const category = String(req.query.category || 'all');
@@ -5193,8 +5265,6 @@ async function startServer() {
               : '1,2,3,4,6,15,19,20,21,23,24,25,26,27';
 
       const params = new URLSearchParams({
-        username: filelistUser,
-        passkey: filelistKey,
         category: flCategory,
         output: 'json',
       });
@@ -5208,13 +5278,42 @@ async function startServer() {
         params.set('limit', '60');
       }
 
+      const basicAuth = Buffer.from(`${filelistUser}:${filelistKey}`, 'utf8').toString('base64');
+
+      const parseFilelistErr = async (resp: globalThis.Response): Promise<string> => {
+        try {
+          const raw = (await resp.text()).trim();
+          const redacted = raw.split(filelistKey).join('***');
+          try {
+            const parsed = JSON.parse(redacted) as { error?: string };
+            if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+              return parsed.error.trim().slice(0, 160);
+            }
+          } catch {
+            if (/cloudflare|just a moment|attention required|cf-ray/i.test(redacted)) {
+              return 'blocat temporar de protecția Cloudflare (încearcă peste câteva minute)';
+            }
+          }
+        } catch {
+          // ignore body parse failure
+        }
+        return '';
+      };
+
       try {
         const r = await fetch(`https://filelist.io/api.php?${params.toString()}`, {
-          headers: { 'User-Agent': 'CineNAS/1.0' },
+          headers: {
+            Authorization: `Basic ${basicAuth}`,
+            'User-Agent': 'Mozilla/5.0 (compatible; CineNAS/1.0)',
+            Accept: 'application/json',
+          },
           signal: AbortSignal.timeout(7000),
         });
         if (r.status === 401 || r.status === 403) {
-          filelistWarning = 'FileList.io a refuzat autentificarea (verifică Username și Passkey în Setări).';
+          const detail = await parseFilelistErr(r);
+          filelistWarning = detail
+            ? `FileList.io a refuzat autentificarea (HTTP ${r.status}): ${detail}`
+            : `FileList.io a refuzat autentificarea (HTTP ${r.status} — verifică Username și Passkey-ul de 32 caractere din Profil → API în Setări).`;
           return [];
         }
         if (r.status === 429) {
@@ -5222,7 +5321,10 @@ async function startServer() {
           return [];
         }
         if (!r.ok) {
-          filelistWarning = `FileList.io nu a răspuns (HTTP ${r.status}).`;
+          const detail = await parseFilelistErr(r);
+          filelistWarning = detail
+            ? `FileList.io HTTP ${r.status}: ${detail}`
+            : `FileList.io nu a răspuns (HTTP ${r.status}).`;
           return [];
         }
 

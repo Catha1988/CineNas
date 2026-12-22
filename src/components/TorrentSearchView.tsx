@@ -542,7 +542,9 @@ export function TorrentSearchView({
             Nu am găsit rezultate pentru filtrele alese.
           </p>
           <p className="mt-1 text-xs text-slate-500">
-            Încearcă titlul original în engleză sau selectează „Toate site-urile”.
+            {roAudioOnly
+              ? 'Debifează „Doar dublat / audio RO” pentru a vedea și rezultatele din sursele internaționale (cu subtitrare RO).'
+              : 'Încearcă titlul original în engleză sau selectează „Toate site-urile”.'}
           </p>
         </div>
       ) : !hasSearched ? (

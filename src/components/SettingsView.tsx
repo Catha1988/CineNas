@@ -47,6 +47,9 @@ export function SettingsView({
   const [filelistUsername, setFilelistUsername] = useState(config.filelistUsername || '');
   const [filelistPasskey, setFilelistPasskey] = useState('');
   const [clearFilelistPasskey, setClearFilelistPasskey] = useState(false);
+  const [flTestBusy, setFlTestBusy] = useState(false);
+  const [flTestMsg, setFlTestMsg] = useState<string | null>(null);
+  const [flTestErr, setFlTestErr] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [copiedBlock, setCopiedBlock] = useState(false);
@@ -431,6 +434,32 @@ systemctl enable --now cinenas
     }
   };
 
+  const handleTestFilelist = async () => {
+    setFlTestBusy(true);
+    setFlTestMsg(null);
+    setFlTestErr(null);
+    try {
+      const res = await apiFetch('/api/torrents/filelist-test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: filelistUsername.trim() || undefined,
+          passkey: filelistPasskey.trim() || undefined,
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; count?: number; error?: string };
+      if (!res.ok || !json.ok) {
+        setFlTestErr(json.error || 'Nu s-a putut valida conexiunea FileList.');
+        return;
+      }
+      setFlTestMsg('Conexiune FileList.io reușită! Apasă „Salvează setările” dacă nu ai salvat încă.');
+    } catch (err) {
+      setFlTestErr(err instanceof Error ? err.message : 'Eroare la testarea FileList.');
+    } finally {
+      setFlTestBusy(false);
+    }
+  };
+
   const handleCopyScript = async () => {
     await navigator.clipboard.writeText(nasDeployCommands);
     setCopiedBlock(true);
@@ -585,20 +614,33 @@ systemctl enable --now cinenas
                 />
               </div>
             </div>
-            {config.hasFilelistPasskey && (
-              <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-slate-400 select-none">
-                <input
-                  type="checkbox"
-                  checked={clearFilelistPasskey}
-                  onChange={(e) => {
-                    setClearFilelistPasskey(e.target.checked);
-                    if (e.target.checked) setFilelistPasskey('');
-                  }}
-                  className="h-3.5 w-3.5 rounded border-white/20 bg-[#0b0f17] accent-red-500"
-                />
-                <span>Șterge passkey-ul FileList la salvare</span>
-              </label>
-            )}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                disabled={flTestBusy || (!filelistUsername.trim() && !config.filelistUsername)}
+                onClick={() => void handleTestFilelist()}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/10 bg-[#121824] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/5 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${flTestBusy ? 'animate-spin' : ''}`} />
+                {flTestBusy ? 'Se testează...' : 'Testează FileList'}
+              </button>
+              {config.hasFilelistPasskey && (
+                <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-slate-400 select-none">
+                  <input
+                    type="checkbox"
+                    checked={clearFilelistPasskey}
+                    onChange={(e) => {
+                      setClearFilelistPasskey(e.target.checked);
+                      if (e.target.checked) setFilelistPasskey('');
+                    }}
+                    className="h-3.5 w-3.5 rounded border-white/20 bg-[#0b0f17] accent-red-500"
+                  />
+                  <span>Șterge passkey-ul la salvare</span>
+                </label>
+              )}
+            </div>
+            {flTestMsg && <p className="text-[11px] font-medium text-emerald-400">{flTestMsg}</p>}
+            {flTestErr && <p className="text-[11px] font-medium text-amber-300">{flTestErr}</p>}
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
