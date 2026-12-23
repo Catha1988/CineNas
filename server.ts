@@ -3853,6 +3853,7 @@ async function startServer() {
       if (needNpmInstall) {
         const lowNpm = wrapLowPriority(npmBin, [
           'install',
+          '--include=dev',
           '--legacy-peer-deps',
           '--no-audit',
           '--no-fund',
