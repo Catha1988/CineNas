@@ -3633,6 +3633,26 @@ async function startServer() {
 
       const viteBin = path.join(__dirname, 'node_modules', 'vite', 'bin', 'vite.js');
       let needNpmInstall = !fs.existsSync(viteBin);
+      if (!needNpmInstall) {
+        try {
+          const pkgJson = JSON.parse(
+            fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'),
+          ) as {
+            dependencies?: Record<string, string>;
+            devDependencies?: Record<string, string>;
+          };
+          const allDeps = [
+            ...Object.keys(pkgJson.dependencies || {}),
+            ...Object.keys(pkgJson.devDependencies || {}),
+          ];
+          needNpmInstall = allDeps.some((dep) => {
+            const pkgPath = path.join(__dirname, 'node_modules', ...dep.split('/'));
+            return !fs.existsSync(pkgPath);
+          });
+        } catch {
+          needNpmInstall = true;
+        }
+      }
       if (!needNpmInstall && prevHead !== nextHead) {
         const { stdout: changedFiles } = await execFileAsync(
           'git',
@@ -3694,17 +3714,19 @@ async function startServer() {
         stdout?: string;
         stderr?: string;
       };
-      const stderrTail = String(execErr?.stderr || '')
+      const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, '');
+      const stderrLines = stripAnsi(String(execErr?.stderr || ''))
+        .split('\n')
+        .map((l) => l.trimEnd())
+        .filter(Boolean);
+      const errHeadline =
+        stderrLines.find((l) => /ERR_MODULE_NOT_FOUND|Cannot find|SyntaxError|ReferenceError|error/i.test(l)) || '';
+      const stderrTail = stderrLines.slice(-6).join('\n');
+      const stdoutTail = stripAnsi(String(execErr?.stdout || ''))
         .split('\n')
         .map((l) => l.trimEnd())
         .filter(Boolean)
-        .slice(-8)
-        .join('\n');
-      const stdoutTail = String(execErr?.stdout || '')
-        .split('\n')
-        .map((l) => l.trimEnd())
-        .filter(Boolean)
-        .slice(-5)
+        .slice(-4)
         .join('\n');
 
       let msg = execErr?.message || 'Actualizarea din GitHub a eșuat.';
@@ -3712,15 +3734,16 @@ async function startServer() {
         msg =
           'Compilarea a fost oprită din lipsă de memorie RAM (OOM / SIGKILL).\n' +
           'Rulează o singură dată prin SSH (oprește temporar serverul cât compilează):\n' +
-          'systemctl stop cinenas && cd /opt/cinenas && git pull --ff-only && npm run build && systemctl start cinenas';
+          'systemctl stop cinenas && cd /opt/cinenas && git pull --ff-only && npm install --legacy-peer-deps && npm run build && systemctl start cinenas';
       } else if (execErr?.killed) {
         msg =
           `Compilarea a depășit timpul maxim (${execErr.signal || 'timeout'}) pe cei 512MB RAM ai NAS-ului.\n` +
           'Rulează o singură dată prin SSH (oprește temporar serverul cât compilează ca să termine în ~1 minut):\n' +
-          'systemctl stop cinenas && cd /opt/cinenas && git pull --ff-only && NODE_OPTIONS="--max-old-space-size=384" npm run build && systemctl start cinenas';
-      } else if (stderrTail || stdoutTail) {
-        const details = [stderrTail, stdoutTail].filter(Boolean).join('\n');
-        msg = `Eroare compilare (code=${execErr?.code ?? '?'}${execErr?.signal ? `, signal=${execErr.signal}` : ''}):\n${details}`;
+          'systemctl stop cinenas && cd /opt/cinenas && git pull --ff-only && npm install --legacy-peer-deps && NODE_OPTIONS="--max-old-space-size=384" npm run build && systemctl start cinenas';
+      } else if (errHeadline || stderrTail || stdoutTail) {
+        const parts = [errHeadline, stderrTail, stdoutTail].filter(Boolean);
+        const deduped = Array.from(new Set(parts)).join('\n');
+        msg = `Eroare compilare (code=${execErr?.code ?? '?'}${execErr?.signal ? `, signal=${execErr.signal}` : ''}):\n${deduped}`;
       }
 
       res.status(500).json({ error: msg });
