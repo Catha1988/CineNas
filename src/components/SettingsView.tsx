@@ -394,7 +394,7 @@ Environment=PORT=8080
 Environment=NODE_OPTIONS=--max-old-space-size=256
 Environment=MEDIA_DIRS=/srv/dev-disk-by-uuid-d6d67ec6-6008-414f-b8ea-1b934e67bafc/Cinema,/srv/dev-disk-by-uuid-d6d67ec6-6008-414f-b8ea-1b934e67bafc/video
 Environment=TRANSMISSION_RPC=http://127.0.0.1:9091/transmission/rpc
-ExecStart=/usr/local/bin/npx tsx /opt/cinenas/server.ts
+ExecStart=/opt/cinenas/node_modules/.bin/tsx /opt/cinenas/server.ts
 Restart=always
 RestartSec=5
 

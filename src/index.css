@@ -81,6 +81,11 @@ video.sub-size-lg::cue {
   font-size: clamp(1.15rem, 3.4vw, 1.55rem);
 }
 
+.cv-card {
+  content-visibility: auto;
+  contain-intrinsic-size: 150px 260px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

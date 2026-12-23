@@ -92,13 +92,23 @@ interface StoredMovieMeta {
   updatedAt: number;
 }
 
+let metadataStoreCache: { mtimeMs: number; size: number; data: Record<string, StoredMovieMeta> } | null = null;
+
 function loadMetadataStore(): Record<string, StoredMovieMeta> {
   try {
-    if (fs.existsSync(METADATA_FILE)) {
-      return JSON.parse(fs.readFileSync(METADATA_FILE, 'utf8')) as Record<string, StoredMovieMeta>;
+    const stat = fs.statSync(METADATA_FILE);
+    if (
+      metadataStoreCache &&
+      metadataStoreCache.mtimeMs === stat.mtimeMs &&
+      metadataStoreCache.size === stat.size
+    ) {
+      return metadataStoreCache.data;
     }
+    const parsed = JSON.parse(fs.readFileSync(METADATA_FILE, 'utf8')) as Record<string, StoredMovieMeta>;
+    metadataStoreCache = { mtimeMs: stat.mtimeMs, size: stat.size, data: parsed };
+    return parsed;
   } catch {
-    // ignore corrupt cache
+    metadataStoreCache = null;
   }
   return {};
 }
@@ -106,6 +116,7 @@ function loadMetadataStore(): Record<string, StoredMovieMeta> {
 function saveMetadataStore(store: Record<string, StoredMovieMeta>): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.writeFileSync(METADATA_FILE, JSON.stringify(store, null, 2), 'utf8');
+  metadataStoreCache = null;
   invalidateLibraryCache();
 }
 
@@ -791,20 +802,30 @@ function getDefaultConfig(): ServerConfig {
   };
 }
 
+let serverConfigCache: { mtimeMs: number; size: number; data: ServerConfig } | null = null;
+
 function loadConfig(): ServerConfig {
   const defaults = getDefaultConfig();
   try {
-    if (fs.existsSync(CONFIG_FILE)) {
-      const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
-      return {
-        ...defaults,
-        ...raw,
-        mediaDirs: Array.isArray(raw.mediaDirs) && raw.mediaDirs.length > 0 ? raw.mediaDirs : defaults.mediaDirs,
-        preferredSubLangs: Array.isArray(raw.preferredSubLangs) ? raw.preferredSubLangs : defaults.preferredSubLangs,
-      };
+    const stat = fs.statSync(CONFIG_FILE);
+    if (
+      serverConfigCache &&
+      serverConfigCache.mtimeMs === stat.mtimeMs &&
+      serverConfigCache.size === stat.size
+    ) {
+      return serverConfigCache.data;
     }
+    const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    const cfg: ServerConfig = {
+      ...defaults,
+      ...raw,
+      mediaDirs: Array.isArray(raw.mediaDirs) && raw.mediaDirs.length > 0 ? raw.mediaDirs : defaults.mediaDirs,
+      preferredSubLangs: Array.isArray(raw.preferredSubLangs) ? raw.preferredSubLangs : defaults.preferredSubLangs,
+    };
+    serverConfigCache = { mtimeMs: stat.mtimeMs, size: stat.size, data: cfg };
+    return cfg;
   } catch {
-    // fallback to defaults
+    serverConfigCache = null;
   }
   return defaults;
 }
@@ -812,6 +833,7 @@ function loadConfig(): ServerConfig {
 function saveConfig(cfg: ServerConfig): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), { encoding: 'utf8', mode: 0o600 });
+  serverConfigCache = null;
 }
 
 function encodeId(absPath: string): string {
@@ -2703,9 +2725,28 @@ function getEnvCredentials(): { username: string; password: string } | null {
   return { username, password };
 }
 
+let authRecordCache: {
+  exists: boolean;
+  mtimeMs: number;
+  size: number;
+  record: StoredAuthRecord | null;
+} | null = null;
+
 function loadAuthRecord(): StoredAuthRecord | null {
   try {
-    if (!fs.existsSync(AUTH_FILE)) return null;
+    if (!fs.existsSync(AUTH_FILE)) {
+      authRecordCache = { exists: false, mtimeMs: 0, size: 0, record: null };
+      return null;
+    }
+    const stat = fs.statSync(AUTH_FILE);
+    if (
+      authRecordCache &&
+      authRecordCache.exists &&
+      authRecordCache.mtimeMs === stat.mtimeMs &&
+      authRecordCache.size === stat.size
+    ) {
+      return authRecordCache.record;
+    }
     const raw = JSON.parse(fs.readFileSync(AUTH_FILE, 'utf8')) as Partial<StoredAuthRecord>;
     if (
       typeof raw.username === 'string' &&
@@ -2713,15 +2754,18 @@ function loadAuthRecord(): StoredAuthRecord | null {
       typeof raw.salt === 'string' &&
       typeof raw.hash === 'string'
     ) {
-      return {
+      const record: StoredAuthRecord = {
         username: raw.username.trim(),
         salt: raw.salt,
         hash: raw.hash,
         updatedAt: Number(raw.updatedAt) || Date.now(),
       };
+      authRecordCache = { exists: true, mtimeMs: stat.mtimeMs, size: stat.size, record };
+      return record;
     }
+    authRecordCache = { exists: true, mtimeMs: stat.mtimeMs, size: stat.size, record: null };
   } catch {
-    // ignore corrupt auth file
+    authRecordCache = null;
   }
   return null;
 }
@@ -2737,6 +2781,7 @@ function saveAuthRecord(username: string, password: string): StoredAuthRecord {
     updatedAt: Date.now(),
   };
   fs.writeFileSync(AUTH_FILE, JSON.stringify(record, null, 2), { encoding: 'utf8', mode: 0o600 });
+  authRecordCache = null;
   return record;
 }
 
@@ -2744,6 +2789,7 @@ function clearAuthRecord(): void {
   if (fs.existsSync(AUTH_FILE)) {
     fs.unlinkSync(AUTH_FILE);
   }
+  authRecordCache = null;
   clearAllSessions();
 }
 
@@ -3243,10 +3289,12 @@ async function startServer() {
     if (req.method === 'GET' && !isMediaPath && acceptEnc.includes('gzip')) {
       const origJson = res.json.bind(res);
       res.json = (body: unknown) => {
-        if (res.headersSent) return origJson(body);
+        if (res.headersSent || res.statusCode === 204 || res.statusCode === 304) {
+          return origJson(body);
+        }
         try {
           const jsonStr = JSON.stringify(body);
-          if (jsonStr && jsonStr.length > 1024) {
+          if (jsonStr && jsonStr.length > 1024 && jsonStr.length < 512 * 1024) {
             zlib.gzip(jsonStr, { level: 4 }, (err, compressed) => {
               if (res.headersSent) return;
               if (err || !compressed) {
@@ -3275,7 +3323,7 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, version: '1.1' });
+    res.json({ ok: true, version: '1.2' });
   });
 
   app.get('/api/auth/status', (req: Request, res: Response) => {
@@ -4011,10 +4059,26 @@ async function startServer() {
           : 'image/jpeg';
     res.setHeader('Content-Type', mime);
     res.setHeader('Content-Length', String(stat.size));
-    fs.createReadStream(filePath).pipe(res);
+    const posterStream = fs.createReadStream(filePath);
+    posterStream.on('error', () => {
+      if (!res.headersSent) res.status(404).end();
+      else res.destroy();
+    });
+    res.on('close', () => {
+      if (!posterStream.destroyed) posterStream.destroy();
+    });
+    posterStream.pipe(res);
   });
 
+  let enrichInProgress = false;
+
   app.post('/api/library/enrich', async (req: Request, res: Response) => {
+    if (enrichInProgress) {
+      res.status(409).json({ error: 'Actualizarea coperților este deja în curs. Așteaptă puțin.' });
+      return;
+    }
+    enrichInProgress = true;
+    try {
     const { force = false, videoId = '', customQuery = '' } = req.body || {};
     const cfg = loadConfig();
     const { items } = scanLibrary(cfg.mediaDirs);
@@ -4204,6 +4268,8 @@ async function startServer() {
       }
 
       updated += group.items.length;
+      // Gently yield event loop between items so streaming and API stay responsive on ARMv7 NAS
+      await new Promise((resolve) => setTimeout(resolve, 40));
     }
 
     if (updated > 0) {
@@ -4211,6 +4277,9 @@ async function startServer() {
     }
     const refreshed = scanLibrary(cfg.mediaDirs);
     res.json({ ok: true, updated, items: refreshed.items });
+    } finally {
+      enrichInProgress = false;
+    }
   });
 
   app.get('/api/stream', (req: Request, res: Response) => {
@@ -4255,14 +4324,30 @@ async function startServer() {
         'Content-Length': chunkSize,
         'Content-Type': contentType,
       });
-      fs.createReadStream(filePath, { start, end }).pipe(res);
+      const stream = fs.createReadStream(filePath, { start, end });
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.destroy();
+      });
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      stream.pipe(res);
     } else {
       res.writeHead(200, {
         'Content-Length': fileSize,
         'Accept-Ranges': 'bytes',
         'Content-Type': contentType,
       });
-      fs.createReadStream(filePath).pipe(res);
+      const stream = fs.createReadStream(filePath);
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.destroy();
+      });
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      stream.pipe(res);
     }
   });
 
@@ -6629,6 +6714,8 @@ async function startServer() {
       activeConvertJob = null;
       if (convertQueue.length > 0) {
         void processNextConversionJob();
+      } else if (muxQueue.length > 0 && !activeMuxRunning) {
+        void processNextMuxJob();
       }
     }
   }
@@ -6641,9 +6728,20 @@ async function startServer() {
   }
   const muxQueue: MuxJob[] = [];
   let activeMuxRunning = false;
+  let muxDeferTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function processNextMuxJob(): Promise<void> {
     if (activeMuxRunning || muxQueue.length === 0) return;
+    // Never run two ffmpeg processes concurrently on 512MB RAM NAS (prevents OOM freeze/crash)
+    if (activeConvertJob || updatingFromGit) {
+      if (!muxDeferTimer) {
+        muxDeferTimer = setTimeout(() => {
+          muxDeferTimer = null;
+          void processNextMuxJob();
+        }, 5000);
+      }
+      return;
+    }
     const job = muxQueue.shift();
     if (!job) return;
     activeMuxRunning = true;
@@ -7960,10 +8058,11 @@ async function startServer() {
         return;
       }
       fs.stat(filePath, (statErr, stat) => {
-        if (statErr || !stat.isFile() || stat.size < 512) {
+        if (statErr || !stat.isFile() || stat.size < 512 || stat.size > 2 * 1024 * 1024) {
           next();
           return;
         }
+        if (res.headersSent) return;
         const etag = `W/"${stat.size}-${Math.floor(stat.mtimeMs)}"`;
         const cacheControl = getStaticCacheHeader(filePath);
         res.setHeader('ETag', etag);
@@ -7982,11 +8081,13 @@ async function startServer() {
           return;
         }
         fs.readFile(filePath, (readErr, raw) => {
+          if (res.headersSent) return;
           if (readErr) {
             next();
             return;
           }
           zlib.gzip(raw, { level: 6 }, (gzErr, gzip) => {
+            if (res.headersSent) return;
             if (gzErr || !gzip) {
               res.setHeader('Content-Type', mime);
               res.end(raw);
@@ -8076,12 +8177,13 @@ async function startServer() {
 
     // Pre-warm library scan in RAM so the first user request is instant
     setTimeout(() => {
+      if (updatingFromGit) return;
       try {
         scanLibrary(loadConfig().mediaDirs);
       } catch {
         // ignore pre-warm errors
       }
-    }, 1200);
+    }, 1500);
   });
 
   const handleShutdownSignal = () => {

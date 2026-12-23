@@ -117,6 +117,7 @@ const MOBILE_TABS: Array<{
 
 export default function App() {
   const [authChecking, setAuthChecking] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [loginUsername, setLoginUsername] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
@@ -203,6 +204,10 @@ export default function App() {
   const [seriesSubSourceInput, setSeriesSubSourceInput] = useState('');
   const [seriesSubError, setSeriesSubError] = useState<string | null>(null);
   const lastSeriesSubCountRef = useRef<number>(0);
+  const torrentsPollInFlightRef = useRef(false);
+  const convertPollInFlightRef = useRef(false);
+  const subGenPollInFlightRef = useRef(false);
+  const seriesSubPollInFlightRef = useRef(false);
 
   // Add Torrent Modal / Mobile Sheet state
   const [showAddModal, setShowAddModal] = useState(false);
@@ -229,7 +234,7 @@ export default function App() {
 
   const fetchConfig = useCallback(async () => {
     try {
-      const res = await apiFetch('/api/config');
+      const res = await apiFetch('/api/config', { timeoutMs: 10000 });
       if (res.ok) {
         const json = (await res.json()) as AppConfig;
         setConfig(json);
@@ -243,32 +248,43 @@ export default function App() {
   const fetchLibrary = useCallback(async (forceRefresh = false) => {
     setLibraryLoading(true);
     try {
-      const res = await apiFetch(forceRefresh ? '/api/library?refresh=1' : '/api/library');
+      const res = await apiFetch(forceRefresh ? '/api/library?refresh=1' : '/api/library', {
+        timeoutMs: 20000,
+      });
       if (res.ok) {
         const json = (await res.json()) as LibraryResponse;
         setLibrary(json);
       }
+    } catch {
+      // keep previously loaded library on transient network hiccup
     } finally {
       setLibraryLoading(false);
     }
   }, []);
 
   const fetchTorrents = useCallback(async (quiet = false) => {
+    if (quiet && torrentsPollInFlightRef.current) return;
+    torrentsPollInFlightRef.current = true;
     if (!quiet) setTorrentsLoading(true);
     try {
-      const res = await apiFetch('/api/torrents');
+      const res = await apiFetch('/api/torrents', { timeoutMs: 8000 });
       if (res.ok) {
         const json = (await res.json()) as TorrentsResponse;
         setTorrents(json);
       }
+    } catch {
+      // ignore transient poll errors
     } finally {
+      torrentsPollInFlightRef.current = false;
       if (!quiet) setTorrentsLoading(false);
     }
   }, []);
 
   const fetchConvertStatus = useCallback(async () => {
+    if (convertPollInFlightRef.current) return;
+    convertPollInFlightRef.current = true;
     try {
-      const res = await apiFetch('/api/convert/status');
+      const res = await apiFetch('/api/convert/status', { timeoutMs: 8000 });
       if (res.ok) {
         const json = (await res.json()) as ConverterStatusResponse;
         setConverterStatus(json);
@@ -291,12 +307,16 @@ export default function App() {
       }
     } catch {
       // ignore status poll errors
+    } finally {
+      convertPollInFlightRef.current = false;
     }
   }, [fetchLibrary, lastCompletedJobId, lastFailedJobId]);
 
   const fetchSubtitleGenStatus = useCallback(async () => {
+    if (subGenPollInFlightRef.current) return;
+    subGenPollInFlightRef.current = true;
     try {
-      const res = await apiFetch('/api/subtitle/generate/status');
+      const res = await apiFetch('/api/subtitle/generate/status', { timeoutMs: 8000 });
       if (res.ok) {
         const json = (await res.json()) as SubtitleGenStatusResponse;
         setSubtitleGenStatus(json);
@@ -315,12 +335,16 @@ export default function App() {
       }
     } catch {
       // ignore status poll errors
+    } finally {
+      subGenPollInFlightRef.current = false;
     }
   }, [fetchLibrary]);
 
   const fetchSeriesSubStatus = useCallback(async () => {
+    if (seriesSubPollInFlightRef.current) return;
+    seriesSubPollInFlightRef.current = true;
     try {
-      const res = await apiFetch('/api/series/subtitles/status');
+      const res = await apiFetch('/api/series/subtitles/status', { timeoutMs: 8000 });
       if (res.ok) {
         const json = (await res.json()) as {
           activeJob: SeriesSubtitleBatchJob | null;
@@ -338,19 +362,27 @@ export default function App() {
       }
     } catch {
       // ignore poll error
+    } finally {
+      seriesSubPollInFlightRef.current = false;
     }
   }, [fetchLibrary]);
 
   const checkAuthStatus = useCallback(async () => {
+    setAuthChecking(true);
+    setAuthError(null);
     try {
-      const res = await apiFetch('/api/auth/status');
-      if (res.ok) {
-        const json = (await res.json()) as AuthStatusResponse;
-        setAuthStatus(json);
-        if (json.username) {
-          setLoginUsername((prev) => prev || json.username || '');
-        }
+      const res = await apiFetch('/api/auth/status', { timeoutMs: 9000 });
+      if (!res.ok) {
+        setAuthError(`Serverul a răspuns cu eroare HTTP ${res.status}.`);
+        return;
       }
+      const json = (await res.json()) as AuthStatusResponse;
+      setAuthStatus(json);
+      if (json.username) {
+        setLoginUsername((prev) => prev || json.username || '');
+      }
+    } catch {
+      setAuthError('Nu mă pot conecta la serverul CineNAS. Verifică rețeaua locală sau Tailscale VPN.');
     } finally {
       setAuthChecking(false);
     }
@@ -388,40 +420,44 @@ export default function App() {
     fetchSeriesSubStatus,
   ]);
 
-  // Poll Transmission RPC every 3s while user views Torrents tab
+  // Poll Transmission RPC every 3s while user views Torrents tab and page is visible
   useEffect(() => {
     if (!authStatus?.authenticated || activeTab !== 'torrents') return;
     void fetchTorrents(true);
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       void fetchTorrents(true);
     }, 3000);
     return () => window.clearInterval(timer);
   }, [authStatus?.authenticated, activeTab, fetchTorrents]);
 
-  // Poll video converter progress while active or queued
+  // Poll video converter progress while active or queued and page is visible
   useEffect(() => {
     if (!authStatus?.authenticated || (!converterStatus.activeJob && converterStatus.queue.length === 0)) return;
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       void fetchConvertStatus();
-    }, 2000);
+    }, 2500);
     return () => window.clearInterval(timer);
   }, [authStatus?.authenticated, converterStatus.activeJob, converterStatus.queue.length, fetchConvertStatus]);
 
-  // Poll subtitle generator progress while active or queued
+  // Poll subtitle generator progress while active or queued and page is visible
   useEffect(() => {
     if (!authStatus?.authenticated || (!subtitleGenStatus.activeJob && subtitleGenStatus.queue.length === 0)) return;
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       void fetchSubtitleGenStatus();
-    }, 2500);
+    }, 3000);
     return () => window.clearInterval(timer);
   }, [authStatus?.authenticated, subtitleGenStatus.activeJob, subtitleGenStatus.queue.length, fetchSubtitleGenStatus]);
 
-  // Poll series batch subtitle downloader while active
+  // Poll series batch subtitle downloader while active and page is visible
   useEffect(() => {
     if (!authStatus?.authenticated || !seriesSubActiveJob) return;
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       void fetchSeriesSubStatus();
-    }, 2500);
+    }, 3000);
     return () => window.clearInterval(timer);
   }, [authStatus?.authenticated, seriesSubActiveJob, fetchSeriesSubStatus]);
 
@@ -1710,7 +1746,7 @@ export default function App() {
       <article
         key={series.key}
         onClick={selectionMode ? handleOpenFolder : undefined}
-        className={`flex gap-3 sm:gap-4 rounded-2xl sm:rounded-xl border p-3.5 sm:p-4 transition-colors ${
+        className={`cv-card flex gap-3 sm:gap-4 rounded-2xl sm:rounded-xl border p-3.5 sm:p-4 transition-colors ${
           selectionMode ? 'cursor-pointer select-none' : ''
         } ${
           isSeriesSelected
@@ -1872,7 +1908,7 @@ export default function App() {
                 )
             : undefined
         }
-        className={`flex gap-3 sm:gap-4 rounded-2xl sm:rounded-xl border p-3.5 sm:p-4 transition-colors ${
+        className={`cv-card flex gap-3 sm:gap-4 rounded-2xl sm:rounded-xl border p-3.5 sm:p-4 transition-colors ${
           selectionMode ? 'cursor-pointer select-none' : ''
         } ${
           isMovieSelected
@@ -2021,6 +2057,30 @@ export default function App() {
         <div className="flex items-center gap-2.5 text-sm">
           <RefreshCw className="h-4 w-4 animate-spin text-red-500" />
           <span>Se verifică accesul privat CineNAS...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (authError && !authStatus) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#090b10] px-4 text-slate-100">
+        <div className="w-full max-w-md space-y-4 rounded-2xl border border-red-500/30 bg-[#131722] p-6 text-center shadow-2xl">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-red-500/15 text-red-400">
+            <ShieldAlert className="h-6 w-6" />
+          </div>
+          <h1 className="font-display text-lg font-semibold text-slate-100">
+            Nu s-a putut conecta la NAS
+          </h1>
+          <p className="text-sm leading-relaxed text-slate-300">{authError}</p>
+          <button
+            type="button"
+            onClick={() => void checkAuthStatus()}
+            className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-red-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-red-500"
+          >
+            <RefreshCw className="h-4 w-4" />
+            Reîncearcă conexiunea
+          </button>
         </div>
       </div>
     );

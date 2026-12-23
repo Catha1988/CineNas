@@ -1,5 +1,18 @@
 # Istoric versiuni CineNAS
 
+## v1.2
+- **Stabilitate NAS (512MB RAM)**:
+  - Mutex între convertor video și muxare subtitrări — nu mai rulează niciodată două procese `ffmpeg` în același timp (prevenire blocare/crash OOM).
+  - Cache în RAM (verificat după `mtime`) pentru configurare, metadate și autentificare — reduce masiv citirile de pe HDD la fiecare deschidere și încărcare de coperți.
+  - Închidere sigură a stream-urilor video și coperți la deconectare/seek + protecție dublu-click pe actualizarea coperților.
+  - Limite de siguranță pentru cache-ul gzip static și skip la pre-warm în timpul update-ului GitHub.
+  - Serviciul `systemd` folosește binar direct `tsx` (economisește ~40MB RAM față de `npx`).
+- **Viteză pe telefon și reconectare**:
+  - Cache în memorie pentru progresul redării (fără `JSON.parse` repetat pe sute de filme la fiecare scroll/render).
+  - Polling inteligent care se oprește când aplicația e în fundal și nu suprapune cereri lente pe Tailscale.
+  - Timeout-uri pe cereri API și ecran clar „Nu s-a putut conecta la NAS” cu buton **Reîncearcă conexiunea**.
+  - Optimizare randare listă/grid (`content-visibility: auto`).
+
 ## v1.1
 - **Convertor inteligent MKV/AVI → MP4**:
   - Mod implicit **Remux rapid** pentru fișiere H.264 / HEVC (păstrează video-ul cu `-c:v copy` și `-tag:v hvc1`, convertește doar audio la AAC stereo) — finalizează în 1–2 minute pe NAS în loc de ore întregi.

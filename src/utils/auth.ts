@@ -34,16 +34,38 @@ export function withMediaToken(url: string | undefined): string | undefined {
   return `${url}${sep}mt=${encodeURIComponent(memoryMediaToken)}`;
 }
 
-export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-  const headers = new Headers(init?.headers || {});
+export interface ApiFetchInit extends RequestInit {
+  timeoutMs?: number;
+}
+
+export async function apiFetch(input: RequestInfo | URL, init?: ApiFetchInit): Promise<Response> {
+  const { timeoutMs, signal: externalSignal, ...rest } = init || {};
+  const headers = new Headers(rest.headers || {});
   if (memorySessionToken && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${memorySessionToken}`);
   }
-  const res = await fetch(input, { credentials: 'same-origin', ...init, headers });
-  const urlStr = typeof input === 'string' ? input : input.toString();
-  if (res.status === 401 && !urlStr.startsWith('/api/auth/')) {
-    clearAuthTokens();
-    onUnauthorizedCallback?.();
+
+  let controller: AbortController | null = null;
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  let signal = externalSignal;
+
+  if (timeoutMs && timeoutMs > 0 && !externalSignal && typeof AbortController !== 'undefined') {
+    controller = new AbortController();
+    signal = controller.signal;
+    timeoutId = setTimeout(() => {
+      controller?.abort();
+    }, timeoutMs);
   }
-  return res;
+
+  try {
+    const res = await fetch(input, { credentials: 'same-origin', ...rest, headers, signal });
+    const urlStr = typeof input === 'string' ? input : input.toString();
+    if (res.status === 401 && !urlStr.startsWith('/api/auth/')) {
+      clearAuthTokens();
+      onUnauthorizedCallback?.();
+    }
+    return res;
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
+  }
 }

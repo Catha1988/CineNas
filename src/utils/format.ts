@@ -55,23 +55,40 @@ export interface PlaybackProgress {
   updatedAt: number;
 }
 
-export function getSavedProgress(id: string): PlaybackProgress | null {
+let progressMapCache: Record<string, PlaybackProgress> | null = null;
+let storageListenerAttached = false;
+
+function readProgressMap(): Record<string, PlaybackProgress> {
+  if (!storageListenerAttached && typeof window !== 'undefined') {
+    storageListenerAttached = true;
+    window.addEventListener('storage', (ev) => {
+      if (ev.key === PROGRESS_KEY || ev.key === null) {
+        progressMapCache = null;
+      }
+    });
+  }
+  if (progressMapCache) return progressMapCache;
   try {
     const raw = localStorage.getItem(PROGRESS_KEY);
-    if (!raw) return null;
-    const map = JSON.parse(raw) as Record<string, PlaybackProgress>;
-    return map[id] || null;
+    progressMapCache = raw ? (JSON.parse(raw) as Record<string, PlaybackProgress>) : {};
   } catch {
-    return null;
+    progressMapCache = {};
   }
+  return progressMapCache;
+}
+
+export function getSavedProgress(id: string): PlaybackProgress | null {
+  if (!id) return null;
+  const map = readProgressMap();
+  return map[id] || null;
 }
 
 export function savePlaybackProgress(id: string, time: number, duration: number): void {
   if (!id || !Number.isFinite(time) || !Number.isFinite(duration) || duration <= 0) return;
   try {
-    const raw = localStorage.getItem(PROGRESS_KEY);
-    const map: Record<string, PlaybackProgress> = raw ? JSON.parse(raw) : {};
+    const map = { ...readProgressMap() };
     map[id] = { time, duration, updatedAt: Date.now() };
+    progressMapCache = map;
     localStorage.setItem(PROGRESS_KEY, JSON.stringify(map));
   } catch {
     // ignore storage quota errors
@@ -81,13 +98,12 @@ export function savePlaybackProgress(id: string, time: number, duration: number)
 export function clearSavedProgress(id: string): void {
   if (!id) return;
   try {
-    const raw = localStorage.getItem(PROGRESS_KEY);
-    if (!raw) return;
-    const map: Record<string, PlaybackProgress> = JSON.parse(raw);
-    if (id in map) {
-      delete map[id];
-      localStorage.setItem(PROGRESS_KEY, JSON.stringify(map));
-    }
+    const current = readProgressMap();
+    if (!(id in current)) return;
+    const map = { ...current };
+    delete map[id];
+    progressMapCache = map;
+    localStorage.setItem(PROGRESS_KEY, JSON.stringify(map));
   } catch {
     // ignore storage errors
   }
