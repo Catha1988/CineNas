@@ -3323,7 +3323,7 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, version: '1.2' });
+    res.json({ ok: true, version: '1.3' });
   });
 
   app.get('/api/auth/status', (req: Request, res: Response) => {
@@ -3708,6 +3708,24 @@ async function startServer() {
   });
 
   let updatingFromGit = false;
+  let getActiveHeavyTaskReason: (() => string | null) | null = null;
+
+  const NICE_BIN = ['/usr/bin/nice', '/bin/nice'].find((p) => fs.existsSync(p)) || '';
+  const IONICE_BIN = ['/usr/bin/ionice', '/bin/ionice'].find((p) => fs.existsSync(p)) || '';
+
+  function wrapLowPriority(bin: string, args: string[]): { bin: string; args: string[] } {
+    let cmd = bin;
+    let cmdArgs = args;
+    if (IONICE_BIN) {
+      cmdArgs = ['-c', '3', cmd, ...cmdArgs];
+      cmd = IONICE_BIN;
+    }
+    if (NICE_BIN) {
+      cmdArgs = ['-n', '19', cmd, ...cmdArgs];
+      cmd = NICE_BIN;
+    }
+    return { bin: cmd, args: cmdArgs };
+  }
 
   app.get('/api/system/git-status', async (_req: Request, res: Response) => {
     const gitDir = path.join(__dirname, '.git');
@@ -3744,6 +3762,13 @@ async function startServer() {
     }
     if (updatingFromGit) {
       res.status(409).json({ error: 'O actualizare este deja în curs.' });
+      return;
+    }
+    const busyReason = getActiveHeavyTaskReason?.();
+    if (busyReason) {
+      res.status(409).json({
+        error: `${busyReason} Așteaptă finalizarea sau oprește procesul înainte de actualizare (protecție anti-blocare 512MB RAM).`,
+      });
       return;
     }
 
@@ -3826,7 +3851,13 @@ async function startServer() {
       }
 
       if (needNpmInstall) {
-        await execFileAsync(npmBin, ['install', '--legacy-peer-deps', '--no-audit', '--no-fund'], {
+        const lowNpm = wrapLowPriority(npmBin, [
+          'install',
+          '--legacy-peer-deps',
+          '--no-audit',
+          '--no-fund',
+        ]);
+        await execFileAsync(lowNpm.bin, lowNpm.args, {
           cwd: __dirname,
           env: buildEnv,
           timeout: 360000,
@@ -3835,14 +3866,16 @@ async function startServer() {
       }
 
       if (fs.existsSync(viteBin)) {
-        await execFileAsync(process.execPath, [viteBin, 'build'], {
+        const lowVite = wrapLowPriority(process.execPath, [viteBin, 'build']);
+        await execFileAsync(lowVite.bin, lowVite.args, {
           cwd: __dirname,
           env: buildEnv,
           timeout: 1200000,
           maxBuffer: 4 * 1024 * 1024,
         });
       } else {
-        await execFileAsync(npmBin, ['run', 'build'], {
+        const lowBuild = wrapLowPriority(npmBin, ['run', 'build']);
+        await execFileAsync(lowBuild.bin, lowBuild.args, {
           cwd: __dirname,
           env: buildEnv,
           timeout: 1200000,
@@ -6463,8 +6496,20 @@ async function startServer() {
     }
   }
 
+  let convertDeferTimer: ReturnType<typeof setTimeout> | null = null;
+
   async function processNextConversionJob(): Promise<void> {
     if (activeConvertJob || convertQueue.length === 0) return;
+    // Wait if subtitle generation, subtitle mux, or git update is active to prevent 512MB NAS freeze/disconnect
+    if (activeMuxRunning || activeSubGenJob || updatingFromGit) {
+      if (!convertDeferTimer) {
+        convertDeferTimer = setTimeout(() => {
+          convertDeferTimer = null;
+          void processNextConversionJob();
+        }, 5000);
+      }
+      return;
+    }
     const job = convertQueue.shift();
     if (!job) return;
 
@@ -6510,6 +6555,8 @@ async function startServer() {
 
       const args: string[] = [
         '-y',
+        '-threads',
+        '1',
         '-fflags',
         '+genpts',
         '-i',
@@ -6548,7 +6595,7 @@ async function startServer() {
           '-bufsize',
           '5000k',
           '-threads',
-          '2',
+          '1',
         );
       }
 
@@ -6570,7 +6617,8 @@ async function startServer() {
       );
 
       await new Promise<void>((resolve, reject) => {
-        const child = spawn(resolveFfmpegBin(), args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        const lowFfmpeg = wrapLowPriority(resolveFfmpegBin(), args);
+        const child = spawn(lowFfmpeg.bin, lowFfmpeg.args, { stdio: ['ignore', 'pipe', 'pipe'] });
         activeFfmpegChild = child;
 
         let stderrTail = '';
@@ -6713,9 +6761,20 @@ async function startServer() {
       activeFfmpegChild = null;
       activeConvertJob = null;
       if (convertQueue.length > 0) {
-        void processNextConversionJob();
+        // Brief cooldown so HDD/kernel cache & web UI stay responsive between jobs
+        if (!convertDeferTimer) {
+          convertDeferTimer = setTimeout(() => {
+            convertDeferTimer = null;
+            void processNextConversionJob();
+          }, 8000);
+        }
       } else if (muxQueue.length > 0 && !activeMuxRunning) {
-        void processNextMuxJob();
+        if (!muxDeferTimer) {
+          muxDeferTimer = setTimeout(() => {
+            muxDeferTimer = null;
+            void processNextMuxJob();
+          }, 8000);
+        }
       }
     }
   }
@@ -6732,8 +6791,8 @@ async function startServer() {
 
   async function processNextMuxJob(): Promise<void> {
     if (activeMuxRunning || muxQueue.length === 0) return;
-    // Never run two ffmpeg processes concurrently on 512MB RAM NAS (prevents OOM freeze/crash)
-    if (activeConvertJob || updatingFromGit) {
+    // Never run two ffmpeg/heavy processes concurrently on 512MB RAM NAS (prevents OOM freeze/crash)
+    if (activeConvertJob || activeSubGenJob || updatingFromGit) {
       if (!muxDeferTimer) {
         muxDeferTimer = setTimeout(() => {
           muxDeferTimer = null;
@@ -6807,7 +6866,8 @@ async function startServer() {
         tmpVideo,
       ];
 
-      await execFileAsync(resolveFfmpegBin(), args, { timeout: 240_000 });
+      const lowMux = wrapLowPriority(resolveFfmpegBin(), args);
+      await execFileAsync(lowMux.bin, lowMux.args, { timeout: 360_000 });
       if (fs.existsSync(tmpVideo)) {
         const outSize = fs.statSync(tmpVideo).size;
         if (outSize >= Math.floor(origSize * 0.85)) {
@@ -7095,6 +7155,18 @@ async function startServer() {
   }
 
   let activeSubGenJob: InternalSubtitleGenJob | null = null;
+  getActiveHeavyTaskReason = () => {
+    if (activeConvertJob) {
+      return `Conversia video (${activeConvertJob.title}) este în curs.`;
+    }
+    if (activeMuxRunning) {
+      return 'Integrarea subtitrării în fișierul video este în curs.';
+    }
+    if (activeSubGenJob) {
+      return `Generarea subtitrării (${activeSubGenJob.title}) este în curs.`;
+    }
+    return null;
+  };
   let activeSubGenChild: ChildProcess | null = null;
   const subGenQueue: InternalSubtitleGenJob[] = [];
   const subGenHistory: InternalSubtitleGenJob[] = [];
@@ -7199,7 +7271,8 @@ async function startServer() {
         'mp3',
         outMp3Path,
       ];
-      const child = spawn(resolveFfmpegBin(), args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      const lowMp3 = wrapLowPriority(resolveFfmpegBin(), ['-threads', '1', ...args]);
+      const child = spawn(lowMp3.bin, lowMp3.args, { stdio: ['ignore', 'ignore', 'pipe'] });
       activeSubGenChild = child;
       let stderrTail = '';
       child.stderr?.on('data', (chunk: Buffer) => {
@@ -7247,7 +7320,8 @@ async function startServer() {
         'wav',
         outWavPath,
       ];
-      const child = spawn(resolveFfmpegBin(), args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      const lowWav = wrapLowPriority(resolveFfmpegBin(), ['-threads', '1', ...args]);
+      const child = spawn(lowWav.bin, lowWav.args, { stdio: ['ignore', 'ignore', 'pipe'] });
       activeSubGenChild = child;
       let stderrTail = '';
       child.stderr?.on('data', (chunk: Buffer) => {
@@ -7328,7 +7402,7 @@ async function startServer() {
           '-l',
           langArg,
           '-t',
-          '2',
+          '1',
           '-bs',
           '1',
           '-bo',
@@ -7338,7 +7412,8 @@ async function startServer() {
           '-of',
           wavPath,
         ];
-        const child = spawn(whisperBin, args, {
+        const lowWhisper = wrapLowPriority(whisperBin, args);
+        const child = spawn(lowWhisper.bin, lowWhisper.args, {
           stdio: ['ignore', 'ignore', 'pipe'],
           env: {
             ...process.env,
@@ -8162,7 +8237,7 @@ async function startServer() {
   }
 
   const port = Number(process.env.PORT || 3000);
-  app.listen(port, '0.0.0.0', () => {
+  const httpServer = app.listen(port, '0.0.0.0', () => {
     console.log(`CineNAS server running on http://0.0.0.0:${port}`);
 
     const bootCfg = loadConfig();
@@ -8185,6 +8260,9 @@ async function startServer() {
       }
     }, 1500);
   });
+
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
 
   const handleShutdownSignal = () => {
     stopCloudflareTunnel();

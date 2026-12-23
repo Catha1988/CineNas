@@ -437,7 +437,7 @@ export default function App() {
     const timer = window.setInterval(() => {
       if (document.hidden) return;
       void fetchConvertStatus();
-    }, 2500);
+    }, 3500);
     return () => window.clearInterval(timer);
   }, [authStatus?.authenticated, converterStatus.activeJob, converterStatus.queue.length, fetchConvertStatus]);
 
@@ -447,7 +447,7 @@ export default function App() {
     const timer = window.setInterval(() => {
       if (document.hidden) return;
       void fetchSubtitleGenStatus();
-    }, 3000);
+    }, 4000);
     return () => window.clearInterval(timer);
   }, [authStatus?.authenticated, subtitleGenStatus.activeJob, subtitleGenStatus.queue.length, fetchSubtitleGenStatus]);
 
@@ -457,7 +457,7 @@ export default function App() {
     const timer = window.setInterval(() => {
       if (document.hidden) return;
       void fetchSeriesSubStatus();
-    }, 3000);
+    }, 4000);
     return () => window.clearInterval(timer);
   }, [authStatus?.authenticated, seriesSubActiveJob, fetchSeriesSubStatus]);
 

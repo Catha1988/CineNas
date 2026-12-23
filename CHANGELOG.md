@@ -1,5 +1,12 @@
 # Istoric versiuni CineNAS
 
+## v1.3
+- **Fix deconectări în timpul procesării (NAS 512MB RAM / dual-core ARMv7)**:
+  - Toate procesele grele (`ffmpeg`, `whisper`, `npm install`, `vite build`) rulează acum cu prioritate minimă CPU și disk (`nice -n 19` + `ionice -c 3`) și un singur thread (`-threads 1` / `-t 1`), lăsând mereu un nucleu și disk-ul libere pentru interfață, streaming, Tailscale și SSH.
+  - Serializare completă cu pauză de 8s între conversii, muxare subtitrări, generare subtitrări și update GitHub — niciodată două procese grele simultan.
+  - Actualizarea din GitHub refuză politicos să pornească dacă o conversie/procesare e în curs (evită OOM / căderea serverului).
+  - Timeout-uri HTTP `keepAliveTimeout` / `headersTimeout` mărite pentru Tailscale HTTPS proxy și polling mai lejer în timpul procesării.
+
 ## v1.2
 - **Stabilitate NAS (512MB RAM)**:
   - Mutex între convertor video și muxare subtitrări — nu mai rulează niciodată două procese `ffmpeg` în același timp (prevenire blocare/crash OOM).
