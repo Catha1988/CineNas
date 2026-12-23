@@ -2278,15 +2278,27 @@ export default function App() {
                   </div>
                 ))}
                 {library.items.length > 0 && (
-                  <button
-                    type="button"
-                    disabled={enriching}
-                    onClick={() => void handleEnrichLibrary()}
-                    className="inline-flex min-h-[44px] sm:min-h-[34px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/15 bg-[#131722] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/10 disabled:opacity-50 whitespace-nowrap"
-                  >
-                    <ImagePlus className="h-3.5 w-3.5 text-red-400" />
-                    {enriching ? 'Se caută coperți...' : 'Coperți & Genuri'}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={enriching}
+                      onClick={() => void handleEnrichLibrary()}
+                      className="inline-flex min-h-[44px] sm:min-h-[34px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/15 bg-[#131722] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/10 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <ImagePlus className="h-3.5 w-3.5 text-red-400" />
+                      {enriching ? 'Se caută coperți...' : 'Coperți & Genuri'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={enriching}
+                      title="Re-caută și corectează toate coperțile după numele exact al filmelor"
+                      onClick={() => void handleEnrichLibrary({ force: true })}
+                      className="inline-flex min-h-[44px] sm:min-h-[34px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-white/10 bg-[#131722] px-3 py-2 text-xs font-medium text-slate-300 hover:bg-white/10 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 text-amber-400 ${enriching ? 'animate-spin' : ''}`} />
+                      Re-verifică toate
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"

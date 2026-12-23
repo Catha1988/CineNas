@@ -245,29 +245,103 @@ function extractServerSeriesInfo(title: string, folderLabel: string): {
   return { isSeries: true, seriesTitle, seriesKey };
 }
 
-function isReasonableTitleMatch(query: string, candidate: string): boolean {
-  const stopWords = new Set(['the', 'and', 'for', 'with', 'from', 'into', 'season', 'movie', 'film', 'part']);
-  const toTokens = (s: string) =>
-    s
-      .toLowerCase()
-      .replace(/&/g, ' and ')
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[^a-z0-9]+/g, ' ')
-      .trim()
-      .split(/\s+/)
-      .filter((t) => t.length >= 2 && !stopWords.has(t));
+const TITLE_STOP_WORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'from',
+  'into',
+  'season',
+  'movie',
+  'film',
+  'part',
+  'of',
+  'in',
+  'on',
+  'to',
+  'at',
+  'by',
+]);
 
-  const qTokens = toTokens(query);
-  const cTokens = new Set(toTokens(candidate));
-  if (qTokens.length === 0 || cTokens.size === 0) return false;
+function normalizeTitlePlain(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/^the\s+/i, '')
+    .trim();
+}
+
+function extractTitleTokens(s: string): string[] {
+  const raw = s
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 || /^\d+$/.test(t));
+  const filtered = raw.filter((t) => !TITLE_STOP_WORDS.has(t));
+  return filtered.length > 0 ? filtered : raw;
+}
+
+function scoreTitleMatch(
+  query: string,
+  candidate: string,
+  yearHint?: number,
+  candidateYear?: number,
+): number {
+  const qPlain = normalizeTitlePlain(query);
+  const cPlain = normalizeTitlePlain(candidate);
+  if (!qPlain || !cPlain) return -1;
+
+  const qTokens = extractTitleTokens(query);
+  const cTokensArr = extractTitleTokens(candidate);
+  const cTokens = new Set(cTokensArr);
+  if (qTokens.length === 0 || cTokens.size === 0) return -1;
 
   let hits = 0;
   for (const t of qTokens) {
     if (cTokens.has(t)) hits++;
   }
-  if (qTokens.length === 1) return hits === 1;
-  return hits >= Math.max(1, Math.ceil(qTokens.length * 0.4));
+  const queryCoverage = hits / qTokens.length;
+  const candidateCoverage = hits / cTokens.size;
+
+  // Reject single-word unrelated candidates (e.g. "Steps" for "The Fantastic Four First Steps")
+  if (cTokens.size === 1 && qTokens.length >= 2) return -1;
+  // Require strong coverage of the query title words
+  if (qTokens.length === 1) {
+    if (hits !== 1) return -1;
+  } else if (queryCoverage < 0.6) {
+    return -1;
+  }
+  // Reject candidates packed with unrelated extra words unless the full query matches
+  if (candidateCoverage < 0.5 && queryCoverage < 1) {
+    return -1;
+  }
+
+  let score = Math.round(queryCoverage * 400 + candidateCoverage * 300);
+  if (qPlain === cPlain) {
+    score = 1000;
+  } else if (cPlain.startsWith(qPlain) || qPlain.startsWith(cPlain)) {
+    score += 100;
+  }
+
+  if (yearHint && candidateYear) {
+    const diff = Math.abs(yearHint - candidateYear);
+    if (diff === 0) score += 180;
+    else if (diff === 1) score += 80;
+    else if (diff >= 2) score -= 220;
+  }
+  return score;
+}
+
+function isReasonableTitleMatch(query: string, candidate: string): boolean {
+  return scoreTitleMatch(query, candidate) >= 380;
 }
 
 function buildSearchCandidates(rawTitle: string): string[] {
@@ -276,7 +350,7 @@ function buildSearchCandidates(rawTitle: string): string[] {
     .replace(/^[A-Z0-9]{2,6}\d[-_]+/i, '')
     .replace(/\(?\b(?:19\d\d|20\d\d)\b\)?/g, ' ')
     .replace(
-      /\b(vintage|audio|recording\d*|remastered|uncut|extended|directors?\s*cut|complete|series)\b/gi,
+      /\b(vintage|audio|recording\d*|remastered|uncut|extended|directors?\s*cut|complete|series|hybrid|imax|remux|uhd|dv|dovi|dolby|vision|atmos|hdr10p|hdr10\+|hdr10|hdr|ddp[\d.]*|dd[\d.]*|eac3|truehd|flac)\b/gi,
       ' ',
     )
     .replace(/[._]+/g, ' ')
@@ -294,19 +368,18 @@ function buildSearchCandidates(rawTitle: string): string[] {
   };
 
   push(base);
-  push(base.replace(/^(?:i'm|i am)\s+/i, ''));
+  const noPrefix = base.replace(/^(?:i'm|i am|the)\s+/i, '');
+  push(noPrefix);
   if (base.includes(':')) {
     push(base.split(':')[0]);
   }
-  const words = base.replace(/^(?:i'm|i am)\s+/i, '').split(/\s+/);
+  const words = base.split(/\s+/).filter(Boolean);
+  // Only drop trailing words gradually, never down to a single generic word for multi-word titles
+  if (words.length >= 5) {
+    push(words.slice(0, 4).join(' '));
+  }
   if (words.length >= 4) {
     push(words.slice(0, 3).join(' '));
-  }
-  if (words.length >= 3) {
-    push(words.slice(0, 2).join(' '));
-  }
-  if (words.length >= 2 && words[0].length >= 4) {
-    push(words[0]);
   }
   return out;
 }
@@ -349,20 +422,28 @@ async function lookupCinemetaMetadata(
         const sJson = (await sRes.json()) as {
           metas?: Array<{ imdb_id?: string; id?: string; name?: string; poster?: string; releaseInfo?: string }>;
         };
-        const matchingMetas = (sJson.metas || []).filter(
-          (m) => m.name && isReasonableTitleMatch(cleanQuery, m.name),
-        );
-        const first =
-          (effectiveYearHint
-            ? matchingMetas.find((m) => String(m.releaseInfo || '').includes(String(effectiveYearHint)))
-            : undefined) || matchingMetas[0];
+        const scoredMetas: Array<{
+          m: NonNullable<typeof sJson.metas>[number];
+          score: number;
+          candYear?: number;
+        }> = [];
+        for (const m of sJson.metas || []) {
+          if (!m.name) continue;
+          const ym = String(m.releaseInfo || '').match(/\d{4}/);
+          const candYear = ym ? Number(ym[0]) : undefined;
+          const score = scoreTitleMatch(cleanQuery, m.name, effectiveYearHint, candYear);
+          if (score >= 380) {
+            scoredMetas.push({ m, score, candYear });
+          }
+        }
+        scoredMetas.sort((a, b) => b.score - a.score);
+        const first = scoredMetas[0]?.m;
         if (first) {
           targetImdb = first.imdb_id || first.id || '';
           targetType = cType;
           fallbackPoster = first.poster || '';
           fallbackName = first.name || cleanQuery;
-          const ym = String(first.releaseInfo || '').match(/\d{4}/);
-          if (ym) fallbackYear = Number(ym[0]);
+          if (scoredMetas[0]?.candYear) fallbackYear = scoredMetas[0].candYear;
           break;
         }
       }
@@ -575,25 +656,33 @@ async function lookupExpandedMetadata(
   preferSeries: boolean,
   yearHint?: number,
 ): Promise<StoredMovieMeta | null> {
-  const candidates = buildSearchCandidates(rawTitle);
+  const fullCleanTitle = cleanMovieTitle(rawTitle);
+  const candidates = buildSearchCandidates(fullCleanTitle);
+  const acceptMeta = (meta: StoredMovieMeta | null): StoredMovieMeta | null => {
+    if (!meta?.posterUrl) return null;
+    if (meta.title && scoreTitleMatch(fullCleanTitle, meta.title, yearHint, meta.year) < 380) {
+      return null;
+    }
+    return meta;
+  };
   for (const q of candidates) {
     if (preferSeries) {
-      const tv = await lookupTvMazeMetadata(q);
-      if (tv?.posterUrl) return tv;
-      const cmSeries = await lookupCinemetaMetadata(q, undefined, 'series', yearHint);
-      if (cmSeries?.posterUrl) return cmSeries;
-      const itunes = await lookupItunesMetadata(q, true);
-      if (itunes?.posterUrl) return itunes;
+      const tv = acceptMeta(await lookupTvMazeMetadata(q));
+      if (tv) return tv;
+      const cmSeries = acceptMeta(await lookupCinemetaMetadata(q, undefined, 'series', yearHint));
+      if (cmSeries) return cmSeries;
+      const itunes = acceptMeta(await lookupItunesMetadata(q, true));
+      if (itunes) return itunes;
     } else {
-      const cm = await lookupCinemetaMetadata(q, undefined, 'all', yearHint);
-      if (cm?.posterUrl) return cm;
-      const tv = await lookupTvMazeMetadata(q);
-      if (tv?.posterUrl) return tv;
-      const itunes = await lookupItunesMetadata(q, false);
-      if (itunes?.posterUrl) return itunes;
+      const cm = acceptMeta(await lookupCinemetaMetadata(q, undefined, 'all', yearHint));
+      if (cm) return cm;
+      const tv = acceptMeta(await lookupTvMazeMetadata(q));
+      if (tv) return tv;
+      const itunes = acceptMeta(await lookupItunesMetadata(q, false));
+      if (itunes) return itunes;
     }
-    const wiki = await lookupWikipediaMetadata(q);
-    if (wiki?.posterUrl) return wiki;
+    const wiki = acceptMeta(await lookupWikipediaMetadata(q));
+    if (wiki) return wiki;
   }
   return null;
 }
@@ -769,14 +858,31 @@ function detectLanguageTag(filename: string): { lang: string; label: string } {
 
 function cleanMovieTitle(filename: string): string {
   const noExt = filename.replace(/\.[^.]+$/, '');
-  return noExt
+  let cleaned = noExt
     .replace(/\[[^\]]*\]/g, ' ')
     .replace(/\((?:19|20)\d{2}\)/g, ' ')
     .replace(/[._]+/g, ' ')
-    .replace(/\b(1080p|2160p|720p|480p|4k|bluray|bdrip|dvdrip|webrip|web-dl|webdl|h264|x264|h265|x265|hevc|xvid|divx|aac|ac3|dts|hdr|10bit|yts|rarbg|amzn|nf|dublat|romana|ro|subtitrat)\b/gi, ' ')
-    .replace(/\(\s*\)/g, ' ')
+    .replace(/-\s*[A-Za-z0-9]{2,12}$/g, ' ')
     .replace(/\s{2,}/g, ' ')
-    .trim() || noExt;
+    .trim();
+
+  // Drop release metadata starting at a standalone release year (19xx/20xx) when preceded by a title
+  const yearCut = cleaned.match(/^(.{3,}?)\s+(?:19|20)\d{2}\b.*$/);
+  if (yearCut?.[1]) {
+    cleaned = yearCut[1].trim();
+  }
+
+  cleaned = cleaned
+    .replace(
+      /\b(1080p|2160p|720p|480p|4k|uhd|fhd|hd|bluray|bdrip|brrip|dvdrip|webrip|web-dl|webdl|web|hdtv|hdrip|h264|x264|h265|x265|hevc|xvid|divx|av1|aac|ac3|eac3|ddp[\d.]*|dd[\d.]*|dts(?:hd)?|truehd|flac|atmos|hdr10p|hdr10\+|hdr10|hdr|dovi|dolby|vision|dv|10bit|8bit|hybrid|imax|remux|repack|proper|extended|unrated|theatrical|multi|dual|subbed|dubbed|dublat|romana|ro|eng|en|yts|yify|rarbg|amzn|nf|dsnp|atvp|hulu|max|internal|subtitrat)\b/gi,
+      ' ',
+    )
+    .replace(/\(\s*\)/g, ' ')
+    .replace(/\s*[-–—]\s*$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  return cleaned || noExt;
 }
 
 function collectSubtitlesForVideo(videoPath: string) {
@@ -1365,6 +1471,17 @@ function scanLibrary(mediaDirs: string[], forceRefresh = false) {
               ]),
             );
 
+            let localPosterUrl: string | undefined;
+            if (localPoster) {
+              let ver = 0;
+              try {
+                ver = Math.floor(fs.statSync(localPoster).mtimeMs);
+              } catch {
+                ver = 0;
+              }
+              localPosterUrl = `/api/poster?id=${encodeURIComponent(encodeId(localPoster))}${ver ? `&v=${ver}` : ''}`;
+            }
+
             items.push({
               id,
               title: sInfo.isSeries
@@ -1382,9 +1499,7 @@ function scanLibrary(mediaDirs: string[], forceRefresh = false) {
               genres: mergedGenres.length > 0 ? mergedGenres : undefined,
               year: validLocalMeta?.year || validStored?.year || extractYearFromText(entry.name),
               rating: validLocalMeta?.rating || validStored?.rating,
-              posterUrl: localPoster
-                ? `/api/poster?id=${encodeURIComponent(encodeId(localPoster))}`
-                : validStored?.posterUrl,
+              posterUrl: localPosterUrl || validStored?.posterUrl,
               overview: validLocalMeta?.overview || validStored?.overview,
             });
           } catch {
@@ -4000,8 +4115,14 @@ async function startServer() {
       const storedMismatch = Boolean(
         storedEntry?.title && !isReasonableTitleMatch(group.searchTitle, storedEntry.title),
       );
+      const looksUnverified = Boolean(
+        !storedEntry?.imdb && !storedEntry?.rating && !storedEntry?.overview,
+      );
+      const needsRefresh = Boolean(
+        force || customQuery || !repHasLocalPoster || !repHasGenres || storedMismatch || looksUnverified,
+      );
 
-      if (!force && !customQuery && repHasLocalPoster && repHasGenres && !storedMismatch) {
+      if (!needsRefresh) {
         continue;
       }
 
@@ -4028,8 +4149,9 @@ async function startServer() {
 
       let downloadedCache = false;
       const cachePosterPath = cacheSlug ? path.join(POSTER_CACHE_DIR, `${cacheSlug}.jpg`) : '';
+      const forceOverwritePoster = Boolean(force || customQuery || storedMismatch || looksUnverified);
       if (meta.posterUrl && cachePosterPath) {
-        if (force || customQuery || !fs.existsSync(cachePosterPath) || fs.statSync(cachePosterPath).size <= 512) {
+        if (forceOverwritePoster || !fs.existsSync(cachePosterPath) || fs.statSync(cachePosterPath).size <= 512) {
           downloadedCache = await downloadPosterToFile(meta.posterUrl, cachePosterPath);
         } else {
           downloadedCache = true;
@@ -4045,9 +4167,10 @@ async function startServer() {
         if (!videoPath || !fs.existsSync(videoPath)) continue;
 
         if (meta.posterUrl && (!group.isSeries || group.items.length === 1)) {
+          const videoDir = path.dirname(videoPath);
           const videoBase = path.basename(videoPath, path.extname(videoPath));
-          const posterDest = path.join(path.dirname(videoPath), `${videoBase}.jpg`);
-          if (force || customQuery || !fs.existsSync(posterDest)) {
+          const posterDest = path.join(videoDir, `${videoBase}.jpg`);
+          if (forceOverwritePoster || !fs.existsSync(posterDest)) {
             if (downloadedCache && cachePosterPath && fs.existsSync(cachePosterPath)) {
               try {
                 fs.copyFileSync(cachePosterPath, posterDest);
@@ -4057,9 +4180,22 @@ async function startServer() {
             } else {
               await downloadPosterToFile(meta.posterUrl, posterDest);
             }
+            // Overwrite stale cover.jpg / poster.jpg in dedicated folder if present
+            if (isDedicatedMovieFolder(videoDir, cfg.mediaDirs)) {
+              for (const baseName of ['cover.jpg', 'poster.jpg']) {
+                const altDest = path.join(videoDir, baseName);
+                if (fs.existsSync(altDest)) {
+                  try {
+                    fs.copyFileSync(posterDest, altDest);
+                  } catch {
+                    // ignore overwrite error
+                  }
+                }
+              }
+            }
           }
           try {
-            const sidecarMetaPath = path.join(path.dirname(videoPath), `${videoBase}.cinenas.json`);
+            const sidecarMetaPath = path.join(videoDir, `${videoBase}.cinenas.json`);
             fs.writeFileSync(sidecarMetaPath, JSON.stringify(meta, null, 2), 'utf8');
           } catch {
             // ignore sidecar write errors
