@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowUpDown,
@@ -30,12 +30,23 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { PlayerView } from './components/PlayerView';
 import { PWAInstallButton } from './components/PWAInstallButton';
-import { SettingsView } from './components/SettingsView';
-import { SubtitlesView } from './components/SubtitlesView';
-import { TorrentSearchView } from './components/TorrentSearchView';
-import { TorrentsView } from './components/TorrentsView';
+
+const PlayerView = lazy(() =>
+  import('./components/PlayerView').then((m) => ({ default: m.PlayerView })),
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView })),
+);
+const SubtitlesView = lazy(() =>
+  import('./components/SubtitlesView').then((m) => ({ default: m.SubtitlesView })),
+);
+const TorrentSearchView = lazy(() =>
+  import('./components/TorrentSearchView').then((m) => ({ default: m.TorrentSearchView })),
+);
+const TorrentsView = lazy(() =>
+  import('./components/TorrentsView').then((m) => ({ default: m.TorrentsView })),
+);
 import type {
   AppConfig,
   AuthStatusResponse,
@@ -339,11 +350,11 @@ export default function App() {
     void fetchConfig();
     void fetchLibrary();
     const timer = window.setTimeout(() => {
-      void fetchTorrents();
       void fetchConvertStatus();
       void fetchSubtitleGenStatus();
       void fetchSeriesSubStatus();
-    }, 350);
+      void fetchTorrents(true);
+    }, 1200);
     return () => window.clearTimeout(timer);
   }, [
     authStatus?.authenticated,
@@ -1355,6 +1366,7 @@ export default function App() {
                 src={withMediaToken(posterUrl)}
                 alt={title}
                 loading="lazy"
+                decoding="async"
                 onError={() =>
                   setBrokenPosters((prev) => (posterUrl ? { ...prev, [posterUrl]: true } : prev))
                 }
@@ -1555,6 +1567,7 @@ export default function App() {
               src={withMediaToken(series.posterUrl)}
               alt={series.title}
               loading="lazy"
+              decoding="async"
               onError={() =>
                 setBrokenPosters((prev) =>
                   series.posterUrl ? { ...prev, [series.posterUrl]: true } : prev,
@@ -1711,6 +1724,7 @@ export default function App() {
               src={withMediaToken(item.posterUrl)}
               alt={item.title}
               loading="lazy"
+              decoding="async"
               onError={() =>
                 setBrokenPosters((prev) =>
                   item.posterUrl ? { ...prev, [item.posterUrl]: true } : prev,
@@ -2440,6 +2454,7 @@ export default function App() {
                       <img
                         src={withMediaToken(activeSeries.posterUrl)}
                         alt={activeSeries.title}
+                        decoding="async"
                         onError={() =>
                           setBrokenPosters((prev) =>
                             activeSeries.posterUrl ? { ...prev, [activeSeries.posterUrl]: true } : prev,
@@ -2622,6 +2637,7 @@ export default function App() {
                             <img
                               src={withMediaToken(heroPoster)}
                               alt={heroTitle}
+                              decoding="async"
                               className="hidden sm:block h-44 w-32 shrink-0 rounded-xl border border-white/15 object-cover shadow-2xl"
                             />
                           )}
@@ -3190,82 +3206,93 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'search' && (
-          <TorrentSearchView
-            initialQuery={torrentSearchQuery}
-            initialSearchSeq={torrentSearchSeq}
-            defaultDownloadDir={config.defaultDownloadDir}
-            mediaDirs={config.mediaDirs}
-            filelistConfigured={Boolean(config.filelistUsername && config.hasFilelistPasskey)}
-            onOpenSettings={() => handleSwitchTab('settings')}
-            onAddedTorrent={() => void fetchTorrents(true)}
-            onGoToTorrents={() => handleSwitchTab('torrents')}
-          />
-        )}
+        <Suspense
+          fallback={
+            <div className="flex min-h-[260px] items-center justify-center rounded-2xl border border-white/10 bg-[#131722] text-sm text-slate-300">
+              <div className="flex items-center gap-2.5">
+                <RefreshCw className="h-4 w-4 animate-spin text-red-500" />
+                <span>Se încarcă secțiunea...</span>
+              </div>
+            </div>
+          }
+        >
+          {activeTab === 'search' && (
+            <TorrentSearchView
+              initialQuery={torrentSearchQuery}
+              initialSearchSeq={torrentSearchSeq}
+              defaultDownloadDir={config.defaultDownloadDir}
+              mediaDirs={config.mediaDirs}
+              filelistConfigured={Boolean(config.filelistUsername && config.hasFilelistPasskey)}
+              onOpenSettings={() => handleSwitchTab('settings')}
+              onAddedTorrent={() => void fetchTorrents(true)}
+              onGoToTorrents={() => handleSwitchTab('torrents')}
+            />
+          )}
 
-        {activeTab === 'player' && (
-          <PlayerView
-            item={selectedItem}
-            libraryItems={sortedLibraryItems}
-            nextEpisode={nextEpisodeForPlayer}
-            onSelectItem={(movie) => setSelectedItemId(movie.id)}
-            converterStatus={converterStatus}
-            convertError={convertError}
-            onClearConvertError={() => setConvertError(null)}
-            onConvertVideo={(videoId, deleteOrig) => void handleStartConvert(videoId, deleteOrig)}
-            onCancelConvert={(jobId) => void handleCancelConvert(jobId)}
-            subtitleGenStatus={subtitleGenStatus}
-            subtitleGenError={subtitleGenError}
-            onStartSubtitleGen={(videoId, lang, startAtSec) =>
-              void handleStartSubtitleGen(videoId, lang, startAtSec)
-            }
-            onCancelSubtitleGen={(jobId) => void handleCancelSubtitleGen(jobId)}
-            onRefreshLibrary={() => void fetchLibrary()}
-            onBackToLibrary={() => handleSwitchTab('library')}
-            onOpenSubtitlesTab={() => handleSwitchTab('subtitles')}
-            onDeleteItem={(movie) => openDeleteMovieDialog(movie)}
-          />
-        )}
+          {activeTab === 'player' && (
+            <PlayerView
+              item={selectedItem}
+              libraryItems={sortedLibraryItems}
+              nextEpisode={nextEpisodeForPlayer}
+              onSelectItem={(movie) => setSelectedItemId(movie.id)}
+              converterStatus={converterStatus}
+              convertError={convertError}
+              onClearConvertError={() => setConvertError(null)}
+              onConvertVideo={(videoId, deleteOrig) => void handleStartConvert(videoId, deleteOrig)}
+              onCancelConvert={(jobId) => void handleCancelConvert(jobId)}
+              subtitleGenStatus={subtitleGenStatus}
+              subtitleGenError={subtitleGenError}
+              onStartSubtitleGen={(videoId, lang, startAtSec) =>
+                void handleStartSubtitleGen(videoId, lang, startAtSec)
+              }
+              onCancelSubtitleGen={(jobId) => void handleCancelSubtitleGen(jobId)}
+              onRefreshLibrary={() => void fetchLibrary()}
+              onBackToLibrary={() => handleSwitchTab('library')}
+              onOpenSubtitlesTab={() => handleSwitchTab('subtitles')}
+              onDeleteItem={(movie) => openDeleteMovieDialog(movie)}
+            />
+          )}
 
-        {activeTab === 'torrents' && (
-          <TorrentsView
-            data={torrents}
-            loading={torrentsLoading}
-            onRefresh={() => void fetchTorrents()}
-            onOpenAddModal={() => {
-              setModalErr(null);
-              setShowAddModal(true);
-            }}
-            onOpenSearch={() => handleSwitchTab('search')}
-            defaultDownloadDir={config.defaultDownloadDir}
-          />
-        )}
+          {activeTab === 'torrents' && (
+            <TorrentsView
+              data={torrents}
+              loading={torrentsLoading}
+              onRefresh={() => void fetchTorrents()}
+              onOpenAddModal={() => {
+                setModalErr(null);
+                setShowAddModal(true);
+              }}
+              onOpenSearch={() => handleSwitchTab('search')}
+              defaultDownloadDir={config.defaultDownloadDir}
+            />
+          )}
 
-        {activeTab === 'subtitles' && (
-          <SubtitlesView
-            items={sortedLibraryItems}
-            selectedItemId={selectedItemId}
-            onSelectItemId={setSelectedItemId}
-            hasOpenSubtitlesKey={Boolean(config.openSubtitlesApiKey)}
-            subtitleGenStatus={subtitleGenStatus}
-            subtitleGenError={subtitleGenError}
-            onStartSubtitleGen={(videoId, lang) => void handleStartSubtitleGen(videoId, lang, 0)}
-            onCancelSubtitleGen={(jobId) => void handleCancelSubtitleGen(jobId)}
-            onRefreshSubGenStatus={() => void fetchSubtitleGenStatus()}
-            onRefreshLibrary={() => void fetchLibrary()}
-            onOpenSettings={() => handleSwitchTab('settings')}
-          />
-        )}
+          {activeTab === 'subtitles' && (
+            <SubtitlesView
+              items={sortedLibraryItems}
+              selectedItemId={selectedItemId}
+              onSelectItemId={setSelectedItemId}
+              hasOpenSubtitlesKey={Boolean(config.openSubtitlesApiKey)}
+              subtitleGenStatus={subtitleGenStatus}
+              subtitleGenError={subtitleGenError}
+              onStartSubtitleGen={(videoId, lang) => void handleStartSubtitleGen(videoId, lang, 0)}
+              onCancelSubtitleGen={(jobId) => void handleCancelSubtitleGen(jobId)}
+              onRefreshSubGenStatus={() => void fetchSubtitleGenStatus()}
+              onRefreshLibrary={() => void fetchLibrary()}
+              onOpenSettings={() => handleSwitchTab('settings')}
+            />
+          )}
 
-        {activeTab === 'settings' && (
-          <SettingsView
-            config={config}
-            runningOnNas={library.runningOnNas}
-            authStatus={authStatus}
-            onAuthUpdated={handleAuthUpdated}
-            onSaveConfig={handleSaveConfig}
-          />
-        )}
+          {activeTab === 'settings' && (
+            <SettingsView
+              config={config}
+              runningOnNas={library.runningOnNas}
+              authStatus={authStatus}
+              onAuthUpdated={handleAuthUpdated}
+              onSaveConfig={handleSaveConfig}
+            />
+          )}
+        </Suspense>
       </main>
 
       {/* Fixed Bottom Tab Bar for Mobile (< md) */}

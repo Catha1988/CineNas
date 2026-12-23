@@ -59,7 +59,11 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          globIgnores: ['**/assets/aistudio/**'],
+          globIgnores: [
+            '**/assets/aistudio/**',
+            '**/pwa-512x512.png',
+            '**/pwa-maskable-512x512.png',
+          ],
           navigateFallbackDenylist: [/^\/api\//],
         },
         devOptions: {
