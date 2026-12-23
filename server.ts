@@ -3160,7 +3160,7 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true });
+    res.json({ ok: true, version: '1.1' });
   });
 
   app.get('/api/auth/status', (req: Request, res: Response) => {
@@ -5972,7 +5972,8 @@ async function startServer() {
     }
   });
 
-  // Video Converter (AVI / MKV -> Universal MP4 H.264 + AAC)
+  // Video Converter (AVI / MKV / MOV -> Universal MP4)
+  type ConvertRequestMode = 'auto' | 'remux' | 'transcode';
   interface InternalConversionJob {
     id: string;
     videoId: string;
@@ -5982,7 +5983,13 @@ async function startServer() {
     outputFilename?: string;
     status: 'queued' | 'probing' | 'converting' | 'done' | 'error' | 'cancelled';
     progress: number;
+    requestedMode: ConvertRequestMode;
     mode?: 'remux' | 'transcode';
+    videoCodec?: string;
+    audioCodec?: string;
+    outTimeSec?: number;
+    durationSec?: number;
+    etaSec?: number;
     speed?: string;
     deleteOriginal: boolean;
     cancelRequested?: boolean;
@@ -5993,6 +6000,7 @@ async function startServer() {
 
   let activeConvertJob: InternalConversionJob | null = null;
   let activeFfmpegChild: ChildProcess | null = null;
+  let activeFfmpegKillTimer: NodeJS.Timeout | null = null;
   const convertQueue: InternalConversionJob[] = [];
   const convertHistory: InternalConversionJob[] = [];
 
@@ -6038,20 +6046,43 @@ async function startServer() {
     }
   }
 
-  async function probeMediaFile(filePath: string): Promise<{
+  interface ProbeInfo {
     durationSec: number;
     videoCodec: string;
     pixFmt: string;
     audioCodec: string;
-  }> {
+    width: number;
+    height: number;
+  }
+  const mediaProbeCache = new Map<
+    string,
+    { size: number; mtimeMs: number; info: ProbeInfo }
+  >();
+  const MAX_PROBE_CACHE = 400;
+
+  async function probeMediaFile(filePath: string): Promise<ProbeInfo> {
+    let stat: fs.Stats | null = null;
+    try {
+      stat = fs.statSync(filePath);
+      const cached = mediaProbeCache.get(filePath);
+      if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+        return cached.info;
+      }
+    } catch {
+      return { durationSec: 0, videoCodec: '', pixFmt: '', audioCodec: '', width: 0, height: 0 };
+    }
     try {
       const { stdout } = await execFileAsync(
         resolveFfprobeBin(),
         [
           '-v',
           'error',
+          '-analyzeduration',
+          '10000000',
+          '-probesize',
+          '10000000',
           '-show_entries',
-          'format=duration:stream=codec_type,codec_name,pix_fmt',
+          'format=duration:stream=codec_type,codec_name,pix_fmt,width,height',
           '-of',
           'json',
           filePath,
@@ -6060,20 +6091,101 @@ async function startServer() {
       );
       const parsed = JSON.parse(stdout) as {
         format?: { duration?: string };
-        streams?: Array<{ codec_type?: string; codec_name?: string; pix_fmt?: string }>;
+        streams?: Array<{
+          codec_type?: string;
+          codec_name?: string;
+          pix_fmt?: string;
+          width?: number;
+          height?: number;
+        }>;
       };
       const vStream = parsed.streams?.find((s) => s.codec_type === 'video');
       const aStream = parsed.streams?.find((s) => s.codec_type === 'audio');
       const dur = Number(parsed.format?.duration || 0);
-      return {
+      const info: ProbeInfo = {
         durationSec: Number.isFinite(dur) && dur > 0 ? dur : 0,
         videoCodec: (vStream?.codec_name || '').toLowerCase(),
         pixFmt: (vStream?.pix_fmt || '').toLowerCase(),
         audioCodec: (aStream?.codec_name || '').toLowerCase(),
+        width: Number(vStream?.width || 0),
+        height: Number(vStream?.height || 0),
       };
+      if (stat) {
+        if (mediaProbeCache.size >= MAX_PROBE_CACHE) {
+          const oldest = mediaProbeCache.keys().next().value;
+          if (oldest) mediaProbeCache.delete(oldest);
+        }
+        mediaProbeCache.set(filePath, {
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+          info,
+        });
+      }
+      return info;
     } catch {
-      return { durationSec: 0, videoCodec: '', pixFmt: '', audioCodec: '' };
+      return { durationSec: 0, videoCodec: '', pixFmt: '', audioCodec: '', width: 0, height: 0 };
     }
+  }
+
+  function canCopyVideoForMp4(videoCodec: string): boolean {
+    return videoCodec === 'h264' || videoCodec === 'hevc' || videoCodec === 'h265';
+  }
+
+  function canCopyAudioForMp4(audioCodec: string): boolean {
+    return audioCodec === 'aac' || audioCodec === 'mp3';
+  }
+
+  function classifyConversion(
+    extUpper: string,
+    probe: ProbeInfo,
+  ): {
+    recommendedMode: 'remux' | 'transcode';
+    estimatedSpeed: 'rapid' | 'lent';
+    reason: string;
+  } {
+    const v = (probe.videoCodec || '').toUpperCase() || 'NECUNOSCUT';
+    const a = (probe.audioCodec || '').toUpperCase();
+    const isHevc = probe.videoCodec === 'hevc' || probe.videoCodec === 'h265';
+    const isH264 = probe.videoCodec === 'h264';
+    const audioCopy = canCopyAudioForMp4(probe.audioCodec);
+    const is10Bit = probe.pixFmt.includes('10');
+
+    if (isH264) {
+      return {
+        recommendedMode: 'remux',
+        estimatedSpeed: 'rapid',
+        reason: audioCopy
+          ? `${extUpper} cu H.264 + ${a || 'audio'} → copiere directă MP4 (foarte rapid)`
+          : `${extUpper} cu H.264 + ${a || 'audio'} → păstrează video, convertește audio în AAC`,
+      };
+    }
+    if (isHevc) {
+      return {
+        recommendedMode: 'remux',
+        estimatedSpeed: 'rapid',
+        reason: audioCopy
+          ? `${extUpper} cu HEVC${is10Bit ? ' 10-bit' : ''} + ${a || 'audio'} → remux rapid MP4 (hvc1)`
+          : `${extUpper} cu HEVC${is10Bit ? ' 10-bit' : ''} + ${a || 'audio'} → păstrează video (hvc1), audio AAC`,
+      };
+    }
+    if (!probe.videoCodec) {
+      return {
+        recommendedMode: 'transcode',
+        estimatedSpeed: 'lent',
+        reason: `${extUpper} — codec nedetectat automat, necesită conversie H.264 720p + AAC`,
+      };
+    }
+    return {
+      recommendedMode: 'transcode',
+      estimatedSpeed: 'lent',
+      reason: `${extUpper} cu ${v}${a ? ` + ${a}` : ''} → necesită conversie H.264 720p + AAC`,
+    };
+  }
+
+  function parseFfmpegTimeStr(val: string): number | null {
+    const m = val.trim().match(/^(\d+):(\d{2}):(\d{2}(?:\.\d+)?)$/);
+    if (!m) return null;
+    return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
   }
 
   function toPublicJob(job: InternalConversionJob | null) {
@@ -6087,6 +6199,11 @@ async function startServer() {
       status: job.status,
       progress: job.progress,
       mode: job.mode,
+      videoCodec: job.videoCodec,
+      audioCodec: job.audioCodec,
+      outTimeSec: job.outTimeSec,
+      durationSec: job.durationSec,
+      etaSec: job.etaSec,
       speed: job.speed,
       deleteOriginal: job.deleteOriginal,
       error: job.error,
@@ -6132,15 +6249,25 @@ async function startServer() {
       }
 
       const probe = await probeMediaFile(job.videoPath);
-      const canCopyVideo =
-        probe.videoCodec === 'h264' && (!probe.pixFmt || probe.pixFmt === 'yuv420p');
-      const canCopyAudio = probe.audioCodec === 'aac' || probe.audioCodec === 'mp3';
+      job.videoCodec = probe.videoCodec || undefined;
+      job.audioCodec = probe.audioCodec || undefined;
+      job.durationSec = probe.durationSec > 0 ? probe.durationSec : undefined;
+
+      const isHevc = probe.videoCodec === 'hevc' || probe.videoCodec === 'h265';
+      const wantsRemux =
+        job.requestedMode === 'remux' ||
+        (job.requestedMode === 'auto' && canCopyVideoForMp4(probe.videoCodec));
+      const canCopyVideo = wantsRemux && canCopyVideoForMp4(probe.videoCodec);
+      const canCopyAudio = canCopyAudioForMp4(probe.audioCodec);
 
       job.mode = canCopyVideo ? 'remux' : 'transcode';
       job.status = 'converting';
+      job.startedAt = Date.now();
 
       const args: string[] = [
         '-y',
+        '-fflags',
+        '+genpts',
         '-i',
         job.videoPath,
         '-map',
@@ -6151,24 +6278,31 @@ async function startServer() {
 
       if (canCopyVideo) {
         args.push('-c:v', 'copy');
+        if (isHevc) {
+          // Ensure Apple/Safari/Chrome/Smart TV recognize HEVC inside MP4
+          args.push('-tag:v', 'hvc1');
+        }
       } else {
+        // ARMv7-friendly fast H.264 encode capped at 720p to prevent 20-hour stalls
         args.push(
           '-c:v',
           'libx264',
           '-preset',
           'ultrafast',
           '-crf',
-          '23',
+          '24',
           '-pix_fmt',
           'yuv420p',
           '-profile:v',
           'main',
           '-level',
-          '4.0',
+          '3.1',
+          '-vf',
+          "scale='min(1280,iw)':-2",
           '-maxrate',
-          '4500k',
+          '2500k',
           '-bufsize',
-          '9000k',
+          '5000k',
           '-threads',
           '2',
         );
@@ -6176,11 +6310,20 @@ async function startServer() {
 
       if (canCopyAudio) {
         args.push('-c:a', 'copy');
-      } else {
+      } else if (probe.audioCodec) {
         args.push('-c:a', 'aac', '-b:a', '160k', '-ac', '2');
       }
 
-      args.push('-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', tempOut);
+      args.push(
+        '-avoid_negative_ts',
+        'make_zero',
+        '-movflags',
+        '+faststart',
+        '-progress',
+        'pipe:1',
+        '-nostats',
+        tempOut,
+      );
 
       await new Promise<void>((resolve, reject) => {
         const child = spawn(resolveFfmpegBin(), args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -6188,6 +6331,20 @@ async function startServer() {
 
         let stderrTail = '';
         let stdoutBuf = '';
+        let speedNum = 0;
+
+        const updateOutTime = (sec: number) => {
+          if (!Number.isFinite(sec) || sec < 0) return;
+          job.outTimeSec = Math.round(sec);
+          if (probe.durationSec > 0) {
+            const pct = Math.min(99, Math.max(0, Math.round((sec / probe.durationSec) * 100)));
+            job.progress = pct;
+            if (speedNum > 0.01) {
+              const remSec = Math.max(0, probe.durationSec - sec);
+              job.etaSec = Math.round(remSec / speedNum);
+            }
+          }
+        };
 
         child.stdout?.on('data', (chunk: Buffer) => {
           stdoutBuf += chunk.toString('utf8');
@@ -6196,20 +6353,34 @@ async function startServer() {
           for (const rawLine of lines) {
             const line = rawLine.trim();
             if (line.startsWith('out_time_us=')) {
-              const us = Number(line.slice('out_time_us='.length));
-              if (Number.isFinite(us) && probe.durationSec > 0) {
-                const pct = Math.min(99, Math.max(0, Math.round((us / 1_000_000 / probe.durationSec) * 100)));
-                job.progress = pct;
+              const raw = line.slice('out_time_us='.length).trim();
+              if (raw && raw !== 'N/A') {
+                const us = Number(raw);
+                if (Number.isFinite(us) && us >= 0) updateOutTime(us / 1_000_000);
               }
+            } else if (line.startsWith('out_time_ms=')) {
+              const raw = line.slice('out_time_ms='.length).trim();
+              if (raw && raw !== 'N/A') {
+                // Note: ffmpeg reports microseconds in out_time_ms too on most builds
+                const val = Number(raw);
+                if (Number.isFinite(val) && val >= 0) updateOutTime(val / 1_000_000);
+              }
+            } else if (line.startsWith('out_time=')) {
+              const parsedSec = parseFfmpegTimeStr(line.slice('out_time='.length));
+              if (parsedSec !== null) updateOutTime(parsedSec);
             } else if (line.startsWith('speed=')) {
               const spd = line.slice('speed='.length).trim();
-              if (spd && spd !== 'N/A') job.speed = spd;
+              if (spd && spd !== 'N/A') {
+                job.speed = spd;
+                const parsedSpd = Number(spd.replace(/x$/i, '').trim());
+                if (Number.isFinite(parsedSpd) && parsedSpd > 0) speedNum = parsedSpd;
+              }
             }
           }
         });
 
         child.stderr?.on('data', (chunk: Buffer) => {
-          stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1200);
+          stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1600);
         });
 
         child.on('error', (err) => {
@@ -6217,15 +6388,26 @@ async function startServer() {
         });
 
         child.on('close', (code, signal) => {
+          if (activeFfmpegKillTimer) {
+            clearTimeout(activeFfmpegKillTimer);
+            activeFfmpegKillTimer = null;
+          }
           activeFfmpegChild = null;
-          if (job.cancelRequested || signal === 'SIGTERM') {
+          if (job.cancelRequested || signal === 'SIGTERM' || signal === 'SIGKILL') {
             reject(new Error('Conversie oprită de utilizator'));
             return;
           }
           if (code === 0 && fs.existsSync(tempOut) && fs.statSync(tempOut).size > 0) {
             resolve();
           } else {
-            reject(new Error(stderrTail.trim().split('\n').pop() || `ffmpeg a ieșit cu codul ${code}`));
+            const tailLine = stderrTail
+              .trim()
+              .split('\n')
+              .map((l) => l.trim())
+              .filter(Boolean)
+              .slice(-2)
+              .join(' · ');
+            reject(new Error(tailLine || `ffmpeg a ieșit cu codul ${code}`));
           }
         });
       });
@@ -6236,6 +6418,17 @@ async function startServer() {
       } catch {
         // ignore chmod errors
       }
+
+      if (job.deleteOriginal && path.resolve(finalOut) !== path.resolve(job.videoPath)) {
+        try {
+          fs.unlinkSync(job.videoPath);
+        } catch {
+          // keep original if unlink fails
+        }
+      }
+
+      // Immediately refresh library cache so the new MP4 shows up right away
+      invalidateLibraryCache();
 
       // If matching .ro.srt / .srt exists next to source video, embed it automatically in the new MP4
       try {
@@ -6249,15 +6442,8 @@ async function startServer() {
         // non-fatal
       }
 
-      if (job.deleteOriginal && path.resolve(finalOut) !== path.resolve(job.videoPath)) {
-        try {
-          fs.unlinkSync(job.videoPath);
-        } catch {
-          // keep original if unlink fails
-        }
-      }
-
       job.progress = 100;
+      job.etaSec = 0;
       job.status = 'done';
       job.finishedAt = Date.now();
       recordHistory(job);
@@ -6276,6 +6462,10 @@ async function startServer() {
       job.finishedAt = Date.now();
       recordHistory(job);
     } finally {
+      if (activeFfmpegKillTimer) {
+        clearTimeout(activeFfmpegKillTimer);
+        activeFfmpegKillTimer = null;
+      }
       activeFfmpegChild = null;
       activeConvertJob = null;
       if (convertQueue.length > 0) {
@@ -6412,8 +6602,83 @@ async function startServer() {
     });
   });
 
+  app.get('/api/convert/candidates', async (req: Request, res: Response) => {
+    const cfg = loadConfig();
+    const includeConverted = req.query.includeConverted === '1';
+    const ffmpegAvailable = await isFfmpegInstalled();
+    const { items } = scanLibrary(cfg.mediaDirs);
+
+    const mp4Set = new Set(
+      items
+        .filter((i) => i.ext.toUpperCase() === 'MP4')
+        .map((i) => `${i.folder}/${i.filename.replace(/\.[^.]+$/, '').toLowerCase()}`),
+    );
+
+    const eligible = items.filter((item) => {
+      const extUp = item.ext.toUpperCase();
+      if (extUp === 'MP4' || extUp === 'WEBM') return false;
+      const baseKey = `${item.folder}/${item.filename.replace(/\.[^.]+$/, '').toLowerCase()}`;
+      if (!includeConverted && mp4Set.has(baseKey)) return false;
+      return true;
+    });
+
+    // Probe in small batches of 2 so spinning HDD and 512MB RAM stay responsive
+    const candidates: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < eligible.length; i += 2) {
+      const slice = eligible.slice(i, i + 2);
+      const probed = await Promise.all(
+        slice.map(async (item) => {
+          const absPath = decodeId(item.id);
+          const valid = absPath && isInsideAllowedDirs(absPath, cfg.mediaDirs) && fs.existsSync(absPath);
+          const probe = valid && ffmpegAvailable
+            ? await probeMediaFile(absPath)
+            : { durationSec: 0, videoCodec: '', pixFmt: '', audioCodec: '', width: 0, height: 0 };
+          const cls = classifyConversion(item.ext.toUpperCase(), probe);
+          const baseKey = `${item.folder}/${item.filename.replace(/\.[^.]+$/, '').toLowerCase()}`;
+          return {
+            id: item.id,
+            title: item.title,
+            filename: item.filename,
+            folder: item.folder,
+            ext: item.ext.toUpperCase(),
+            size: item.size,
+            durationSec: probe.durationSec,
+            videoCodec: probe.videoCodec || '',
+            audioCodec: probe.audioCodec || '',
+            width: probe.width,
+            height: probe.height,
+            pixFmt: probe.pixFmt || '',
+            recommendedMode: cls.recommendedMode,
+            reason: cls.reason,
+            estimatedSpeed: cls.estimatedSpeed,
+            hasMp4Sibling: mp4Set.has(baseKey),
+            isQueued: Boolean(absPath && convertQueue.some((j) => j.videoPath === absPath)),
+            isActive: Boolean(absPath && activeConvertJob?.videoPath === absPath),
+          };
+        }),
+      );
+      candidates.push(...probed);
+    }
+
+    // Show fast remux items first, then transcode, alphabetical within group
+    candidates.sort((a, b) => {
+      const aFast = a.recommendedMode === 'remux' ? 0 : 1;
+      const bFast = b.recommendedMode === 'remux' ? 0 : 1;
+      if (aFast !== bFast) return aFast - bFast;
+      return String(a.title).localeCompare(String(b.title), 'ro');
+    });
+
+    res.json({ ffmpegAvailable, candidates });
+  });
+
   app.post('/api/convert/start', async (req: Request, res: Response) => {
-    const { videoId, onlyAvi = false, deleteOriginal = false } = req.body || {};
+    const {
+      videoId,
+      videoIds,
+      onlyAvi = false,
+      mode = 'auto',
+      deleteOriginal = false,
+    } = req.body || {};
     const cfg = loadConfig();
 
     const ffmpegAvailable = await isFfmpegInstalled();
@@ -6423,6 +6688,9 @@ async function startServer() {
       });
       return;
     }
+
+    const requestedMode: ConvertRequestMode =
+      mode === 'remux' || mode === 'transcode' ? mode : 'auto';
 
     const enqueuePath = (itemId: string, absPath: string, title: string): boolean => {
       if (activeConvertJob?.videoPath === absPath) return false;
@@ -6435,6 +6703,7 @@ async function startServer() {
         sourceFilename: path.basename(absPath),
         status: 'queued',
         progress: 0,
+        requestedMode,
         deleteOriginal: Boolean(deleteOriginal),
         startedAt: Date.now(),
       });
@@ -6442,7 +6711,24 @@ async function startServer() {
     };
 
     let queuedCount = 0;
-    if (onlyAvi) {
+    if (Array.isArray(videoIds) && videoIds.length > 0) {
+      const uniqueIds = Array.from(new Set(videoIds.map((id: unknown) => String(id || '')).filter(Boolean)));
+      for (const idStr of uniqueIds) {
+        const absPath = decodeId(idStr);
+        if (!absPath || !isInsideAllowedDirs(absPath, cfg.mediaDirs) || !fs.existsSync(absPath)) {
+          continue;
+        }
+        const ext = path.extname(absPath).toLowerCase();
+        if (!VIDEO_EXTS.has(ext)) continue;
+        if (enqueuePath(idStr, absPath, cleanMovieTitle(path.basename(absPath)))) {
+          queuedCount++;
+        }
+      }
+      if (queuedCount === 0) {
+        res.status(400).json({ error: 'Fișierele selectate sunt deja în coadă sau indisponibile.' });
+        return;
+      }
+    } else if (onlyAvi) {
       const { items } = scanLibrary(cfg.mediaDirs);
       for (const item of items) {
         if (item.ext.toUpperCase() !== 'AVI') continue;
@@ -6503,10 +6789,23 @@ async function startServer() {
     if (activeConvertJob && activeConvertJob.id === jobId) {
       activeConvertJob.cancelRequested = true;
       activeConvertJob.status = 'cancelled';
+      const targetChild = activeFfmpegChild;
       try {
-        activeFfmpegChild?.kill('SIGTERM');
+        targetChild?.kill('SIGTERM');
       } catch {
         // ignore kill failure
+      }
+      if (targetChild) {
+        if (activeFfmpegKillTimer) clearTimeout(activeFfmpegKillTimer);
+        activeFfmpegKillTimer = setTimeout(() => {
+          try {
+            if (activeFfmpegChild === targetChild && targetChild.exitCode === null) {
+              targetChild.kill('SIGKILL');
+            }
+          } catch {
+            // ignore force kill failure
+          }
+        }, 3000);
       }
       res.json({ ok: true });
       return;

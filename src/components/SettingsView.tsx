@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { AppConfig, AuthStatusResponse, RemoteAccessStatus } from '../types';
 import { apiFetch } from '../utils/auth';
+import { APP_VERSION } from '../version';
 
 interface SettingsViewProps {
   config: AppConfig;
@@ -1124,11 +1125,18 @@ systemctl enable --now cinenas
             )}
           </div>
 
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300 font-mono-tabular">
+            <span className="rounded-md border border-white/10 bg-[#0b0f17] px-2 py-0.5 text-amber-300">
+              v{APP_VERSION}
+            </span>
+            {gitStatus?.isGitRepo && (
+              <span className="text-slate-400">
+                Ramură: {gitStatus.branch} · Commit: {gitStatus.commit}
+              </span>
+            )}
+          </div>
           {gitStatus?.isGitRepo ? (
             <div className="space-y-2 text-xs text-slate-400">
-              <p className="font-mono-tabular text-slate-300">
-                Ramură: {gitStatus.branch} · Versiune: {gitStatus.commit}
-              </p>
               <p>
                 După ce salvezi modificările pe GitHub din AI Studio, apasă butonul de mai sus și NAS-ul descarcă, compilează și repornește automat.
               </p>

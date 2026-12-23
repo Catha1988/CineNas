@@ -877,7 +877,7 @@ export function PlayerView({
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="space-y-1.5">
                 <p>
-                  Fișierul este <strong className="font-semibold">{item.ext}</strong> — telefoanele și televizoarele nu redau întotdeauna codec-uri Xvid/AC3/DTS direct. Îl poți converti în <strong className="text-slate-100">MP4 (H.264 + AAC)</strong> ca să meargă pe orice dispozitiv.
+                  Fișierul este <strong className="font-semibold">{item.ext}</strong> — telefoanele și televizoarele nu redau întotdeauna codec-uri Xvid/AC3/DTS direct. Îl poți transforma în <strong className="text-slate-100">MP4 compatibil</strong> (remux rapid pentru H.264/HEVC + audio AAC, sau conversie H.264 720p pentru fișiere vechi).
                 </p>
                 {!ffmpegReady && (
                   <p className="text-xs text-amber-100/80">

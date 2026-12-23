@@ -153,11 +153,37 @@ export interface ConversionJob {
   status: 'queued' | 'probing' | 'converting' | 'done' | 'error' | 'cancelled';
   progress: number;
   mode?: 'remux' | 'transcode';
+  videoCodec?: string;
+  audioCodec?: string;
+  outTimeSec?: number;
+  durationSec?: number;
+  etaSec?: number;
   speed?: string;
   deleteOriginal: boolean;
   error?: string;
   startedAt: number;
   finishedAt?: number;
+}
+
+export interface ConversionCandidate {
+  id: string;
+  title: string;
+  filename: string;
+  folder: string;
+  ext: string;
+  size: number;
+  durationSec: number;
+  videoCodec: string;
+  audioCodec: string;
+  width: number;
+  height: number;
+  pixFmt: string;
+  recommendedMode: 'remux' | 'transcode';
+  reason: string;
+  estimatedSpeed: 'rapid' | 'lent';
+  hasMp4Sibling: boolean;
+  isQueued: boolean;
+  isActive: boolean;
 }
 
 export interface ConverterStatusResponse {

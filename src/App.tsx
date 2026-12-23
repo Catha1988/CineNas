@@ -50,6 +50,7 @@ const TorrentsView = lazy(() =>
 import type {
   AppConfig,
   AuthStatusResponse,
+  ConversionCandidate,
   ConverterStatusResponse,
   LibraryResponse,
   MediaItem,
@@ -159,7 +160,7 @@ export default function App() {
   const [torrentSearchQuery, setTorrentSearchQuery] = useState('');
   const [torrentSearchSeq, setTorrentSearchSeq] = useState(0);
 
-  // Video converter (AVI / MKV -> MP4) state
+  // Video converter (AVI / MKV / MOV -> MP4) state
   const [converterStatus, setConverterStatus] = useState<ConverterStatusResponse>({
     ffmpegAvailable: true,
     activeJob: null,
@@ -170,6 +171,19 @@ export default function App() {
   const [convertFeedback, setConvertFeedback] = useState<string | null>(null);
   const [convertError, setConvertError] = useState<string | null>(null);
   const [lastCompletedJobId, setLastCompletedJobId] = useState<string>('');
+  const [lastFailedJobId, setLastFailedJobId] = useState<string>('');
+  const [showConvertPanel, setShowConvertPanel] = useState(false);
+  const [convertCandidatesLoading, setConvertCandidatesLoading] = useState(false);
+  const [convertCandidates, setConvertCandidates] = useState<ConversionCandidate[]>([]);
+  const [selectedConvertIds, setSelectedConvertIds] = useState<string[]>([]);
+  const [convertModeChoice, setConvertModeChoice] = useState<'auto' | 'transcode'>('auto');
+
+  // Mobile pull-to-refresh state
+  const [pullDist, setPullDist] = useState(0);
+  const [pullRefreshing, setPullRefreshing] = useState(false);
+  const pullStartYRef = useRef<number | null>(null);
+  const pullStartXRef = useRef<number | null>(null);
+  const pullActiveRef = useRef(false);
 
   // AI audio-to-subtitle generator state
   const [subtitleGenStatus, setSubtitleGenStatus] = useState<SubtitleGenStatusResponse>({
@@ -265,13 +279,20 @@ export default function App() {
         if (latestDone && latestDone.id !== lastCompletedJobId) {
           setLastCompletedJobId(latestDone.id);
           setConvertFeedback(`Conversie finalizată: ${latestDone.outputFilename || latestDone.title}`);
-          void fetchLibrary();
+          void fetchLibrary(true);
+        }
+        const latestFail = json.history[0];
+        if (latestFail && latestFail.status === 'error' && latestFail.id !== lastFailedJobId) {
+          setLastFailedJobId(latestFail.id);
+          setConvertError(
+            `Conversie eșuată (${latestFail.sourceFilename}): ${latestFail.error || 'eroare ffmpeg'}`,
+          );
         }
       }
     } catch {
       // ignore status poll errors
     }
-  }, [fetchLibrary, lastCompletedJobId]);
+  }, [fetchLibrary, lastCompletedJobId, lastFailedJobId]);
 
   const fetchSubtitleGenStatus = useCallback(async () => {
     try {
@@ -612,39 +633,100 @@ export default function App() {
     }
   };
 
-  const handleStartConvert = async (videoId: string, deleteOrig = deleteOriginalAfterConvert) => {
+  const formatDurationCompact = (sec?: number) => {
+    if (!sec || !Number.isFinite(sec) || sec <= 0) return '';
+    const total = Math.round(sec);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (h > 0) {
+      return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
+    return `${m}:${String(s).padStart(2, '0')}`;
+  };
+
+  const loadConvertCandidates = useCallback(async (autoSelectAll = false) => {
+    setConvertCandidatesLoading(true);
+    setConvertError(null);
+    try {
+      const res = await apiFetch('/api/convert/candidates');
+      const json = (await res.json()) as {
+        ffmpegAvailable?: boolean;
+        candidates?: ConversionCandidate[];
+        error?: string;
+      };
+      if (!res.ok) throw new Error(json.error || 'Nu am putut detecta fișierele convertibile');
+      const list = Array.isArray(json.candidates) ? json.candidates : [];
+      setConvertCandidates(list);
+      if (autoSelectAll) {
+        setSelectedConvertIds(
+          list.filter((c) => !c.isActive && !c.isQueued).map((c) => c.id),
+        );
+      } else {
+        const validSet = new Set(list.filter((c) => !c.isActive && !c.isQueued).map((c) => c.id));
+        setSelectedConvertIds((prev) => prev.filter((id) => validSet.has(id)));
+      }
+    } catch (err) {
+      setConvertError(err instanceof Error ? err.message : 'Eroare la detectarea fișierelor');
+    } finally {
+      setConvertCandidatesLoading(false);
+    }
+  }, []);
+
+  const handleOpenConvertPanel = async () => {
+    const next = !showConvertPanel;
+    setShowConvertPanel(next);
+    if (next) {
+      await loadConvertCandidates(true);
+    }
+  };
+
+  const handleStartConvert = async (
+    videoId: string,
+    deleteOrig = deleteOriginalAfterConvert,
+    mode: 'auto' | 'remux' | 'transcode' = convertModeChoice,
+  ) => {
     setConvertError(null);
     setConvertFeedback(null);
     try {
       const res = await apiFetch('/api/convert/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ videoId, deleteOriginal: deleteOrig }),
+        body: JSON.stringify({ videoId, deleteOriginal: deleteOrig, mode }),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Nu s-a putut porni conversia');
-      setConvertFeedback('Conversia către MP4 compatibil a început...');
+      setConvertFeedback('Conversia către MP4 a început...');
       void fetchConvertStatus();
     } catch (err) {
       setConvertError(err instanceof Error ? err.message : 'Eroare la pornirea conversiei');
     }
   };
 
-  const handleConvertAllAvi = async () => {
+  const handleConvertSelected = async () => {
+    if (selectedConvertIds.length === 0) return;
     setConvertError(null);
     setConvertFeedback(null);
     try {
       const res = await apiFetch('/api/convert/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ onlyAvi: true, deleteOriginal: deleteOriginalAfterConvert }),
+        body: JSON.stringify({
+          videoIds: selectedConvertIds,
+          mode: convertModeChoice,
+          deleteOriginal: deleteOriginalAfterConvert,
+        }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || 'Nu există fișiere .avi de convertit');
-      setConvertFeedback(`Am pus în coadă ${json.queuedCount || 1} fișiere .avi pentru conversie MP4.`);
+      if (!res.ok) throw new Error(json.error || 'Nu s-a putut porni conversia');
+      setConvertFeedback(
+        `Am pus în coadă ${json.queuedCount || selectedConvertIds.length} fișiere pentru conversie MP4 (${convertModeChoice === 'transcode' ? 'H.264 720p' : 'auto / remux rapid'}).`,
+      );
+      setShowConvertPanel(false);
+      setSelectedConvertIds([]);
       void fetchConvertStatus();
     } catch (err) {
-      setConvertError(err instanceof Error ? err.message : 'Eroare la conversia batch');
+      setConvertError(err instanceof Error ? err.message : 'Eroare la pornirea conversiei batch');
     }
   };
 
@@ -655,7 +737,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ jobId }),
       });
-      void fetchConvertStatus();
+      window.setTimeout(() => void fetchConvertStatus(), 350);
     } catch {
       // ignore cancel failure
     }
@@ -1016,18 +1098,98 @@ export default function App() {
     [torrents.torrents],
   );
 
-  const pendingAviCount = useMemo(() => {
+  const pendingConvertibleCount = useMemo(() => {
     const mp4Set = new Set(
       library.items
         .filter((i) => i.ext.toUpperCase() === 'MP4')
         .map((i) => `${i.folder}/${i.filename.replace(/\.[^.]+$/, '').toLowerCase()}`),
     );
-    return library.items.filter(
-      (i) =>
-        i.ext.toUpperCase() === 'AVI' &&
-        !mp4Set.has(`${i.folder}/${i.filename.replace(/\.[^.]+$/, '').toLowerCase()}`),
-    ).length;
+    return library.items.filter((i) => {
+      const extUp = i.ext.toUpperCase();
+      if (extUp === 'MP4' || extUp === 'WEBM') return false;
+      return !mp4Set.has(`${i.folder}/${i.filename.replace(/\.[^.]+$/, '').toLowerCase()}`);
+    }).length;
   }, [library.items]);
+
+  const handlePullRefresh = useCallback(async () => {
+    if (pullRefreshing) return;
+    setPullRefreshing(true);
+    const minWait = new Promise((r) => window.setTimeout(r, 450));
+    try {
+      await Promise.all([
+        fetchLibrary(true),
+        fetchConvertStatus(),
+        fetchTorrents(true),
+        minWait,
+      ]);
+    } finally {
+      setPullRefreshing(false);
+      setPullDist(0);
+    }
+  }, [pullRefreshing, fetchLibrary, fetchConvertStatus, fetchTorrents]);
+
+  const handleTouchStartPtr = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (
+      pullRefreshing ||
+      activeTab === 'player' ||
+      showAddModal ||
+      deleteDialog ||
+      e.touches.length !== 1 ||
+      window.scrollY > 2
+    ) {
+      pullStartYRef.current = null;
+      pullActiveRef.current = false;
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('input, textarea, select, video, [data-no-ptr="true"]')) {
+      pullStartYRef.current = null;
+      pullActiveRef.current = false;
+      return;
+    }
+    pullStartYRef.current = e.touches[0].clientY;
+    pullStartXRef.current = e.touches[0].clientX;
+    pullActiveRef.current = false;
+  };
+
+  const handleTouchMovePtr = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (pullStartYRef.current === null || pullStartXRef.current === null || pullRefreshing) return;
+    if (window.scrollY > 2) {
+      pullStartYRef.current = null;
+      pullActiveRef.current = false;
+      if (pullDist > 0) setPullDist(0);
+      return;
+    }
+    const dy = e.touches[0].clientY - pullStartYRef.current;
+    const dx = e.touches[0].clientX - pullStartXRef.current;
+    if (!pullActiveRef.current) {
+      if (dy > 10 && Math.abs(dy) > Math.abs(dx) * 1.4) {
+        pullActiveRef.current = true;
+      } else if (dy < -8 || Math.abs(dx) > 14) {
+        pullStartYRef.current = null;
+        return;
+      } else {
+        return;
+      }
+    }
+    if (dy > 0) {
+      setPullDist(Math.min(92, dy * 0.5));
+    } else {
+      setPullDist(0);
+    }
+  };
+
+  const handleTouchEndPtr = () => {
+    if (pullActiveRef.current && pullDist >= 54 && !pullRefreshing) {
+      setPullDist(54);
+      void handlePullRefresh();
+    } else if (!pullRefreshing && pullDist > 0) {
+      setPullDist(0);
+    }
+    pullStartYRef.current = null;
+    pullStartXRef.current = null;
+    pullActiveRef.current = false;
+  };
 
   const handleModalSubmitMagnet = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1966,7 +2128,42 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#090b10] text-slate-100">
+    <div
+      className="min-h-screen bg-[#090b10] text-slate-100"
+      onTouchStart={handleTouchStartPtr}
+      onTouchMove={handleTouchMovePtr}
+      onTouchEnd={handleTouchEndPtr}
+      onTouchCancel={handleTouchEndPtr}
+    >
+      {/* Mobile Pull-to-Refresh indicator */}
+      {(pullDist > 0 || pullRefreshing) && (
+        <div
+          className="pointer-events-none fixed left-1/2 top-2 z-50 -translate-x-1/2 transition-transform duration-150 md:hidden"
+          style={{
+            transform: `translate(-50%, ${Math.max(0, pullDist - 12)}px)`,
+          }}
+        >
+          <div className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-[#131722]/95 px-3.5 py-2 text-xs font-medium text-slate-100 shadow-2xl backdrop-blur">
+            <RefreshCw
+              className={`h-3.5 w-3.5 text-red-500 ${
+                pullRefreshing ? 'animate-spin' : ''
+              }`}
+              style={
+                pullRefreshing
+                  ? undefined
+                  : { transform: `rotate(${Math.min(360, pullDist * 5)}deg)` }
+              }
+            />
+            <span>
+              {pullRefreshing
+                ? 'Se actualizează...'
+                : pullDist >= 54
+                  ? 'Eliberează pentru refresh'
+                  : 'Trage pentru refresh'}
+            </span>
+          </div>
+        </div>
+      )}
       {/* Top Bar: 3 clean zones (Brand — Nav — Actions) */}
       <header className="border-b border-white/10 bg-[#090b10]/95 backdrop-blur md:sticky md:top-0 md:z-30">
         <div className="mx-auto flex h-14 sm:h-16 max-w-7xl items-center justify-between gap-3 sm:gap-8 px-4 sm:px-6">
@@ -2093,7 +2290,7 @@ export default function App() {
                 )}
                 <button
                   type="button"
-                  onClick={() => void fetchLibrary()}
+                  onClick={() => void fetchLibrary(true)}
                   className="inline-flex min-h-[44px] sm:min-h-[34px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl sm:rounded-lg border border-white/10 bg-[#131722] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 whitespace-nowrap"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${libraryLoading ? 'animate-spin' : ''}`} />
@@ -2109,25 +2306,23 @@ export default function App() {
               <p className="text-xs font-medium text-emerald-400">{deleteFeedback}</p>
             )}
 
-            {/* AVI -> MP4 Converter Banner & Live Progress */}
-            {(pendingAviCount > 0 || converterStatus.activeJob || converterStatus.queue.length > 0 || convertError || convertFeedback) && (
+            {/* Smart Auto-Detect MKV / AVI -> MP4 Converter Banner & Selector */}
+            {(pendingConvertibleCount > 0 || converterStatus.activeJob || converterStatus.queue.length > 0 || convertError || convertFeedback) && (
               <div className="space-y-3 rounded-2xl sm:rounded-xl border border-white/10 bg-[#131722] p-4">
-                {pendingAviCount > 0 && !converterStatus.activeJob && (
+                {pendingConvertibleCount > 0 && (
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     <div className="space-y-1">
                       <div className="text-sm font-medium text-slate-100">
-                        Ai {pendingAviCount} {pendingAviCount === 1 ? 'film .avi' : 'filme .avi'} care pot fi convertite în MP4 universal
+                        {pendingConvertibleCount}{' '}
+                        {pendingConvertibleCount === 1
+                          ? 'fișier video non-MP4 detectat'
+                          : 'fișiere video non-MP4 detectate'}{' '}
+                        (.mkv / .avi / .mov)
                       </div>
                       {converterStatus.ffmpegAvailable ? (
-                        <label className="inline-flex min-h-[44px] sm:min-h-0 cursor-pointer items-center gap-2 text-xs text-slate-400 select-none">
-                          <input
-                            type="checkbox"
-                            checked={deleteOriginalAfterConvert}
-                            onChange={(e) => setDeleteOriginalAfterConvert(e.target.checked)}
-                            className="h-4 w-4 rounded border-white/20 bg-[#090b10] accent-red-600 shrink-0"
-                          />
-                          <span>Șterge automat fișierul .avi original după conversie</span>
-                        </label>
+                        <p className="text-xs text-slate-400">
+                          Modul rapid păstrează video-ul H.264/HEVC și transformă doar audio în AAC (1–2 min pe NAS).
+                        </p>
                       ) : (
                         <p className="text-xs text-slate-400">
                           Pentru conversie automată pe NAS instalează o singură dată pe SSH:{' '}
@@ -2138,11 +2333,13 @@ export default function App() {
                     {converterStatus.ffmpegAvailable ? (
                       <button
                         type="button"
-                        onClick={() => void handleConvertAllAvi()}
+                        onClick={() => void handleOpenConvertPanel()}
                         className="inline-flex min-h-[44px] sm:min-h-[36px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-500 whitespace-nowrap shrink-0"
                       >
                         <FileVideo className="h-4 w-4" />
-                        Convertește .avi → MP4 ({pendingAviCount})
+                        {showConvertPanel
+                          ? 'Ascunde lista'
+                          : `Detectează și alege (${pendingConvertibleCount})`}
                       </button>
                     ) : (
                       <button
@@ -2157,21 +2354,181 @@ export default function App() {
                   </div>
                 )}
 
+                {showConvertPanel && (
+                  <div className="space-y-3 rounded-xl border border-white/10 bg-[#090b10] p-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSelectedConvertIds(
+                              convertCandidates
+                                .filter((c) => !c.isActive && !c.isQueued)
+                                .map((c) => c.id),
+                            )
+                          }
+                          className="min-h-[36px] rounded-lg border border-white/15 bg-[#131722] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10"
+                        >
+                          Selectează toate ({convertCandidates.filter((c) => !c.isActive && !c.isQueued).length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedConvertIds([])}
+                          className="min-h-[36px] rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-400 hover:bg-white/5 hover:text-slate-200"
+                        >
+                          Deselectează
+                        </button>
+                        <button
+                          type="button"
+                          disabled={convertCandidatesLoading}
+                          onClick={() => void loadConvertCandidates(false)}
+                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-white/5 disabled:opacity-50"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${convertCandidatesLoading ? 'animate-spin' : ''}`} />
+                          Re-scanează codec-uri
+                        </button>
+                      </div>
+
+                      <select
+                        aria-label="Mod conversie"
+                        value={convertModeChoice}
+                        onChange={(e) => setConvertModeChoice(e.target.value as 'auto' | 'transcode')}
+                        className="min-h-[36px] rounded-lg border border-white/15 bg-[#131722] px-3 py-1.5 text-xs font-medium text-slate-200 focus:border-red-500 focus:outline-none"
+                      >
+                        <option value="auto">Rapid / Auto (recomandat NAS)</option>
+                        <option value="transcode">H.264 720p (compatibilitate maximă)</option>
+                      </select>
+                    </div>
+
+                    {convertCandidatesLoading ? (
+                      <div className="flex items-center gap-2 py-6 text-xs text-slate-400 justify-center">
+                        <RefreshCw className="h-4 w-4 animate-spin text-red-500" />
+                        <span>Se analizează codec-urile cu ffprobe...</span>
+                      </div>
+                    ) : convertCandidates.length === 0 ? (
+                      <p className="py-4 text-center text-xs text-slate-400">
+                        Toate fișierele au deja variantă MP4.
+                      </p>
+                    ) : (
+                      <div className="max-h-72 space-y-1.5 overflow-y-auto pr-1">
+                        {convertCandidates.map((cand) => {
+                          const disabled = cand.isActive || cand.isQueued;
+                          const checked = selectedConvertIds.includes(cand.id);
+                          return (
+                            <label
+                              key={cand.id}
+                              className={`flex items-start gap-3 rounded-lg border p-2.5 text-xs transition-colors ${
+                                disabled
+                                  ? 'border-white/5 bg-white/[0.02] opacity-60'
+                                  : checked
+                                    ? 'cursor-pointer border-red-500/50 bg-red-950/20'
+                                    : 'cursor-pointer border-white/10 bg-[#131722] hover:border-white/25'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                disabled={disabled}
+                                checked={checked}
+                                onChange={() =>
+                                  setSelectedConvertIds((prev) =>
+                                    prev.includes(cand.id)
+                                      ? prev.filter((id) => id !== cand.id)
+                                      : [...prev, cand.id],
+                                  )
+                                }
+                                className="mt-0.5 h-4 w-4 rounded border-white/20 bg-[#090b10] accent-red-600 shrink-0"
+                              />
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-medium text-slate-100 break-all">
+                                    {cand.filename}
+                                  </span>
+                                  <span
+                                    className={`shrink-0 rounded px-1.5 py-0.5 font-mono-tabular text-[10px] font-semibold ${
+                                      cand.isActive
+                                        ? 'bg-red-500/20 text-red-300'
+                                        : cand.isQueued
+                                          ? 'bg-white/10 text-slate-300'
+                                          : cand.recommendedMode === 'remux'
+                                            ? 'bg-emerald-500/15 text-emerald-300'
+                                            : 'bg-amber-500/15 text-amber-300'
+                                    }`}
+                                  >
+                                    {cand.isActive
+                                      ? 'Activ'
+                                      : cand.isQueued
+                                        ? 'În coadă'
+                                        : cand.recommendedMode === 'remux'
+                                          ? 'Remux rapid'
+                                          : 'H.264 720p'}
+                                  </span>
+                                </div>
+                                <div className="font-mono-tabular text-[11px] text-slate-400">
+                                  {cand.ext} · {formatBytes(cand.size)}
+                                  {cand.width > 0 && cand.height > 0 ? ` · ${cand.width}×${cand.height}` : ''}
+                                  {cand.durationSec > 0 ? ` · ${formatDurationCompact(cand.durationSec)}` : ''}
+                                </div>
+                                <p className="text-[11px] text-slate-400">{cand.reason}</p>
+                              </div>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="flex flex-col gap-3 border-t border-white/10 pt-3 sm:flex-row sm:items-center sm:justify-between">
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
+                        <input
+                          type="checkbox"
+                          checked={deleteOriginalAfterConvert}
+                          onChange={(e) => setDeleteOriginalAfterConvert(e.target.checked)}
+                          className="h-4 w-4 rounded border-white/20 bg-[#090b10] accent-red-600 shrink-0"
+                        />
+                        <span>Șterge originalul după conversie reușită</span>
+                      </label>
+                      <button
+                        type="button"
+                        disabled={selectedConvertIds.length === 0}
+                        onClick={() => void handleConvertSelected()}
+                        className="inline-flex min-h-[42px] sm:min-h-[36px] items-center justify-center gap-2 rounded-xl sm:rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <FileVideo className="h-4 w-4" />
+                        Convertește selectate ({selectedConvertIds.length})
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {converterStatus.activeJob && (
-                  <div className="space-y-2">
+                  <div className="space-y-2 border-t border-white/10 pt-3">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <div className="min-w-0">
                         <span className="font-semibold text-red-400">
-                          Conversie MP4 ({converterStatus.activeJob.mode === 'remux' ? 'remux rapid' : 'H.264 + AAC'}):
+                          {converterStatus.activeJob.status === 'probing'
+                            ? 'Se analizează fișierul:'
+                            : converterStatus.activeJob.mode === 'remux'
+                              ? 'Remux rapid MP4 (fără re-encodare video):'
+                              : 'Conversie MP4 (H.264 720p + AAC):'}
                         </span>{' '}
                         <span className="font-medium text-slate-100 break-all">
                           {converterStatus.activeJob.sourceFilename}
                         </span>
+                        {(converterStatus.activeJob.videoCodec || converterStatus.activeJob.audioCodec) && (
+                          <span className="ml-2 font-mono-tabular text-[11px] text-slate-400">
+                            [{(converterStatus.activeJob.videoCodec || '?').toUpperCase()} + {(converterStatus.activeJob.audioCodec || '?').toUpperCase()}]
+                          </span>
+                        )}
                       </div>
                       <div className="flex items-center gap-3 shrink-0">
                         <span className="font-mono-tabular text-slate-200">
                           {converterStatus.activeJob.progress}%
                           {converterStatus.activeJob.speed ? ` · ${converterStatus.activeJob.speed}` : ''}
+                          {converterStatus.activeJob.outTimeSec
+                            ? ` · ${formatDurationCompact(converterStatus.activeJob.outTimeSec)}${converterStatus.activeJob.durationSec ? `/${formatDurationCompact(converterStatus.activeJob.durationSec)}` : ''}`
+                            : ''}
+                          {converterStatus.activeJob.etaSec && converterStatus.activeJob.etaSec > 0
+                            ? ` · ~${formatDurationCompact(converterStatus.activeJob.etaSec)} rămas`
+                            : ''}
                           {converterStatus.queue.length > 0 ? ` · +${converterStatus.queue.length} în coadă` : ''}
                         </span>
                         <button
@@ -2185,10 +2542,20 @@ export default function App() {
                     </div>
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
                       <div
-                        className="h-full bg-red-600 transition-all"
+                        className={`h-full transition-all ${
+                          converterStatus.activeJob.mode === 'remux' ? 'bg-emerald-500' : 'bg-red-600'
+                        }`}
                         style={{ width: `${Math.max(4, converterStatus.activeJob.progress)}%` }}
                       />
                     </div>
+                    {converterStatus.activeJob.mode === 'transcode' &&
+                      converterStatus.activeJob.speed &&
+                      parseFloat(converterStatus.activeJob.speed) > 0 &&
+                      parseFloat(converterStatus.activeJob.speed) < 0.25 && (
+                        <p className="text-[11px] text-amber-300/90">
+                          Viteză mică pe procesorul NAS-ului pentru re-encodare video. Dacă fișierul e H.264/HEVC, apasă „Oprește” și alege modul „Rapid / Auto”.
+                        </p>
+                      )}
                   </div>
                 )}
 
@@ -2196,13 +2563,13 @@ export default function App() {
                   <p className="text-xs font-medium text-emerald-400">{convertFeedback}</p>
                 )}
                 {convertError && (
-                  <div className="flex items-center justify-between gap-2 text-xs font-medium text-red-400">
-                    <span>{convertError}</span>
+                  <div className="flex items-start justify-between gap-2 text-xs font-medium text-red-400">
+                    <span className="break-words">{convertError}</span>
                     <button
                       type="button"
                       onClick={() => setConvertError(null)}
                       aria-label="Închide mesajul"
-                      className="rounded p-1 text-red-300 hover:bg-white/10"
+                      className="rounded p-1 text-red-300 hover:bg-white/10 shrink-0"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
