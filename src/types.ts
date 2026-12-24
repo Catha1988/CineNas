@@ -20,6 +20,16 @@ export interface AudioTrackInfo {
   isDefault?: boolean;
 }
 
+export interface EmbeddedSubtitleInfo {
+  index: number;
+  streamIndex: number;
+  language: string;
+  label: string;
+  title?: string;
+  codec: string;
+  isDefault?: boolean;
+}
+
 export interface MediaItem {
   id: string;
   title: string;

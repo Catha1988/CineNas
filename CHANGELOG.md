@@ -1,5 +1,12 @@
 # Istoric versiuni CineNAS
 
+## v1.6
+- **Fix critic schimbare audio (Node.js 22)**: eliminat `req.on('close')` care oprea instant `ffmpeg` înainte să trimită primul cadru video/audio; acum stream-ul cu audio alternativ (inclusiv **EAC3/Dolby Digital Plus 5.1** din filme AMZN WEB-DL!) merge fluent cu `-c:v copy` și sunet AAC.
+- **Subtitrări încorporate din MKV/MP4**: playerul detectează și afișează acum direct în lista de subtitrări toate subtitrările text din interiorul filmului (`Încorporată: Română`, `Engleză` etc.), extrase rapid cu `ffmpeg` și păstrate în cache RAM.
+- **Auto-transcodare audio EAC3/AC3/DTS** în player pentru Chrome/Android (nu mai rămâne mut sau cu eroare când deschizi direct un `.mkv`).
+- **Detectare îmbunătățită limbi** (`en-us`, `ro-ro`, nume în `title`) + mesaj clar dacă `ffprobe` lipsește pe NAS.
+- **Fix descărcare coperți lipsă**: adăugată sursă de rezervă **IMDb Suggest** (pentru filme noi 2025–2026), fallback automat între surse dacă o imagine dă 404, suprascriere fișiere `.jpg` goale/corupte (`≤512B`) și curățare mai bună a titlurilor (nu mai taie cuvinte precum `Max`, `Web` sau titluri cu cratimă gen `Spider-Man`, nici ani din titlu gen `Wonder Woman 1984`).
+
 ## v1.5
 - **Audio în mai multe limbi în player**:
   - Detectare automată a tuturor pistelor audio (ex: Română, Engleză, Franceză etc.) via `ffprobe` (`GET /api/media/tracks`).

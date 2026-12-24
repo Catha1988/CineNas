@@ -514,7 +514,73 @@ async function lookupCinemetaMetadata(
   return null;
 }
 
-async function lookupTvMazeMetadata(query: string): Promise<StoredMovieMeta | null> {
+async function lookupImdbSuggestMetadata(
+  query: string,
+  preferSeries: boolean,
+  yearHint?: number,
+): Promise<StoredMovieMeta | null> {
+  const clean = query
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!clean) return null;
+  const firstChar = clean[0];
+  try {
+    const res = await fetch(
+      `https://v3.sg.media-imdb.com/suggestion/${encodeURIComponent(firstChar)}/${encodeURIComponent(clean)}.json`,
+      {
+        headers: { 'User-Agent': 'Mozilla/5.0 CineNAS/1.0' },
+        signal: AbortSignal.timeout(5000),
+      },
+    );
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      d?: Array<{
+        id?: string;
+        l?: string;
+        y?: number;
+        qid?: string;
+        q?: string;
+        i?: { imageUrl?: string };
+      }>;
+    };
+    const allowedQids = preferSeries
+      ? new Set(['tvSeries', 'tvMiniSeries', 'tvShort', 'tvSpecial', 'movie', 'tvMovie'])
+      : new Set(['movie', 'tvMovie', 'video', 'short', 'tvSeries', 'tvMiniSeries', 'tvSpecial']);
+    const scored: Array<{ row: NonNullable<typeof json.d>[number]; score: number }> = [];
+    for (const row of json.d || []) {
+      if (!row.id || !/^tt\d+$/i.test(row.id) || !row.l || !row.i?.imageUrl) continue;
+      if (row.qid && !allowedQids.has(row.qid)) continue;
+      let score = scoreTitleMatch(query, row.l, yearHint, row.y);
+      if (score < 380) continue;
+      const isTv = row.qid === 'tvSeries' || row.qid === 'tvMiniSeries';
+      if (preferSeries && isTv) score += 60;
+      if (!preferSeries && (row.qid === 'movie' || row.qid === 'tvMovie')) score += 60;
+      scored.push({ row, score });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    const best = scored[0]?.row;
+    if (!best?.i?.imageUrl || !best.l) return null;
+    // Upscale Amazon/IMDb poster cleanly (~600px wide) without downloading huge 4K JPEGs on 512MB RAM NAS
+    const posterUrl = best.i.imageUrl.replace(/\._V1_.*\.(jpg|jpeg|png)$/i, '._V1_UX600_.$1');
+    return {
+      title: best.l,
+      year: typeof best.y === 'number' && best.y > 1900 ? best.y : undefined,
+      genres: [],
+      posterUrl,
+      imdb: best.id,
+      updatedAt: Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function lookupTvMazeMetadata(
+  query: string,
+  yearHint?: number,
+): Promise<StoredMovieMeta | null> {
   try {
     const res = await fetch(
       `https://api.tvmaze.com/search/shows?q=${encodeURIComponent(query)}`,
@@ -533,14 +599,20 @@ async function lookupTvMazeMetadata(query: string): Promise<StoredMovieMeta | nu
         externals?: { imdb?: string | null };
       };
     }>;
-    const match = rows.find(
-      (r) =>
-        r.show?.name &&
-        isReasonableTitleMatch(query, r.show.name) &&
-        (r.show.image?.original || r.show.image?.medium),
-    ) || rows.find((r) => r.show?.name && isReasonableTitleMatch(query, r.show.name));
+    const scored = rows
+      .map((r) => {
+        if (!r.show?.name) return null;
+        const ym = String(r.show.premiered || '').match(/\d{4}/);
+        const candYear = ym ? Number(ym[0]) : undefined;
+        let score = scoreTitleMatch(query, r.show.name, yearHint, candYear);
+        if (score < 380) return null;
+        if (r.show.image?.original || r.show.image?.medium) score += 40;
+        return { show: r.show, score };
+      })
+      .filter((x): x is { show: NonNullable<(typeof rows)[number]['show']>; score: number } => Boolean(x))
+      .sort((a, b) => b.score - a.score);
 
-    const show = match?.show;
+    const show = scored[0]?.show;
     if (!show || !show.name) return null;
 
     const genres = Array.from(
@@ -573,12 +645,13 @@ async function lookupTvMazeMetadata(query: string): Promise<StoredMovieMeta | nu
 async function lookupItunesMetadata(
   query: string,
   preferSeries: boolean,
+  yearHint?: number,
 ): Promise<StoredMovieMeta | null> {
   const entities = preferSeries ? ['tvShow', 'movie'] : ['movie', 'tvShow'];
   for (const media of entities) {
     try {
       const res = await fetch(
-        `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=${media}&limit=8`,
+        `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=${media}&limit=10`,
         { signal: AbortSignal.timeout(4500) },
       );
       if (!res.ok) continue;
@@ -593,23 +666,30 @@ async function lookupItunesMetadata(
           shortDescription?: string;
         }>;
       };
-      const row = (json.results || []).find((r) => {
-        const candidateName = r.collectionName || r.trackName || '';
-        return candidateName && r.artworkUrl100 && isReasonableTitleMatch(query, candidateName);
-      });
-      if (!row) continue;
+      const scored = (json.results || [])
+        .map((r) => {
+          const candidateName = (r.collectionName || r.trackName || '')
+            .replace(/,\s*Season\s*\d+.*$/i, '')
+            .trim();
+          if (!candidateName || !r.artworkUrl100) return null;
+          const ym = String(r.releaseDate || '').match(/\d{4}/);
+          const candYear = ym ? Number(ym[0]) : undefined;
+          const score = scoreTitleMatch(query, candidateName, yearHint, candYear);
+          if (score < 380) return null;
+          return { row: r, candidateName, candYear, score };
+        })
+        .filter((x): x is { row: NonNullable<typeof json.results>[number]; candidateName: string; candYear: number | undefined; score: number } => Boolean(x))
+        .sort((a, b) => b.score - a.score);
+      const best = scored[0];
+      if (!best) continue;
 
-      const title = (row.collectionName || row.trackName || query)
-        .replace(/,\s*Season\s*\d+.*$/i, '')
-        .trim();
-      const ym = String(row.releaseDate || '').match(/\d{4}/);
-      const genre = row.primaryGenreName ? translateGenre(row.primaryGenreName) : '';
+      const genre = best.row.primaryGenreName ? translateGenre(best.row.primaryGenreName) : '';
       return {
-        title,
-        year: ym ? Number(ym[0]) : undefined,
+        title: best.candidateName,
+        year: best.candYear,
         genres: genre ? [genre] : [],
-        posterUrl: row.artworkUrl100?.replace(/100x100bb/i, '600x600bb'),
-        overview: row.longDescription || row.shortDescription || undefined,
+        posterUrl: best.row.artworkUrl100?.replace(/100x100bb/i, '600x600bb'),
+        overview: best.row.longDescription || best.row.shortDescription || undefined,
         updatedAt: Date.now(),
       };
     } catch {
@@ -678,24 +758,122 @@ async function lookupExpandedMetadata(
   };
   for (const q of candidates) {
     if (preferSeries) {
-      const tv = acceptMeta(await lookupTvMazeMetadata(q));
+      const tv = acceptMeta(await lookupTvMazeMetadata(q, yearHint));
       if (tv) return tv;
       const cmSeries = acceptMeta(await lookupCinemetaMetadata(q, undefined, 'series', yearHint));
       if (cmSeries) return cmSeries;
-      const itunes = acceptMeta(await lookupItunesMetadata(q, true));
+      const imdb = acceptMeta(await lookupImdbSuggestMetadata(q, true, yearHint));
+      if (imdb) return imdb;
+      const itunes = acceptMeta(await lookupItunesMetadata(q, true, yearHint));
       if (itunes) return itunes;
     } else {
       const cm = acceptMeta(await lookupCinemetaMetadata(q, undefined, 'all', yearHint));
       if (cm) return cm;
-      const tv = acceptMeta(await lookupTvMazeMetadata(q));
+      const imdb = acceptMeta(await lookupImdbSuggestMetadata(q, false, yearHint));
+      if (imdb) return imdb;
+      const tv = acceptMeta(await lookupTvMazeMetadata(q, yearHint));
       if (tv) return tv;
-      const itunes = acceptMeta(await lookupItunesMetadata(q, false));
+      const itunes = acceptMeta(await lookupItunesMetadata(q, false, yearHint));
       if (itunes) return itunes;
     }
     const wiki = acceptMeta(await lookupWikipediaMetadata(q));
     if (wiki) return wiki;
   }
   return null;
+}
+
+async function resolveMetadataWithWorkingPoster(
+  rawTitle: string,
+  preferSeries: boolean,
+  yearHint: number | undefined,
+  destPath: string,
+  forceOverwrite: boolean,
+): Promise<{ meta: StoredMovieMeta | null; downloaded: boolean }> {
+  const fullCleanTitle = cleanMovieTitle(rawTitle);
+  const candidates = buildSearchCandidates(fullCleanTitle);
+  const acceptMeta = (meta: StoredMovieMeta | null): StoredMovieMeta | null => {
+    if (!meta?.posterUrl) return null;
+    if (meta.title && scoreTitleMatch(fullCleanTitle, meta.title, yearHint, meta.year) < 380) {
+      return null;
+    }
+    return meta;
+  };
+
+  let bestFallbackMeta: StoredMovieMeta | null = null;
+  const triedUrls = new Set<string>();
+  const tryMeta = async (
+    rawMeta: StoredMovieMeta | null,
+  ): Promise<{ meta: StoredMovieMeta; downloaded: boolean } | null> => {
+    const meta = acceptMeta(rawMeta);
+    if (!meta || !meta.posterUrl) return null;
+    if (!bestFallbackMeta) {
+      bestFallbackMeta = meta;
+    } else {
+      // Merge richer fields (genres/rating/overview/imdb) into fallback meta if missing
+      if ((!bestFallbackMeta.genres || bestFallbackMeta.genres.length === 0) && meta.genres?.length) {
+        bestFallbackMeta = { ...bestFallbackMeta, genres: meta.genres };
+      }
+      if (!bestFallbackMeta.rating && meta.rating) {
+        bestFallbackMeta = { ...bestFallbackMeta, rating: meta.rating };
+      }
+      if (!bestFallbackMeta.overview && meta.overview) {
+        bestFallbackMeta = { ...bestFallbackMeta, overview: meta.overview };
+      }
+      if (!bestFallbackMeta.imdb && meta.imdb) {
+        bestFallbackMeta = { ...bestFallbackMeta, imdb: meta.imdb };
+      }
+    }
+    if (!destPath) {
+      return { meta, downloaded: false };
+    }
+    if (!forceOverwrite && fs.existsSync(destPath)) {
+      try {
+        if (fs.statSync(destPath).size > 512) {
+          return { meta, downloaded: true };
+        }
+      } catch {
+        // re-download
+      }
+    }
+    if (triedUrls.has(meta.posterUrl)) return null;
+    triedUrls.add(meta.posterUrl);
+    const ok = await downloadPosterToFile(meta.posterUrl, destPath);
+    if (ok) {
+      const merged: StoredMovieMeta = {
+        ...meta,
+        genres: meta.genres?.length ? meta.genres : bestFallbackMeta.genres || [],
+        rating: meta.rating || bestFallbackMeta.rating,
+        overview: meta.overview || bestFallbackMeta.overview,
+        imdb: meta.imdb || bestFallbackMeta.imdb,
+      };
+      return { meta: merged, downloaded: true };
+    }
+    return null;
+  };
+
+  for (const q of candidates) {
+    const providers = preferSeries
+      ? [
+          () => lookupTvMazeMetadata(q, yearHint),
+          () => lookupCinemetaMetadata(q, undefined, 'series', yearHint),
+          () => lookupImdbSuggestMetadata(q, true, yearHint),
+          () => lookupItunesMetadata(q, true, yearHint),
+          () => lookupWikipediaMetadata(q),
+        ]
+      : [
+          () => lookupCinemetaMetadata(q, undefined, 'all', yearHint),
+          () => lookupImdbSuggestMetadata(q, false, yearHint),
+          () => lookupTvMazeMetadata(q, yearHint),
+          () => lookupItunesMetadata(q, false, yearHint),
+          () => lookupWikipediaMetadata(q),
+        ];
+
+    for (const runProvider of providers) {
+      const hit = await tryMeta(await runProvider());
+      if (hit) return hit;
+    }
+  }
+  return { meta: bestFallbackMeta, downloaded: false };
 }
 
 async function downloadPosterToFile(imageUrl: string, destPath: string): Promise<boolean> {
@@ -882,25 +1060,51 @@ function cleanMovieTitle(filename: string): string {
   const noExt = filename.replace(/\.[^.]+$/, '');
   let cleaned = noExt
     .replace(/\[[^\]]*\]/g, ' ')
-    .replace(/\((?:19|20)\d{2}\)/g, ' ')
     .replace(/[._]+/g, ' ')
-    .replace(/-\s*[A-Za-z0-9]{2,12}$/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim();
 
-  // Drop release metadata starting at a standalone release year (19xx/20xx) when preceded by a title
-  const yearCut = cleaned.match(/^(.{3,}?)\s+(?:19|20)\d{2}\b.*$/);
-  if (yearCut?.[1]) {
-    cleaned = yearCut[1].trim();
+  // First cut at a release year when followed by release metadata or end of string
+  // (pick the LAST matching release year so titles like "Wonder Woman 1984 2020 1080p" keep "1984")
+  const releaseTailRe =
+    /\b(19\d\d|20\d\d)\b(?=\s*(?:\)|\]|$|(?:19\d\d|20\d\d|2160p|1080p|720p|480p|4k|uhd|fhd|bluray|bdrip|brrip|dvdrip|webrip|web[- ]?dl|webdl|hdtv|hdrip|h\.?264|x264|h\.?265|x265|hevc|xvid|divx|av1|aac|ac3|eac3|dd\+?|ddp|dts|truehd|flac|atmos|hdr|dovi|dolby|10bit|8bit|remux|repack|proper|imax|extended|unrated|multi|dual|dublat|dubbed|subbed|subtitrat|amzn|nf|dsnp|atvp|hulu|max|ro|eng|en)\b))/gi;
+  let lastYearCut = -1;
+  let m: RegExpExecArray | null;
+  while ((m = releaseTailRe.exec(cleaned)) !== null) {
+    if (m.index >= 2) {
+      lastYearCut = m.index;
+      // Keep scanning in case of "Wonder Woman 1984 2020 1080p" or "2026 2026 1080p"
+      const prefix = cleaned.slice(0, m.index).replace(/\(\s*$/, '').trim();
+      if (prefix.length < 2) lastYearCut = -1;
+    }
+  }
+  if (lastYearCut > 0) {
+    cleaned = cleaned.slice(0, lastYearCut).replace(/\(\s*$/, '').trim();
   }
 
+  // Strip parenthesized years left over (e.g. "Movie (2024)")
+  cleaned = cleaned.replace(/\(\s*(?:19|20)\d{2}\s*\)/g, ' ');
+
+  // If no year was present, cut at the first unambiguous quality/source/codec token
+  if (lastYearCut <= 0) {
+    const techCut = cleaned.match(
+      /^(.{2,}?)\s+(?:2160p|1080p|720p|480p|4k|uhd|bluray|bdrip|brrip|dvdrip|webrip|web[- ]?dl|webdl|hdtv|hdrip|remux|imax|h\.?264|x264|h\.?265|x265|hevc|xvid|divx|av1|dd\+[\d.]*|ddp[\d.]*|eac3|ac3|truehd|amzn|dsnp|atvp|hulu|repack|proper|dublat|subtitrat)\b.*$/i,
+    );
+    if (techCut?.[1]) {
+      cleaned = techCut[1].trim();
+    }
+    // Strip trailing release group only if preceded by whitespace (keeps hyphenated titles like Spider-Man, Ant-Man, X-Men)
+    cleaned = cleaned.replace(/\s+-\s*[A-Za-z0-9]{2,14}$/g, ' ');
+  }
+
+  // Remove trailing noise words only when they are release/audio tags, preserving title words like "Mad Max" or "Madame Web"
   cleaned = cleaned
     .replace(
-      /\b(1080p|2160p|720p|480p|4k|uhd|fhd|hd|bluray|bdrip|brrip|dvdrip|webrip|web-dl|webdl|web|hdtv|hdrip|h264|x264|h265|x265|hevc|xvid|divx|av1|aac|ac3|eac3|ddp[\d.]*|dd[\d.]*|dts(?:hd)?|truehd|flac|atmos|hdr10p|hdr10\+|hdr10|hdr|dovi|dolby|vision|dv|10bit|8bit|hybrid|imax|remux|repack|proper|extended|unrated|theatrical|multi|dual|subbed|dubbed|dublat|romana|ro|eng|en|yts|yify|rarbg|amzn|nf|dsnp|atvp|hulu|max|internal|subtitrat)\b/gi,
+      /\b(bluray|bdrip|brrip|dvdrip|webrip|web-dl|webdl|hdtv|hdrip|h264|x264|h265|x265|hevc|xvid|divx|av1|ac3|eac3|ddp[\d.]*|dd[\d.+]*|dts(?:hd)?|truehd|flac|atmos|hdr10p|hdr10\+|hdr10|dovi|dolby|vision|10bit|8bit|remux|repack|proper|dubbed|dublat|romana|yts|yify|rarbg|amzn|dsnp|atvp|hulu|internal|subtitrat)\b/gi,
       ' ',
     )
     .replace(/\(\s*\)/g, ' ')
-    .replace(/\s*[-–—]\s*$/g, '')
+    .replace(/\s*[-–—]+\s*$/g, '')
     .replace(/\s{2,}/g, ' ')
     .trim();
 
@@ -3288,7 +3492,7 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, version: '1.5' });
+    res.json({ ok: true, version: '1.6' });
   });
 
   app.get('/api/auth/status', (req: Request, res: Response) => {
@@ -4083,6 +4287,7 @@ async function startServer() {
     const { items } = scanLibrary(cfg.mediaDirs);
     const store = loadMetadataStore();
     let updated = 0;
+    const missingTitles: string[] = [];
 
     // Group episodes of the same series (Pass 1 + Pass 2 multi-episode folders)
     const groups = new Map<
@@ -4194,13 +4399,6 @@ async function startServer() {
           ? customQuery.trim()
           : group.searchTitle;
 
-      const meta = await lookupExpandedMetadata(queryToUse, group.isSeries, group.yearHint);
-      if (!meta) continue;
-
-      if (group.isSeries) {
-        store[`series:${group.seriesKey}`] = meta;
-      }
-
       const cacheSlug = (
         group.isSeries
           ? `series-${group.seriesKey}`
@@ -4210,17 +4408,26 @@ async function startServer() {
         .replace(/^-|-$/g, '')
         .toLowerCase();
 
-      let downloadedCache = false;
       const cachePosterPath = cacheSlug ? path.join(POSTER_CACHE_DIR, `${cacheSlug}.jpg`) : '';
       const forceOverwritePoster = Boolean(force || customQuery || storedMismatch || looksUnverified);
-      if (meta.posterUrl && cachePosterPath) {
-        if (forceOverwritePoster || !fs.existsSync(cachePosterPath) || fs.statSync(cachePosterPath).size <= 512) {
-          downloadedCache = await downloadPosterToFile(meta.posterUrl, cachePosterPath);
-        } else {
-          downloadedCache = true;
-        }
+
+      const { meta, downloaded: downloadedCache } = await resolveMetadataWithWorkingPoster(
+        queryToUse,
+        group.isSeries,
+        group.yearHint,
+        cachePosterPath,
+        forceOverwritePoster,
+      );
+      if (!meta) {
+        missingTitles.push(group.searchTitle);
+        continue;
       }
 
+      if (group.isSeries) {
+        store[`series:${group.seriesKey}`] = meta;
+      }
+
+      let savedAnyPoster = downloadedCache;
       for (const item of group.items) {
         store[item.id] = meta;
         const key = normalizeTitleKey(item.title);
@@ -4233,18 +4440,31 @@ async function startServer() {
           const videoDir = path.dirname(videoPath);
           const videoBase = path.basename(videoPath, path.extname(videoPath));
           const posterDest = path.join(videoDir, `${videoBase}.jpg`);
-          if (forceOverwritePoster || !fs.existsSync(posterDest)) {
+          let posterFileMissingOrCorrupt = !fs.existsSync(posterDest);
+          if (!posterFileMissingOrCorrupt) {
+            try {
+              posterFileMissingOrCorrupt = fs.statSync(posterDest).size <= 512;
+            } catch {
+              posterFileMissingOrCorrupt = true;
+            }
+          }
+          if (forceOverwritePoster || posterFileMissingOrCorrupt) {
+            let copiedOrDownloaded = false;
             if (downloadedCache && cachePosterPath && fs.existsSync(cachePosterPath)) {
               try {
                 fs.copyFileSync(cachePosterPath, posterDest);
+                copiedOrDownloaded = fs.statSync(posterDest).size > 512;
               } catch {
-                await downloadPosterToFile(meta.posterUrl, posterDest);
+                copiedOrDownloaded = await downloadPosterToFile(meta.posterUrl, posterDest);
               }
             } else {
-              await downloadPosterToFile(meta.posterUrl, posterDest);
+              copiedOrDownloaded = await downloadPosterToFile(meta.posterUrl, posterDest);
             }
-            // Overwrite stale cover.jpg / poster.jpg in dedicated folder if present
-            if (isDedicatedMovieFolder(videoDir, cfg.mediaDirs)) {
+            if (copiedOrDownloaded) {
+              savedAnyPoster = true;
+            }
+            // Overwrite stale/corrupt cover.jpg / poster.jpg in dedicated folder if present
+            if (copiedOrDownloaded && isDedicatedMovieFolder(videoDir, cfg.mediaDirs)) {
               for (const baseName of ['cover.jpg', 'poster.jpg']) {
                 const altDest = path.join(videoDir, baseName);
                 if (fs.existsSync(altDest)) {
@@ -4266,6 +4486,9 @@ async function startServer() {
         }
       }
 
+      if (!savedAnyPoster && !repHasLocalPoster) {
+        missingTitles.push(group.searchTitle);
+      }
       updated += group.items.length;
       // Gently yield event loop between items so streaming and API stay responsive on ARMv7 NAS
       await new Promise((resolve) => setTimeout(resolve, 40));
@@ -4274,8 +4497,11 @@ async function startServer() {
     if (updated > 0) {
       saveMetadataStore(store);
     }
+    if (missingTitles.length > 0) {
+      console.warn('[CineNAS enrich] Nu am găsit/descărcat copertă pentru:', missingTitles.join(', '));
+    }
     const refreshed = scanLibrary(cfg.mediaDirs);
-    res.json({ ok: true, updated, items: refreshed.items });
+    res.json({ ok: true, updated, missingTitles, items: refreshed.items });
     } finally {
       enrichInProgress = false;
     }
@@ -4338,10 +4564,56 @@ async function startServer() {
     isDefault?: boolean;
   }
 
+  interface EmbeddedSubMeta {
+    index: number;
+    streamIndex: number;
+    language: string;
+    label: string;
+    title?: string;
+    codec: string;
+    isDefault?: boolean;
+  }
+
+  const TEXT_SUB_CODECS = new Set([
+    'subrip',
+    'srt',
+    'ass',
+    'ssa',
+    'webvtt',
+    'mov_text',
+    'text',
+  ]);
+
+  function resolveFriendlyLang(rawLang: string, title?: string, fallback?: string): string {
+    const base = rawLang.trim().toLowerCase().split(/[-_]/)[0];
+    if (base && base !== 'und' && AUDIO_LANG_LABELS[base]) {
+      return AUDIO_LANG_LABELS[base];
+    }
+    const lowerTitle = (title || '').toLowerCase();
+    if (/\b(roman(?:ian|a|ă)?|ro[\s_-]*dub|dublat)\b/i.test(lowerTitle)) return 'Română';
+    if (/\b(english|engleza|engleză)\b/i.test(lowerTitle)) return 'Engleză';
+    if (/\b(french|français|franceza|franceză)\b/i.test(lowerTitle)) return 'Franceză';
+    if (/\b(spanish|español|spaniola|spaniolă)\b/i.test(lowerTitle)) return 'Spaniolă';
+    if (/\b(german|deutsch|germana|germană)\b/i.test(lowerTitle)) return 'Germană';
+    if (/\b(italian|italiana|italiană)\b/i.test(lowerTitle)) return 'Italiană';
+    if (/\b(hungarian|magyar|maghiara|maghiară)\b/i.test(lowerTitle)) return 'Maghiară';
+    if (/\b(russian|rusa|rusă)\b/i.test(lowerTitle)) return 'Rusă';
+    if (base && base !== 'und') return base.toUpperCase();
+    return fallback || 'Nedefinită';
+  }
+
   const audioTracksCache = new Map<
     string,
-    { size: number; mtimeMs: number; tracks: AudioTrackMeta[]; durationSec: number }
+    {
+      size: number;
+      mtimeMs: number;
+      tracks: AudioTrackMeta[];
+      embeddedSubtitles: EmbeddedSubMeta[];
+      durationSec: number;
+    }
   >();
+  const embeddedSubCache = new Map<string, string>();
+  const MAX_EMBEDDED_SUB_CACHE = 20;
   const MAX_AUDIO_TRACKS_CACHE = 300;
   let activeAudioStreamChild: ChildProcess | null = null;
   let activeAudioKillTimer: ReturnType<typeof setTimeout> | null = null;
@@ -4379,16 +4651,26 @@ async function startServer() {
 
   async function probeAudioTracks(
     filePath: string,
-  ): Promise<{ tracks: AudioTrackMeta[]; durationSec: number }> {
+  ): Promise<{
+    tracks: AudioTrackMeta[];
+    embeddedSubtitles: EmbeddedSubMeta[];
+    durationSec: number;
+    ffprobeAvailable: boolean;
+  }> {
     let stat: fs.Stats | null = null;
     try {
       stat = fs.statSync(filePath);
       const cached = audioTracksCache.get(filePath);
       if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
-        return { tracks: cached.tracks, durationSec: cached.durationSec };
+        return {
+          tracks: cached.tracks,
+          embeddedSubtitles: cached.embeddedSubtitles,
+          durationSec: cached.durationSec,
+          ffprobeAvailable: true,
+        };
       }
     } catch {
-      return { tracks: [], durationSec: 0 };
+      return { tracks: [], embeddedSubtitles: [], durationSec: 0, ffprobeAvailable: true };
     }
 
     const ffprobeBin = findBinary(
@@ -4401,20 +4683,23 @@ async function startServer() {
         [
           '-v',
           'error',
-          '-select_streams',
-          'a',
+          '-analyzeduration',
+          '10000000',
+          '-probesize',
+          '10000000',
           '-show_entries',
-          'format=duration:stream=index,codec_name,channels:stream_tags=language,title:stream_disposition=default',
+          'format=duration:stream=index,codec_type,codec_name,channels:stream_tags=language,title:stream_disposition=default',
           '-of',
           'json',
           filePath,
         ],
-        { timeout: 12000 },
+        { timeout: 20000 },
       );
       const parsed = JSON.parse(stdout) as {
         format?: { duration?: string };
         streams?: Array<{
           index?: number;
+          codec_type?: string;
           codec_name?: string;
           channels?: number;
           tags?: { language?: string; title?: string };
@@ -4423,17 +4708,20 @@ async function startServer() {
       };
       const dur = Number(parsed.format?.duration || 0);
       const durationSec = Number.isFinite(dur) && dur > 0 ? dur : 0;
-      const tracks: AudioTrackMeta[] = (parsed.streams || []).map((s, idx) => {
+
+      const audioStreams = (parsed.streams || []).filter((s) => s.codec_type === 'audio');
+      const hasExplicitDefaultAudio = audioStreams.some((s) => s.disposition?.default === 1);
+      const tracks: AudioTrackMeta[] = audioStreams.map((s, idx) => {
         const rawLang = String(s.tags?.language || 'und').trim().toLowerCase();
         const title = s.tags?.title ? String(s.tags.title).trim() : undefined;
-        const langName =
-          AUDIO_LANG_LABELS[rawLang] ||
-          (rawLang && rawLang !== 'und' ? rawLang.toUpperCase() : `Pista ${idx + 1}`);
+        const langName = resolveFriendlyLang(rawLang, title, `Pista ${idx + 1}`);
         const ch = Number(s.channels || 0);
-        const chSuffix = ch === 6 ? ' 5.1' : ch === 8 ? ' 7.1' : ch === 2 ? ' Stereo' : ch === 1 ? ' Mono' : '';
-        const label = title && !title.toLowerCase().includes(langName.toLowerCase())
-          ? `${langName} — ${title}${chSuffix}`
-          : `${langName}${chSuffix}`;
+        const chSuffix =
+          ch === 6 ? ' 5.1' : ch === 8 ? ' 7.1' : ch === 2 ? ' Stereo' : ch === 1 ? ' Mono' : '';
+        const label =
+          title && !title.toLowerCase().includes(langName.toLowerCase())
+            ? `${langName} — ${title}${chSuffix}`
+            : `${langName}${chSuffix}`;
         return {
           index: idx,
           streamIndex: Number(s.index ?? idx),
@@ -4442,9 +4730,33 @@ async function startServer() {
           title,
           codec: String(s.codec_name || '').toLowerCase(),
           channels: ch > 0 ? ch : undefined,
-          isDefault: s.disposition?.default === 1 || idx === 0,
+          isDefault: hasExplicitDefaultAudio ? s.disposition?.default === 1 : idx === 0,
         };
       });
+
+      const subStreams = (parsed.streams || []).filter((s) => s.codec_type === 'subtitle');
+      const embeddedSubtitles: EmbeddedSubMeta[] = [];
+      subStreams.forEach((s, subIdx) => {
+        const codec = String(s.codec_name || '').toLowerCase();
+        if (!TEXT_SUB_CODECS.has(codec)) return;
+        const rawLang = String(s.tags?.language || 'und').trim().toLowerCase();
+        const title = s.tags?.title ? String(s.tags.title).trim() : undefined;
+        const langName = resolveFriendlyLang(rawLang, title, `Sub ${subIdx + 1}`);
+        const label =
+          title && !title.toLowerCase().includes(langName.toLowerCase())
+            ? `${langName} — ${title}`
+            : langName;
+        embeddedSubtitles.push({
+          index: subIdx,
+          streamIndex: Number(s.index ?? subIdx),
+          language: rawLang.split(/[-_]/)[0] || 'und',
+          label,
+          title,
+          codec,
+          isDefault: s.disposition?.default === 1,
+        });
+      });
+
       if (stat) {
         if (audioTracksCache.size >= MAX_AUDIO_TRACKS_CACHE) {
           const firstKey = audioTracksCache.keys().next().value;
@@ -4454,12 +4766,19 @@ async function startServer() {
           size: stat.size,
           mtimeMs: stat.mtimeMs,
           tracks,
+          embeddedSubtitles,
           durationSec,
         });
       }
-      return { tracks, durationSec };
-    } catch {
-      return { tracks: [], durationSec: 0 };
+      return { tracks, embeddedSubtitles, durationSec, ffprobeAvailable: true };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      return {
+        tracks: [],
+        embeddedSubtitles: [],
+        durationSec: 0,
+        ffprobeAvailable: code !== 'ENOENT',
+      };
     }
   }
 
@@ -4475,8 +4794,80 @@ async function startServer() {
       res.status(404).json({ error: 'Fișier inexistent' });
       return;
     }
-    const { tracks, durationSec } = await probeAudioTracks(filePath);
-    res.json({ audioTracks: tracks, durationSec });
+    const { tracks, embeddedSubtitles, durationSec, ffprobeAvailable } =
+      await probeAudioTracks(filePath);
+    res.json({
+      audioTracks: tracks,
+      embeddedSubtitles,
+      durationSec,
+      ffprobeAvailable,
+    });
+  });
+
+  app.get('/api/subtitle/embedded', async (req: Request, res: Response) => {
+    const id = String(req.query.id || '');
+    const subIdx = Number(req.query.sub);
+    const offset = Number(req.query.offset || 0) || 0;
+    const cfg = loadConfig();
+    const filePath = decodeId(id);
+    if (
+      !filePath ||
+      !isInsideAllowedDirs(filePath, cfg.mediaDirs) ||
+      !Number.isInteger(subIdx) ||
+      subIdx < 0
+    ) {
+      res.status(403).send('Forbidden');
+      return;
+    }
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(filePath);
+    } catch {
+      res.status(404).send('Not found');
+      return;
+    }
+    const cacheKey = `${filePath}|${stat.size}|${stat.mtimeMs}|${subIdx}`;
+    let srtText = embeddedSubCache.get(cacheKey);
+    if (!srtText) {
+      const ffmpegBin = findBinary(
+        ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/bin/ffmpeg', '/usr/sbin/ffmpeg', '/sbin/ffmpeg'],
+        'ffmpeg',
+      );
+      const lowCmd = wrapLowPriority(ffmpegBin, [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-threads',
+        '1',
+        '-i',
+        filePath,
+        '-map',
+        `0:s:${subIdx}`,
+        '-f',
+        'srt',
+        'pipe:1',
+      ]);
+      try {
+        const { stdout } = await execFileAsync(lowCmd.bin, lowCmd.args, {
+          timeout: 60_000,
+          maxBuffer: 4 * 1024 * 1024,
+          encoding: 'buffer',
+        });
+        srtText = decodeSubtitleBuffer(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout || ''));
+        if (embeddedSubCache.size >= MAX_EMBEDDED_SUB_CACHE) {
+          const oldest = embeddedSubCache.keys().next().value;
+          if (oldest) embeddedSubCache.delete(oldest);
+        }
+        embeddedSubCache.set(cacheKey, srtText);
+      } catch {
+        res.status(502).send('Could not extract embedded subtitle');
+        return;
+      }
+    }
+    const vtt = convertToWebVtt(srtText, offset, true);
+    res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(vtt);
   });
 
   app.get('/api/stream', async (req: Request, res: Response) => {
@@ -4511,6 +4902,10 @@ async function startServer() {
             '-hide_banner',
             '-loglevel',
             'error',
+            '-err_detect',
+            'ignore_err',
+            '-fflags',
+            '+genpts',
             '-threads',
             '1',
           ];
@@ -4529,6 +4924,10 @@ async function startServer() {
             ...(canCopyAudio
               ? ['-c:a', 'copy']
               : ['-c:a', 'aac', '-b:a', '128k', '-ac', '2']),
+            '-avoid_negative_ts',
+            'make_zero',
+            '-max_muxing_queue_size',
+            '1024',
             '-f',
             'mp4',
             '-movflags',
@@ -4538,12 +4937,17 @@ async function startServer() {
           const lowCmd = wrapLowPriority(ffmpegBin, args);
           res.writeHead(200, {
             'Content-Type': 'video/mp4',
+            'Accept-Ranges': 'none',
             'Cache-Control': 'no-store',
           });
           const child = spawn(lowCmd.bin, lowCmd.args, {
-            stdio: ['ignore', 'pipe', 'ignore'],
+            stdio: ['ignore', 'pipe', 'pipe'],
           });
           activeAudioStreamChild = child;
+          let errTail = '';
+          child.stderr?.on('data', (chunk: Buffer) => {
+            errTail = (errTail + chunk.toString('utf8')).slice(-600);
+          });
           child.stdout?.pipe(res);
           const cleanup = () => {
             if (activeAudioStreamChild === child) {
@@ -4556,14 +4960,21 @@ async function startServer() {
               }
             }
           };
-          req.on('close', cleanup);
-          res.on('close', cleanup);
-          child.on('error', () => {
+          // IMPORTANT: In Node.js 20/22 use res.on('close') with !writableEnded — NEVER req.on('close'),
+          // which fires immediately after GET headers and kills ffmpeg before output begins!
+          res.on('close', () => {
+            if (!res.writableEnded) cleanup();
+          });
+          child.on('error', (err) => {
+            console.error('[CineNAS audio stream error]', err.message);
             cleanup();
             if (!res.headersSent) res.status(500).end();
             else res.destroy();
           });
-          child.on('close', () => {
+          child.on('close', (code) => {
+            if (code && code !== 0 && errTail.trim()) {
+              console.error(`[CineNAS audio stream exit ${code}]`, errTail.trim());
+            }
             if (activeAudioStreamChild === child) {
               activeAudioStreamChild = null;
             }

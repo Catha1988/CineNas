@@ -22,6 +22,7 @@ import {
 import type {
   AudioTrackInfo,
   ConverterStatusResponse,
+  EmbeddedSubtitleInfo,
   GeneratedSubtitleCue,
   MediaItem,
   SubtitleGenStatusResponse,
@@ -174,6 +175,28 @@ function pickBestDefaultSubtitle(
   );
 }
 
+const BROWSER_PLAYABLE_AUDIO_CODECS = new Set([
+  'aac',
+  'mp3',
+  'opus',
+  'vorbis',
+  'pcm_u8',
+  'alac',
+]);
+
+function pickBestDefaultEmbeddedSubtitle(
+  subs: EmbeddedSubtitleInfo[],
+): EmbeddedSubtitleInfo | null {
+  if (!subs || subs.length === 0) return null;
+  const isRo = (lang: string) => /^(ro|ron|rum)$/i.test(lang.split(/[-_]/)[0] || '');
+  return (
+    subs.find((s) => isRo(s.language)) ||
+    subs.find((s) => s.isDefault) ||
+    subs[0] ||
+    null
+  );
+}
+
 const ACTIVE_TRACK_LABEL = 'CineNAS Subtitrare';
 
 function trySyncFullscreen(target: FullscreenEl): Promise<void> | null {
@@ -266,8 +289,10 @@ export function PlayerView({
   const [localAiCues, setLocalAiCues] = useState<GeneratedSubtitleCue[]>([]);
   const [localAiBlobUrl, setLocalAiBlobUrl] = useState<string | null>(null);
 
-  // NAS Audio tracks (multi-language)
+  // NAS Audio tracks (multi-language) & embedded subtitles
   const [audioTracks, setAudioTracks] = useState<AudioTrackInfo[]>([]);
+  const [embeddedSubtitles, setEmbeddedSubtitles] = useState<EmbeddedSubtitleInfo[]>([]);
+  const [ffprobeMissing, setFfprobeMissing] = useState<boolean>(false);
   const [selectedAudioIdx, setSelectedAudioIdx] = useState<number>(0);
   const [audioStreamMode, setAudioStreamMode] = useState<boolean>(false);
   const [audioStreamOffsetSec, setAudioStreamOffsetSec] = useState<number>(0);
@@ -307,6 +332,8 @@ export function PlayerView({
     setErrorMsg(null);
     setDurationSec(0);
     setAudioTracks([]);
+    setEmbeddedSubtitles([]);
+    setFfprobeMissing(false);
     setSelectedAudioIdx(0);
     setAudioStreamMode(false);
     setAudioStreamOffsetSec(0);
@@ -341,12 +368,26 @@ export function PlayerView({
     }
 
     let cancelled = false;
-    void apiFetch(`/api/media/tracks?id=${encodeURIComponent(active.id)}`, { timeoutMs: 12000 })
-      .then((res) => (res.ok ? readJsonSafe<{ audioTracks?: AudioTrackInfo[]; durationSec?: number }>(res) : null))
+    void apiFetch(`/api/media/tracks?id=${encodeURIComponent(active.id)}`, { timeoutMs: 20000 })
+      .then((res) =>
+        res.ok
+          ? readJsonSafe<{
+              audioTracks?: AudioTrackInfo[];
+              embeddedSubtitles?: EmbeddedSubtitleInfo[];
+              durationSec?: number;
+              ffprobeAvailable?: boolean;
+            }>(res)
+          : null,
+      )
       .then((data) => {
         if (cancelled || !data) return;
+        if (data.ffprobeAvailable === false) {
+          setFfprobeMissing(true);
+        }
         const tracks = Array.isArray(data.audioTracks) ? data.audioTracks : [];
+        const embSubs = Array.isArray(data.embeddedSubtitles) ? data.embeddedSubtitles : [];
         setAudioTracks(tracks);
+        setEmbeddedSubtitles(embSubs);
         if (typeof data.durationSec === 'number' && data.durationSec > 0) {
           setAudioTotalDurationSec(data.durationSec);
         }
@@ -356,6 +397,27 @@ export function PlayerView({
           const nextIdx =
             pref !== null && tracks.some((t) => t.index === pref) ? pref : defaultIdx;
           setSelectedAudioIdx(nextIdx);
+          const pickedTrack = tracks.find((t) => t.index === nextIdx) || tracks[0];
+          const codecLower = (pickedTrack?.codec || '').toLowerCase();
+          const needsAudioTranscode = Boolean(
+            codecLower && !BROWSER_PLAYABLE_AUDIO_CODECS.has(codecLower),
+          );
+          if (needsAudioTranscode || (!active.browserPlayable && nextIdx !== defaultIdx)) {
+            setAudioStreamMode(true);
+          }
+        }
+        if (embSubs.length > 0) {
+          if (savedSubPref && savedSubPref.startsWith('emb:')) {
+            const prefIdx = Number(savedSubPref.slice(4));
+            if (embSubs.some((s) => s.index === prefIdx)) {
+              setSelectedSubId(savedSubPref);
+            }
+          } else if (active.subtitles.length === 0 && savedSubPref !== 'none') {
+            const bestEmb = pickBestDefaultEmbeddedSubtitle(embSubs);
+            if (bestEmb) {
+              setSelectedSubId(`emb:${bestEmb.index}`);
+            }
+          }
         }
       })
       .catch(() => {
@@ -367,9 +429,9 @@ export function PlayerView({
     };
   }, [currentItemId]);
 
-  // If the currently chosen subtitle track gets deleted from disk, fall back cleanly without overriding user picks
+  // If the currently chosen external subtitle track gets deleted from disk, fall back cleanly without overriding user picks or embedded subs
   useEffect(() => {
-    if (!item || selectedSubId === 'none') return;
+    if (!item || selectedSubId === 'none' || selectedSubId.startsWith('emb:')) return;
     if (item.subtitles.some((s) => s.id === selectedSubId)) return;
     const fallback = pickBestDefaultSubtitle(item.subtitles);
     const nextId = fallback ? fallback.id : 'none';
@@ -420,14 +482,16 @@ export function PlayerView({
         return;
       }
 
-      // Default track on browser-playable file: return to fast zero-CPU native stream
+      // Default track on browser-playable file with browser-playable audio codec: return to fast zero-CPU native stream
       const defaultIdx = audioTracks.find((t) => t.isDefault)?.index ?? 0;
-      if (nextIdx === defaultIdx && item.browserPlayable) {
+      const pickedTrack = audioTracks.find((t) => t.index === nextIdx);
+      const pickedCodec = (pickedTrack?.codec || '').toLowerCase();
+      const codecIsPlayable = !pickedCodec || BROWSER_PLAYABLE_AUDIO_CODECS.has(pickedCodec);
+      if (nextIdx === defaultIdx && item.browserPlayable && codecIsPlayable) {
         setAudioStreamMode(false);
         setAudioStreamOffsetSec(0);
         setPendingSeekSec(currentPos > 1 ? currentPos : null);
-        const picked = audioTracks.find((t) => t.index === nextIdx);
-        if (picked) setStatusMsg(`Audio schimbat pe: ${picked.label}`);
+        if (pickedTrack) setStatusMsg(`Audio schimbat pe: ${pickedTrack.label}`);
         return;
       }
 
@@ -672,6 +736,15 @@ export function PlayerView({
   const trackSrc = useMemo(() => {
     if (item) {
       if (selectedSubId === 'none') return null;
+      if (selectedSubId.startsWith('emb:')) {
+        const subIdx = Number(selectedSubId.slice(4));
+        if (!Number.isInteger(subIdx) || subIdx < 0) return null;
+        return (
+          withMediaToken(
+            `/api/subtitle/embedded?id=${encodeURIComponent(item.id)}&sub=${subIdx}&offset=${effectiveSubOffsetSec.toFixed(1)}`,
+          ) || null
+        );
+      }
       return (
         withMediaToken(
           `/api/subtitle?id=${encodeURIComponent(selectedSubId)}&offset=${effectiveSubOffsetSec.toFixed(1)}&v=${liveSubRevision}`,
@@ -680,6 +753,15 @@ export function PlayerView({
     }
     return localSubBlobUrl || localAiBlobUrl;
   }, [item, selectedSubId, effectiveSubOffsetSec, liveSubRevision, localSubBlobUrl, localAiBlobUrl]);
+
+  const activeTrackLang = useMemo(() => {
+    if (!item || selectedSubId === 'none') return 'ro';
+    if (selectedSubId.startsWith('emb:')) {
+      const subIdx = Number(selectedSubId.slice(4));
+      return embeddedSubtitles.find((s) => s.index === subIdx)?.language || 'ro';
+    }
+    return item.subtitles.find((s) => s.id === selectedSubId)?.lang || 'ro';
+  }, [item, selectedSubId, embeddedSubtitles]);
 
   const syncNativeTrackModes = useCallback(() => {
     const el = videoRef.current;
@@ -1192,7 +1274,7 @@ export function PlayerView({
                     key={trackSrc}
                     kind="subtitles"
                     src={trackSrc}
-                    srcLang="ro"
+                    srcLang={activeTrackLang}
                     label={ACTIVE_TRACK_LABEL}
                     default
                   />
@@ -1349,11 +1431,30 @@ export function PlayerView({
                 className="min-h-[40px] sm:min-h-[36px] flex-1 min-w-[180px] rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-3 py-1.5 text-sm text-slate-100 focus:border-red-500 focus:outline-none"
               >
                 <option value="none">Fără subtitrare</option>
-                {item.subtitles.map((sub) => (
-                  <option key={sub.id} value={sub.id}>
-                    {sub.label}
-                  </option>
-                ))}
+                {item.subtitles.length > 0 && embeddedSubtitles.length > 0 ? (
+                  <optgroup label="Externe (.srt / .vtt)">
+                    {item.subtitles.map((sub) => (
+                      <option key={sub.id} value={sub.id}>
+                        {sub.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                ) : (
+                  item.subtitles.map((sub) => (
+                    <option key={sub.id} value={sub.id}>
+                      {sub.label}
+                    </option>
+                  ))
+                )}
+                {embeddedSubtitles.length > 0 && (
+                  <optgroup label="Încorporate în film">
+                    {embeddedSubtitles.map((sub) => (
+                      <option key={`emb:${sub.index}`} value={`emb:${sub.index}`}>
+                        {sub.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
               </select>
 
               <button
@@ -1404,6 +1505,14 @@ export function PlayerView({
             </div>
           )}
         </div>
+
+        {ffprobeMissing && item && (
+          <div className="rounded-xl border border-amber-500/25 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
+            Nu pot detecta pistele audio și subtitrările încorporate: lipsește{' '}
+            <code className="text-white">ffprobe/ffmpeg</code> pe NAS (rulează:{' '}
+            <code className="text-white">apt-get update && apt-get install -y ffmpeg</code>).
+          </div>
+        )}
 
         {(statusMsg || errorMsg) && (
           <div className="px-1">
