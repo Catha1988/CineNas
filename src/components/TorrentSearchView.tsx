@@ -16,7 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import type { TorrentSearchItem, TorrentSearchResponse } from '../types';
-import { apiFetch } from '../utils/auth';
+import { apiFetch, readJsonSafe } from '../utils/auth';
 import { formatBytes } from '../utils/format';
 
 interface TorrentSearchViewProps {
@@ -110,14 +110,21 @@ export function TorrentSearchView({
         const roParam = useRoOnly ? '&roAudioOnly=1' : '';
         const res = await apiFetch(
           `/api/torrents/search?q=${encodeURIComponent(trimmed)}&category=${encodeURIComponent(cat)}${roParam}`,
+          { timeoutMs: 18000 },
         );
-        const json = (await res.json()) as TorrentSearchResponse;
+        const json = await readJsonSafe<TorrentSearchResponse>(res);
         if (!res.ok) throw new Error(json.error || 'Eroare la căutarea pe torrent');
         setResults(json.results || []);
         setSourcesChecked(json.sourcesChecked || []);
         setFilelistWarning(json.filelistWarning || null);
       } catch (err) {
-        setSearchError(err instanceof Error ? err.message : 'Nu s-a putut efectua căutarea');
+        const msg =
+          err instanceof Error
+            ? err.name === 'AbortError'
+              ? 'Căutarea a durat prea mult (timeout). Verifică conexiunea NAS-ului și reîncearcă.'
+              : err.message
+            : 'Nu s-a putut efectua căutarea';
+        setSearchError(msg);
         setResults([]);
       } finally {
         setSearching(false);
@@ -179,7 +186,7 @@ export function TorrentSearchView({
           imdb: item.imdb,
         }),
       });
-      const json = (await res.json()) as { ok?: boolean; savedDir?: string; error?: string };
+      const json = await readJsonSafe<{ ok?: boolean; savedDir?: string; error?: string }>(res);
       if (!res.ok) throw new Error(json.error || 'Transmission nu a putut porni descărcarea');
       setAddedDirs((prev) => ({
         ...prev,

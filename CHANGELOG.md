@@ -1,5 +1,11 @@
 # Istoric versiuni CineNAS
 
+## v1.4
+- **Fix `Unexpected end of JSON input` la căutare și alte cereri**:
+  - Eliminat middleware-ul asincron `res.json` gzip (care putea trimite răspunsuri goale/întrerupte prin Tailscale HTTPS), păstrând compresia gzip stabilă pentru `/api/library` și fișierele statice.
+  - Tratare sigură `try/catch` în `/api/torrents/search`, parsare text sigură pentru FileList.io, handler global JSON de erori și protecție `unhandledRejection` în `server.ts`.
+  - Helper `readJsonSafe()` și timeout clar pe căutare torrente (mesaje clare în română în loc de `Unexpected end of JSON input`).
+
 ## v1.3
 - **Fix deconectări în timpul procesării (NAS 512MB RAM / dual-core ARMv7)**:
   - Toate procesele grele (`ffmpeg`, `whisper`, `npm install`, `vite build`) rulează acum cu prioritate minimă CPU și disk (`nice -n 19` + `ionice -c 3`) și un singur thread (`-threads 1` / `-t 1`), lăsând mereu un nucleu și disk-ul libere pentru interfață, streaming, Tailscale și SSH.

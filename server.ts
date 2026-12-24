@@ -3275,46 +3275,11 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '25mb' }));
 
-  app.use((req: Request, res: Response, next: NextFunction) => {
+  app.use((_req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
-
-    const acceptEnc = String(req.headers['accept-encoding'] || '');
-    const isMediaPath =
-      req.path.startsWith('/api/stream') ||
-      req.path.startsWith('/api/poster') ||
-      req.path.startsWith('/api/subtitle');
-    if (req.method === 'GET' && !isMediaPath && acceptEnc.includes('gzip')) {
-      const origJson = res.json.bind(res);
-      res.json = (body: unknown) => {
-        if (res.headersSent || res.statusCode === 204 || res.statusCode === 304) {
-          return origJson(body);
-        }
-        try {
-          const jsonStr = JSON.stringify(body);
-          if (jsonStr && jsonStr.length > 1024 && jsonStr.length < 512 * 1024) {
-            zlib.gzip(jsonStr, { level: 4 }, (err, compressed) => {
-              if (res.headersSent) return;
-              if (err || !compressed) {
-                origJson(body);
-                return;
-              }
-              res.setHeader('Content-Type', 'application/json; charset=utf-8');
-              res.setHeader('Content-Encoding', 'gzip');
-              res.setHeader('Vary', 'Accept-Encoding');
-              res.send(compressed);
-            });
-            return res;
-          }
-        } catch {
-          // fallback to uncompressed JSON
-        }
-        return origJson(body);
-      };
-    }
-
     next();
   });
 
@@ -3323,7 +3288,7 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, version: '1.3' });
+    res.json({ ok: true, version: '1.4' });
   });
 
   app.get('/api/auth/status', (req: Request, res: Response) => {
@@ -5577,6 +5542,7 @@ async function startServer() {
   });
 
   app.get('/api/torrents/search', async (req: Request, res: Response) => {
+    try {
     const q = String(req.query.q || '').trim();
     const category = String(req.query.category || 'all');
     const roAudioOnly = req.query.roAudioOnly === '1' || req.query.roAudioOnly === 'true';
@@ -5694,7 +5660,12 @@ async function startServer() {
           return [];
         }
 
-        const payload = (await r.json()) as
+        const rawBody = (await r.text()).trim();
+        if (!rawBody) {
+          filelistWarning = 'FileList.io a trimis un răspuns gol. Încearcă din nou peste câteva secunde.';
+          return [];
+        }
+        let payload:
           | Array<{
               id?: number;
               name?: string;
@@ -5707,6 +5678,14 @@ async function startServer() {
               freeleech?: number | boolean;
             }>
           | { error?: string };
+        try {
+          payload = JSON.parse(rawBody);
+        } catch {
+          filelistWarning = /cloudflare|just a moment|attention required|cf-ray/i.test(rawBody)
+            ? 'FileList.io este blocat temporar de protecția Cloudflare.'
+            : 'FileList.io a trimis un răspuns invalid. Încearcă din nou.';
+          return [];
+        }
 
         if (!Array.isArray(payload)) {
           if (payload && typeof payload.error === 'string' && payload.error.trim()) {
@@ -6080,6 +6059,16 @@ async function startServer() {
       filelistConfigured,
       filelistWarning,
     });
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(502).json({
+          error:
+            err instanceof Error && err.message
+              ? `Căutarea a eșuat temporar: ${err.message}`
+              : 'Căutarea a eșuat temporar. Reîncearcă.',
+        });
+      }
+    }
   });
 
   app.post('/api/torrents/add', async (req: Request, res: Response) => {
@@ -8085,6 +8074,10 @@ async function startServer() {
     });
   });
 
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'Endpoint API inexistent.' });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -8237,6 +8230,13 @@ async function startServer() {
     });
   }
 
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[CineNAS error]', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Eroare internă temporară pe server.' });
+    }
+  });
+
   const port = Number(process.env.PORT || 3000);
   const httpServer = app.listen(port, '0.0.0.0', () => {
     console.log(`CineNAS server running on http://0.0.0.0:${port}`);
@@ -8271,6 +8271,9 @@ async function startServer() {
   };
   process.once('SIGTERM', handleShutdownSignal);
   process.once('SIGINT', handleShutdownSignal);
+  process.on('unhandledRejection', (reason) => {
+    console.error('[CineNAS unhandledRejection]', reason);
+  });
 }
 
 startServer();

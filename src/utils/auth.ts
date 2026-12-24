@@ -38,6 +38,23 @@ export interface ApiFetchInit extends RequestInit {
   timeoutMs?: number;
 }
 
+export async function readJsonSafe<T = unknown>(res: Response): Promise<T> {
+  const raw = await res.text();
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(
+      `Serverul a trimis un răspuns gol (HTTP ${res.status}). Verifică dacă CineNAS rulează și reîncearcă.`,
+    );
+  }
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    throw new Error(
+      `Răspuns invalid de la server (HTTP ${res.status}). Conexiunea a fost întreruptă temporar — reîncearcă.`,
+    );
+  }
+}
+
 export async function apiFetch(input: RequestInfo | URL, init?: ApiFetchInit): Promise<Response> {
   const { timeoutMs, signal: externalSignal, ...rest } = init || {};
   const headers = new Headers(rest.headers || {});
