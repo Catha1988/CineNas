@@ -17,3 +17,4 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
 }
 
 createRoot(document.getElementById('root')!).render(<App />);
+(window as Window & { __CINENAS_MOUNTED__?: boolean }).__CINENAS_MOUNTED__ = true;

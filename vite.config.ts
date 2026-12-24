@@ -64,7 +64,7 @@ export default defineConfig(() => {
             '**/pwa-512x512.png',
             '**/pwa-maskable-512x512.png',
           ],
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/tv\b/],
         },
         devOptions: {
           enabled: true,

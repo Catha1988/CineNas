@@ -1,5 +1,9 @@
 # Istoric versiuni CineNAS
 
+## v1.7
+- **Suport complet Smart TV (Samsung Tizen / LG webOS mai vechi)**: adăugată interfața ultra-ușoară **`/tv`** în HTML/CSS/ES5 clasic (fără dependențe moderne) cu autentificare, bibliotecă, seriale, player video HTML5, selectare audio multi-limbă, subtitrări externe + încorporate, sync `±0.5s`, mărime text, reluare automată și navigare cu telecomanda.
+- **Redirecționare automată de pe TV**: televizoarele vechi care rămâneau blocate pe ecranul negru `CineNAS` sunt trimise automat pe `/tv` (direct de pe server după User-Agent, prin `<script nomodule>` sau dacă interfața modernă nu pornește în 4 secunde). Poți reveni oricând la varianta completă cu butonul **„Versiunea completă”**.
+
 ## v1.6
 - **Fix critic schimbare audio (Node.js 22)**: eliminat `req.on('close')` care oprea instant `ffmpeg` înainte să trimită primul cadru video/audio; acum stream-ul cu audio alternativ (inclusiv **EAC3/Dolby Digital Plus 5.1** din filme AMZN WEB-DL!) merge fluent cu `-c:v copy` și sunet AAC.
 - **Subtitrări încorporate din MKV/MP4**: playerul detectează și afișează acum direct în lista de subtitrări toate subtitrările text din interiorul filmului (`Încorporată: Română`, `Engleză` etc.), extrase rapid cu `ffmpeg` și păstrate în cache RAM.

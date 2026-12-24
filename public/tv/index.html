@@ -1,0 +1,1216 @@
+<!DOCTYPE html>
+<html lang="ro">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CineNAS TV</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: #090b10;
+      color: #f1f5f9;
+      font-family: Arial, Helvetica, sans-serif;
+      font-size: 18px;
+      line-height: 1.4;
+    }
+    a { color: #f87171; text-decoration: none; }
+    .topbar {
+      background-color: #111520;
+      border-bottom: 1px solid #232a3b;
+      padding: 14px 24px;
+      overflow: hidden;
+    }
+    .brand {
+      float: left;
+      font-size: 24px;
+      font-weight: bold;
+      color: #ffffff;
+      line-height: 44px;
+    }
+    .brand-dot {
+      display: inline-block;
+      width: 12px;
+      height: 12px;
+      background-color: #dc2626;
+      border-radius: 999px;
+      margin-right: 10px;
+      vertical-align: middle;
+    }
+    .brand-badge {
+      display: inline-block;
+      margin-left: 8px;
+      font-size: 13px;
+      font-weight: bold;
+      color: #f87171;
+      border: 1px solid #7f1d1d;
+      background-color: #2b1114;
+      padding: 2px 7px;
+      border-radius: 4px;
+      vertical-align: middle;
+    }
+    .top-actions {
+      float: right;
+      line-height: 44px;
+    }
+    .btn {
+      display: inline-block;
+      background-color: #1e2536;
+      color: #f1f5f9;
+      border: 2px solid #2e374d;
+      border-radius: 8px;
+      padding: 9px 16px;
+      font-size: 16px;
+      font-weight: bold;
+      cursor: pointer;
+      margin-left: 8px;
+      margin-bottom: 6px;
+      vertical-align: middle;
+    }
+    .btn-primary {
+      background-color: #dc2626;
+      border-color: #dc2626;
+      color: #ffffff;
+    }
+    .btn-active {
+      background-color: #dc2626;
+      border-color: #f87171;
+      color: #ffffff;
+    }
+    .btn:focus, .btn:hover,
+    .card:focus, .card:hover,
+    input:focus, select:focus {
+      outline: 3px solid #ef4444;
+      outline-offset: 2px;
+      border-color: #ef4444;
+    }
+    .container {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 20px 24px 40px 24px;
+    }
+    .clear { clear: both; }
+    .hidden { display: none; }
+
+    /* Login card */
+    .login-box {
+      max-width: 440px;
+      margin: 60px auto;
+      background-color: #131722;
+      border: 1px solid #262e42;
+      border-radius: 12px;
+      padding: 28px;
+    }
+    .login-box h1 {
+      margin: 0 0 8px 0;
+      font-size: 24px;
+    }
+    .login-box p {
+      margin: 0 0 20px 0;
+      color: #94a3b8;
+      font-size: 15px;
+    }
+    .field {
+      margin-bottom: 14px;
+    }
+    .field label {
+      display: block;
+      font-size: 15px;
+      color: #cbd5e1;
+      margin-bottom: 6px;
+    }
+    .field input {
+      width: 100%;
+      padding: 12px 14px;
+      font-size: 18px;
+      color: #ffffff;
+      background-color: #090b10;
+      border: 2px solid #2e374d;
+      border-radius: 8px;
+    }
+    .error-msg {
+      color: #fca5a5;
+      background-color: #3a1216;
+      border: 1px solid #7f1d1d;
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin: 12px 0;
+      font-size: 15px;
+    }
+    .status-msg {
+      color: #86efac;
+      margin: 10px 0;
+      font-size: 15px;
+    }
+
+    /* Controls bar */
+    .controls {
+      margin-bottom: 18px;
+      overflow: hidden;
+    }
+    .search-input {
+      width: 300px;
+      max-width: 100%;
+      padding: 10px 14px;
+      font-size: 17px;
+      color: #ffffff;
+      background-color: #131722;
+      border: 2px solid #2e374d;
+      border-radius: 8px;
+      vertical-align: middle;
+      margin-right: 10px;
+      margin-bottom: 6px;
+    }
+    .section-title {
+      font-size: 20px;
+      font-weight: bold;
+      margin: 0 0 14px 0;
+      color: #e2e8f0;
+    }
+    .muted {
+      color: #94a3b8;
+      font-size: 15px;
+    }
+
+    /* Classic inline-block grid (compatible with Chromium 38+ / Tizen 2.3+) */
+    .grid {
+      font-size: 0;
+      margin-left: -10px;
+      margin-right: -10px;
+    }
+    .grid-cell {
+      display: inline-block;
+      vertical-align: top;
+      width: 25%;
+      padding: 0 10px 20px 10px;
+      font-size: 16px;
+    }
+    @media (max-width: 1024px) {
+      .grid-cell { width: 33.3333%; }
+    }
+    @media (max-width: 680px) {
+      .grid-cell { width: 50%; }
+    }
+    .card {
+      background-color: #131722;
+      border: 2px solid #232a3b;
+      border-radius: 10px;
+      overflow: hidden;
+      cursor: pointer;
+    }
+    .poster-wrap {
+      width: 100%;
+      height: 0;
+      padding-bottom: 145%;
+      position: relative;
+      background-color: #1b2232;
+    }
+    .poster-img {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      border: 0;
+      display: block;
+    }
+    .poster-placeholder {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      padding: 20px 14px;
+      color: #94a3b8;
+      font-size: 16px;
+      font-weight: bold;
+      text-align: center;
+      padding-top: 50%;
+    }
+    .card-body {
+      padding: 10px 12px;
+    }
+    .card-title {
+      font-size: 16px;
+      font-weight: bold;
+      color: #f8fafc;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .card-meta {
+      font-size: 13px;
+      color: #94a3b8;
+      margin-top: 4px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .tag {
+      display: inline-block;
+      background-color: #263047;
+      color: #cbd5e1;
+      font-size: 12px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      margin-right: 5px;
+    }
+    .tag-ro {
+      background-color: #14532d;
+      color: #bbf7d0;
+    }
+
+    /* Episode list */
+    .ep-row {
+      background-color: #131722;
+      border: 2px solid #232a3b;
+      border-radius: 8px;
+      padding: 14px 16px;
+      margin-bottom: 10px;
+      cursor: pointer;
+      overflow: hidden;
+    }
+    .ep-row:focus, .ep-row:hover {
+      outline: 3px solid #ef4444;
+      outline-offset: 2px;
+      border-color: #ef4444;
+    }
+    .ep-title {
+      float: left;
+      font-size: 18px;
+      font-weight: bold;
+      color: #f8fafc;
+    }
+    .ep-meta {
+      float: right;
+      font-size: 14px;
+      color: #94a3b8;
+    }
+
+    /* Player */
+    .player-wrap {
+      background-color: #000000;
+      border: 2px solid #232a3b;
+      border-radius: 10px;
+      overflow: hidden;
+      margin-bottom: 14px;
+    }
+    #tv-video {
+      width: 100%;
+      max-height: 70vh;
+      background-color: #000000;
+      display: block;
+    }
+    .player-panel {
+      background-color: #131722;
+      border: 1px solid #232a3b;
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin-bottom: 14px;
+    }
+    .player-row {
+      margin-bottom: 10px;
+    }
+    .player-row:last-child {
+      margin-bottom: 0;
+    }
+    .player-label {
+      display: inline-block;
+      color: #94a3b8;
+      font-size: 15px;
+      margin-right: 8px;
+      vertical-align: middle;
+    }
+    .tv-select {
+      padding: 9px 12px;
+      font-size: 16px;
+      color: #ffffff;
+      background-color: #090b10;
+      border: 2px solid #2e374d;
+      border-radius: 8px;
+      max-width: 380px;
+      vertical-align: middle;
+      margin-right: 12px;
+      margin-bottom: 6px;
+    }
+    video::cue {
+      background-color: rgba(0, 0, 0, 0.85);
+      color: #ffffff;
+    }
+    .sub-sm video::cue { font-size: 16px; }
+    .sub-md video::cue { font-size: 24px; }
+    .sub-lg video::cue { font-size: 32px; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>CineNAS<span class="brand-badge">TV</span>
+    </div>
+    <div class="top-actions">
+      <button type="button" id="btn-home" class="btn hidden">Bibliotecă</button>
+      <button type="button" id="btn-refresh" class="btn hidden">Reîncarcă</button>
+      <a href="/?desktop=1" class="btn">Versiunea completă</a>
+      <button type="button" id="btn-logout" class="btn hidden">Ieșire</button>
+    </div>
+    <div class="clear"></div>
+  </div>
+
+  <div class="container">
+    <!-- Loading -->
+    <div id="view-loading" style="text-align:center; padding:80px 20px; color:#cbd5e1; font-size:20px;">
+      Se încarcă biblioteca CineNAS...
+    </div>
+
+    <!-- Login -->
+    <div id="view-login" class="hidden">
+      <div class="login-box">
+        <h1>Autentificare CineNAS TV</h1>
+        <p>Introdu utilizatorul și parola configurate pe NAS.</p>
+        <form id="login-form">
+          <div class="field">
+            <label for="login-user">Utilizator</label>
+            <input id="login-user" type="text" autocomplete="username" />
+          </div>
+          <div class="field">
+            <label for="login-pass">Parolă</label>
+            <input id="login-pass" type="password" autocomplete="current-password" />
+          </div>
+          <div id="login-error" class="error-msg hidden"></div>
+          <button type="submit" id="login-submit" class="btn btn-primary" style="width:100%; margin-left:0; padding:12px;">Intră în CineNAS</button>
+        </form>
+      </div>
+    </div>
+
+    <!-- Library -->
+    <div id="view-library" class="hidden">
+      <div class="controls">
+        <input id="search-input" class="search-input" type="text" placeholder="Caută film sau serial..." />
+        <button type="button" id="filter-all" class="btn btn-active" style="margin-left:0;">Toate</button>
+        <button type="button" id="filter-movies" class="btn">Filme</button>
+        <button type="button" id="filter-series" class="btn">Seriale</button>
+      </div>
+      <div id="library-error" class="error-msg hidden"></div>
+      <div id="library-count" class="muted" style="margin-bottom:12px;"></div>
+      <div id="library-grid" class="grid"></div>
+    </div>
+
+    <!-- Series Episodes -->
+    <div id="view-series" class="hidden">
+      <div style="margin-bottom:14px;">
+        <button type="button" id="btn-back-from-series" class="btn" style="margin-left:0;">&larr; Înapoi la bibliotecă</button>
+      </div>
+      <h2 id="series-title" class="section-title"></h2>
+      <div id="episodes-list"></div>
+    </div>
+
+    <!-- Player -->
+    <div id="view-player" class="hidden">
+      <div style="margin-bottom:12px;">
+        <button type="button" id="btn-back-from-player" class="btn" style="margin-left:0;">&larr; Înapoi</button>
+        <button type="button" id="btn-fullscreen" class="btn btn-primary">Ecran complet</button>
+        <span id="player-title" style="font-size:20px; font-weight:bold; margin-left:14px; vertical-align:middle;"></span>
+      </div>
+
+      <div id="resume-bar" class="player-panel hidden">
+        <span id="resume-text" class="player-label"></span>
+        <button type="button" id="btn-resume-yes" class="btn btn-primary">Reia de acolo</button>
+        <button type="button" id="btn-resume-no" class="btn">De la început</button>
+      </div>
+
+      <div id="player-stage" class="player-wrap sub-md">
+        <video id="tv-video" controls="controls" preload="metadata" playsinline="playsinline"></video>
+      </div>
+
+      <div class="player-panel">
+        <div class="player-row">
+          <span id="audio-wrap" class="hidden">
+            <span class="player-label">Audio:</span>
+            <select id="audio-select" class="tv-select"></select>
+          </span>
+          <span class="player-label">Subtitrare:</span>
+          <select id="sub-select" class="tv-select"></select>
+        </div>
+        <div class="player-row">
+          <span class="player-label">Derulare:</span>
+          <button type="button" id="seek-m30" class="btn" style="margin-left:0;">-30s</button>
+          <button type="button" id="seek-m10" class="btn">-10s</button>
+          <button type="button" id="seek-p10" class="btn">+10s</button>
+          <button type="button" id="seek-p30" class="btn">+30s</button>
+          <span class="player-label" style="margin-left:16px;">Sync sub:</span>
+          <button type="button" id="sub-m05" class="btn" style="margin-left:0;">-0.5s</button>
+          <button type="button" id="sub-p05" class="btn">+0.5s</button>
+          <button type="button" id="sub-reset" class="btn">Reset (<span id="sub-offset-val">0.0s</span>)</button>
+        </div>
+        <div class="player-row">
+          <span class="player-label">Mărime sub:</span>
+          <button type="button" id="size-sm" class="btn" style="margin-left:0;">Mic</button>
+          <button type="button" id="size-md" class="btn btn-active">Normal</button>
+          <button type="button" id="size-lg" class="btn">Mare</button>
+        </div>
+        <div id="player-status" class="status-msg hidden"></div>
+        <div id="player-error" class="error-msg hidden"></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="text/javascript">
+    (function () {
+      var sessionToken = '';
+      var mediaToken = '';
+      var passwordEnabled = false;
+      var allItems = [];
+      var currentFilter = 'all';
+      var currentSearch = '';
+      var activeSeriesItems = [];
+      var cameFromSeries = false;
+      var currentItem = null;
+      var audioTracks = [];
+      var embeddedSubs = [];
+      var selectedAudioIdx = 0;
+      var selectedSubId = 'none';
+      var audioStreamMode = false;
+      var audioOffsetSec = 0;
+      var totalDurationSec = 0;
+      var subOffsetSec = 0;
+      var resumeSec = 0;
+      var lastSavedSec = 0;
+      var PROGRESS_KEY = 'cinenas_playback_progress_v1';
+
+      function $(id) { return document.getElementById(id); }
+
+      function showView(name) {
+        var views = ['loading', 'login', 'library', 'series', 'player'];
+        var i;
+        for (i = 0; i < views.length; i++) {
+          var el = $('view-' + views[i]);
+          if (el) el.className = views[i] === name ? '' : 'hidden';
+        }
+        var showTopNav = (name === 'library' || name === 'series' || name === 'player');
+        $('btn-home').className = showTopNav ? 'btn' : 'btn hidden';
+        $('btn-refresh').className = showTopNav ? 'btn' : 'btn hidden';
+        $('btn-logout').className = (showTopNav && passwordEnabled) ? 'btn' : 'btn hidden';
+      }
+
+      function setMsg(id, text, cls) {
+        var el = $(id);
+        if (!el) return;
+        if (text) {
+          el.innerHTML = '';
+          el.appendChild(document.createTextNode(text));
+          el.className = cls;
+        } else {
+          el.className = cls + ' hidden';
+        }
+      }
+
+      function withToken(url) {
+        if (!url) return '';
+        if (!mediaToken) return url;
+        if (url.indexOf('/api/') !== 0) return url;
+        return url + (url.indexOf('?') >= 0 ? '&' : '?') + 'mt=' + encodeURIComponent(mediaToken);
+      }
+
+      function xhrJson(method, url, body, cb) {
+        var xhr = new XMLHttpRequest();
+        xhr.open(method, url, true);
+        xhr.timeout = 20000;
+        xhr.setRequestHeader('Accept', 'application/json');
+        if (sessionToken) {
+          xhr.setRequestHeader('Authorization', 'Bearer ' + sessionToken);
+        }
+        if (body !== null && body !== undefined) {
+          xhr.setRequestHeader('Content-Type', 'application/json');
+        }
+        xhr.onreadystatechange = function () {
+          if (xhr.readyState !== 4) return;
+          var data = null;
+          if (xhr.responseText) {
+            try {
+              data = JSON.parse(xhr.responseText);
+            } catch (e) {
+              data = null;
+            }
+          }
+          cb(null, xhr.status, data);
+        };
+        xhr.onerror = function () { cb('Eroare de rețea.'); };
+        xhr.ontimeout = function () { cb('Timpul de așteptare a expirat.'); };
+        xhr.send(body !== null && body !== undefined ? JSON.stringify(body) : null);
+      }
+
+      function formatDuration(sec) {
+        sec = Math.max(0, Math.floor(sec || 0));
+        var h = Math.floor(sec / 3600);
+        var m = Math.floor((sec % 3600) / 60);
+        var s = sec % 60;
+        var mm = (m < 10 ? '0' : '') + m;
+        var ss = (s < 10 ? '0' : '') + s;
+        return h > 0 ? (h + ':' + mm + ':' + ss) : (m + ':' + ss);
+      }
+
+      function formatBytes(bytes) {
+        if (!bytes || bytes <= 0) return '';
+        var gb = bytes / (1024 * 1024 * 1024);
+        if (gb >= 1) return gb.toFixed(1) + ' GB';
+        return Math.round(bytes / (1024 * 1024)) + ' MB';
+      }
+
+      function readProgress(videoId) {
+        try {
+          var raw = window.localStorage.getItem(PROGRESS_KEY);
+          if (!raw) return null;
+          var map = JSON.parse(raw);
+          return map && map[videoId] ? map[videoId] : null;
+        } catch (e) {
+          return null;
+        }
+      }
+
+      function saveProgress(videoId, time, duration) {
+        try {
+          var raw = window.localStorage.getItem(PROGRESS_KEY);
+          var map = raw ? JSON.parse(raw) : {};
+          map[videoId] = { time: Math.floor(time), duration: Math.floor(duration), updatedAt: new Date().getTime() };
+          window.localStorage.setItem(PROGRESS_KEY, JSON.stringify(map));
+        } catch (e) {
+          // ignore storage quota errors on TV
+        }
+      }
+
+      function extractSeriesInfo(item) {
+        var name = String(item.title || item.filename || '');
+        var m = name.match(/^(.*?)\s*[-._ ]*\bS\d{1,2}\s*E\d{1,3}\b/i);
+        if (!m) m = name.match(/^(.*?)\s*[-._ ]*\b\d{1,2}x\d{1,3}\b/i);
+        if (m && m[1]) {
+          var clean = m[1].replace(/[._]+/g, ' ').replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
+          if (clean.length >= 2) {
+            return { isSeries: true, key: clean.toLowerCase(), title: clean };
+          }
+        }
+        return { isSeries: false, key: item.id, title: item.title };
+      }
+
+      function hasRoSub(item) {
+        var subs = item.subtitles || [];
+        var i;
+        for (i = 0; i < subs.length; i++) {
+          if (subs[i].lang === 'ro') return true;
+        }
+        return false;
+      }
+
+      function attachActivate(el, fn) {
+        el.onclick = fn;
+        el.onkeydown = function (ev) {
+          ev = ev || window.event;
+          var code = ev.keyCode || ev.which;
+          if (code === 13 || code === 32) {
+            if (ev.preventDefault) ev.preventDefault();
+            fn();
+          }
+        };
+      }
+
+      function renderLibrary() {
+        var q = String(currentSearch || '').toLowerCase().replace(/^\s+|\s+$/g, '');
+        var seriesMap = {};
+        var entries = [];
+        var i;
+
+        for (i = 0; i < allItems.length; i++) {
+          var it = allItems[i];
+          var sInfo = extractSeriesInfo(it);
+          if (sInfo.isSeries) {
+            if (!seriesMap[sInfo.key]) {
+              seriesMap[sInfo.key] = {
+                type: 'series',
+                key: sInfo.key,
+                title: sInfo.title,
+                posterUrl: it.posterUrl || '',
+                year: it.year || '',
+                items: []
+              };
+              entries.push(seriesMap[sInfo.key]);
+            }
+            seriesMap[sInfo.key].items.push(it);
+            if (!seriesMap[sInfo.key].posterUrl && it.posterUrl) {
+              seriesMap[sInfo.key].posterUrl = it.posterUrl;
+            }
+          } else {
+            entries.push({
+              type: 'movie',
+              key: it.id,
+              title: it.title || it.filename,
+              posterUrl: it.posterUrl || '',
+              year: it.year || '',
+              item: it
+            });
+          }
+        }
+
+        var filtered = [];
+        for (i = 0; i < entries.length; i++) {
+          var en = entries[i];
+          if (currentFilter === 'movies' && en.type !== 'movie') continue;
+          if (currentFilter === 'series' && en.type !== 'series') continue;
+          if (q && en.title.toLowerCase().indexOf(q) === -1) continue;
+          filtered.push(en);
+        }
+
+        $('library-count').innerHTML = '';
+        $('library-count').appendChild(document.createTextNode(filtered.length + ' titluri afișate'));
+
+        var grid = $('library-grid');
+        grid.innerHTML = '';
+
+        if (filtered.length === 0) {
+          var empty = document.createElement('div');
+          empty.className = 'muted';
+          empty.style.padding = '30px 10px';
+          empty.style.fontSize = '18px';
+          empty.appendChild(document.createTextNode('Nu am găsit filme sau seriale pentru filtrul ales.'));
+          grid.appendChild(empty);
+          return;
+        }
+
+        for (i = 0; i < filtered.length; i++) {
+          (function (entry) {
+            var cell = document.createElement('div');
+            cell.className = 'grid-cell';
+
+            var card = document.createElement('div');
+            card.className = 'card';
+            card.setAttribute('tabindex', '0');
+
+            var pWrap = document.createElement('div');
+            pWrap.className = 'poster-wrap';
+            if (entry.posterUrl) {
+              var img = document.createElement('img');
+              img.className = 'poster-img';
+              img.setAttribute('alt', entry.title);
+              img.src = withToken(entry.posterUrl);
+              pWrap.appendChild(img);
+            } else {
+              var ph = document.createElement('div');
+              ph.className = 'poster-placeholder';
+              ph.appendChild(document.createTextNode(entry.title));
+              pWrap.appendChild(ph);
+            }
+            card.appendChild(pWrap);
+
+            var body = document.createElement('div');
+            body.className = 'card-body';
+
+            var title = document.createElement('div');
+            title.className = 'card-title';
+            title.appendChild(document.createTextNode(entry.title));
+            body.appendChild(title);
+
+            var meta = document.createElement('div');
+            meta.className = 'card-meta';
+            if (entry.type === 'series') {
+              var st = document.createElement('span');
+              st.className = 'tag';
+              st.appendChild(document.createTextNode(entry.items.length + ' ep.'));
+              meta.appendChild(st);
+            } else {
+              var tag = document.createElement('span');
+              tag.className = 'tag';
+              tag.appendChild(document.createTextNode(entry.item.ext || 'VIDEO'));
+              meta.appendChild(tag);
+              if (hasRoSub(entry.item)) {
+                var ro = document.createElement('span');
+                ro.className = 'tag tag-ro';
+                ro.appendChild(document.createTextNode('RO'));
+                meta.appendChild(ro);
+              }
+            }
+            if (entry.year) {
+              meta.appendChild(document.createTextNode(String(entry.year)));
+            }
+            body.appendChild(meta);
+            card.appendChild(body);
+
+            attachActivate(card, function () {
+              if (entry.type === 'series') {
+                openSeries(entry.title, entry.items);
+              } else {
+                openPlayer(entry.item, false);
+              }
+            });
+
+            cell.appendChild(card);
+            grid.appendChild(cell);
+          })(filtered[i]);
+        }
+      }
+
+      function openSeries(title, items) {
+        activeSeriesItems = items.slice(0).sort(function (a, b) {
+          return String(a.title || a.filename).localeCompare(String(b.title || b.filename));
+        });
+        $('series-title').innerHTML = '';
+        $('series-title').appendChild(document.createTextNode(title + ' (' + activeSeriesItems.length + ' episoade)'));
+        var list = $('episodes-list');
+        list.innerHTML = '';
+        var i;
+        for (i = 0; i < activeSeriesItems.length; i++) {
+          (function (ep) {
+            var row = document.createElement('div');
+            row.className = 'ep-row';
+            row.setAttribute('tabindex', '0');
+            var t = document.createElement('div');
+            t.className = 'ep-title';
+            t.appendChild(document.createTextNode(ep.title || ep.filename));
+            var m = document.createElement('div');
+            m.className = 'ep-meta';
+            m.appendChild(document.createTextNode((ep.ext || '') + (ep.size ? ' · ' + formatBytes(ep.size) : '')));
+            var c = document.createElement('div');
+            c.className = 'clear';
+            row.appendChild(t);
+            row.appendChild(m);
+            row.appendChild(c);
+            attachActivate(row, function () {
+              openPlayer(ep, true);
+            });
+            list.appendChild(row);
+          })(activeSeriesItems[i]);
+        }
+        showView('series');
+      }
+
+      function stopVideo() {
+        var v = $('tv-video');
+        if (!v) return;
+        try { v.pause(); } catch (e) {}
+        while (v.firstChild) { v.removeChild(v.firstChild); }
+        v.removeAttribute('src');
+        try { v.load(); } catch (e) {}
+      }
+
+      function buildVideoUrl() {
+        if (!currentItem) return '';
+        if (audioStreamMode) {
+          return withToken(
+            '/api/stream?id=' + encodeURIComponent(currentItem.id) +
+            '&audio=' + selectedAudioIdx +
+            '&t=' + Math.floor(audioOffsetSec)
+          );
+        }
+        return withToken('/api/stream?id=' + encodeURIComponent(currentItem.id));
+      }
+
+      function buildTrackUrl() {
+        if (!currentItem || !selectedSubId || selectedSubId === 'none') return '';
+        var effOffset = audioStreamMode ? (subOffsetSec - audioOffsetSec) : subOffsetSec;
+        if (selectedSubId.indexOf('emb:') === 0) {
+          var sIdx = selectedSubId.substring(4);
+          return withToken(
+            '/api/subtitle/embedded?id=' + encodeURIComponent(currentItem.id) +
+            '&sub=' + encodeURIComponent(sIdx) +
+            '&offset=' + effOffset.toFixed(1)
+          );
+        }
+        return withToken(
+          '/api/subtitle?id=' + encodeURIComponent(selectedSubId) +
+          '&offset=' + effOffset.toFixed(1)
+        );
+      }
+
+      function applySubtitleTrack() {
+        var v = $('tv-video');
+        if (!v) return;
+        var i;
+        while (v.firstChild) {
+          v.removeChild(v.firstChild);
+        }
+        var tUrl = buildTrackUrl();
+        if (!tUrl) return;
+        var tr = document.createElement('track');
+        tr.setAttribute('kind', 'subtitles');
+        tr.setAttribute('src', tUrl);
+        tr.setAttribute('srclang', 'ro');
+        tr.setAttribute('label', 'Subtitrare');
+        tr.setAttribute('default', 'default');
+        v.appendChild(tr);
+        window.setTimeout(function () {
+          if (v.textTracks) {
+            for (i = 0; i < v.textTracks.length; i++) {
+              v.textTracks[i].mode = 'showing';
+            }
+          }
+        }, 200);
+      }
+
+      function reloadStream(keepPlay) {
+        var v = $('tv-video');
+        if (!v || !currentItem) return;
+        v.src = buildVideoUrl();
+        applySubtitleTrack();
+        try { v.load(); } catch (e) {}
+        if (keepPlay) {
+          try {
+            var p = v.play();
+            if (p && typeof p['catch'] === 'function') p['catch'](function () {});
+          } catch (e) {}
+        }
+      }
+
+      function populateSubtitleSelect() {
+        var sel = $('sub-select');
+        sel.innerHTML = '';
+        var optNone = document.createElement('option');
+        optNone.value = 'none';
+        optNone.appendChild(document.createTextNode('Fără subtitrare'));
+        sel.appendChild(optNone);
+
+        var subs = (currentItem && currentItem.subtitles) ? currentItem.subtitles : [];
+        var i;
+        for (i = 0; i < subs.length; i++) {
+          var o = document.createElement('option');
+          o.value = subs[i].id;
+          o.appendChild(document.createTextNode(subs[i].label || subs[i].filename));
+          sel.appendChild(o);
+        }
+        if (embeddedSubs.length > 0) {
+          var grp = document.createElement('optgroup');
+          grp.setAttribute('label', 'Încorporate în film');
+          for (i = 0; i < embeddedSubs.length; i++) {
+            var eo = document.createElement('option');
+            eo.value = 'emb:' + embeddedSubs[i].index;
+            eo.appendChild(document.createTextNode(embeddedSubs[i].label || ('Sub ' + (i + 1))));
+            grp.appendChild(eo);
+          }
+          sel.appendChild(grp);
+        }
+        sel.value = selectedSubId;
+      }
+
+      function populateAudioSelect() {
+        var wrap = $('audio-wrap');
+        var sel = $('audio-select');
+        sel.innerHTML = '';
+        if (audioTracks.length < 2) {
+          wrap.className = 'hidden';
+          return;
+        }
+        var i;
+        for (i = 0; i < audioTracks.length; i++) {
+          var o = document.createElement('option');
+          o.value = String(audioTracks[i].index);
+          o.appendChild(document.createTextNode(audioTracks[i].label || ('Pista ' + (i + 1))));
+          sel.appendChild(o);
+        }
+        sel.value = String(selectedAudioIdx);
+        wrap.className = '';
+      }
+
+      function openPlayer(item, fromSeries) {
+        currentItem = item;
+        cameFromSeries = Boolean(fromSeries);
+        audioTracks = [];
+        embeddedSubs = [];
+        selectedAudioIdx = 0;
+        audioStreamMode = false;
+        audioOffsetSec = 0;
+        totalDurationSec = 0;
+        subOffsetSec = 0;
+        lastSavedSec = 0;
+        resumeSec = 0;
+        $('sub-offset-val').innerHTML = '0.0s';
+        setMsg('player-status', '', 'status-msg');
+        setMsg('player-error', '', 'error-msg');
+        $('player-title').innerHTML = '';
+        $('player-title').appendChild(document.createTextNode(item.title || item.filename));
+
+        // Pick best default external subtitle
+        selectedSubId = 'none';
+        var subs = item.subtitles || [];
+        var i;
+        for (i = 0; i < subs.length; i++) {
+          if (subs[i].lang === 'ro') { selectedSubId = subs[i].id; break; }
+        }
+        if (selectedSubId === 'none' && subs.length > 0) {
+          selectedSubId = subs[0].id;
+        }
+
+        populateAudioSelect();
+        populateSubtitleSelect();
+
+        var saved = readProgress(item.id);
+        if (saved && saved.time > 10 && saved.duration > 0 && (saved.time / saved.duration) < 0.96) {
+          resumeSec = saved.time;
+          $('resume-text').innerHTML = '';
+          $('resume-text').appendChild(document.createTextNode('Ai rămas ultima dată la ' + formatDuration(resumeSec) + '.'));
+          $('resume-bar').className = 'player-panel';
+        } else {
+          $('resume-bar').className = 'player-panel hidden';
+        }
+
+        showView('player');
+        reloadStream(true);
+
+        var requestedId = item.id;
+        xhrJson('GET', '/api/media/tracks?id=' + encodeURIComponent(item.id), null, function (err, status, data) {
+          if (err || status !== 200 || !data || !currentItem || currentItem.id !== requestedId) return;
+          audioTracks = data.audioTracks || [];
+          embeddedSubs = data.embeddedSubtitles || [];
+          if (data.durationSec > 0) totalDurationSec = data.durationSec;
+          if (audioTracks.length > 0) {
+            selectedAudioIdx = audioTracks[0].index;
+            for (var k = 0; k < audioTracks.length; k++) {
+              if (audioTracks[k].isDefault) { selectedAudioIdx = audioTracks[k].index; break; }
+            }
+          }
+          populateAudioSelect();
+          if (selectedSubId === 'none' && embeddedSubs.length > 0) {
+            var pick = embeddedSubs[0].index;
+            for (var j = 0; j < embeddedSubs.length; j++) {
+              if (/^(ro|ron|rum)/i.test(embeddedSubs[j].language || '')) {
+                pick = embeddedSubs[j].index;
+                break;
+              }
+            }
+            selectedSubId = 'emb:' + pick;
+            populateSubtitleSelect();
+            applySubtitleTrack();
+          } else {
+            populateSubtitleSelect();
+          }
+        });
+      }
+
+      function jumpSeconds(delta) {
+        var v = $('tv-video');
+        if (!v || !currentItem) return;
+        var cur = (audioStreamMode ? audioOffsetSec : 0) + (v.currentTime || 0);
+        var maxDur = totalDurationSec > 0 ? totalDurationSec : (v.duration || 0);
+        var next = cur + delta;
+        if (next < 0) next = 0;
+        if (maxDur > 2 && next > maxDur - 2) next = maxDur - 2;
+        if (audioStreamMode) {
+          audioOffsetSec = Math.floor(next);
+          reloadStream(true);
+        } else {
+          try { v.currentTime = next; } catch (e) {}
+        }
+      }
+
+      function setSubSize(sz) {
+        var stage = $('player-stage');
+        stage.className = 'player-wrap sub-' + sz;
+        $('size-sm').className = sz === 'sm' ? 'btn btn-active' : 'btn';
+        $('size-md').className = sz === 'md' ? 'btn btn-active' : 'btn';
+        $('size-lg').className = sz === 'lg' ? 'btn btn-active' : 'btn';
+      }
+
+      function loadLibrary() {
+        setMsg('library-error', '', 'error-msg');
+        xhrJson('GET', '/api/library', null, function (err, status, data) {
+          if (err) {
+            setMsg('library-error', err, 'error-msg');
+            showView('library');
+            return;
+          }
+          if (status === 401) {
+            sessionToken = '';
+            mediaToken = '';
+            showView('login');
+            return;
+          }
+          if (status !== 200 || !data) {
+            setMsg('library-error', 'Nu pot încărca biblioteca (HTTP ' + status + ').', 'error-msg');
+            showView('library');
+            return;
+          }
+          allItems = data.items || [];
+          renderLibrary();
+          showView('library');
+        });
+      }
+
+      function checkAuth() {
+        xhrJson('GET', '/api/auth/status', null, function (err, status, data) {
+          if (err || !data) {
+            setMsg('library-error', err || 'Nu mă pot conecta la serverul CineNAS.', 'error-msg');
+            showView('library');
+            return;
+          }
+          passwordEnabled = Boolean(data.passwordEnabled);
+          if (data.mediaToken) mediaToken = data.mediaToken;
+          if (data.authenticated) {
+            loadLibrary();
+          } else {
+            showView('login');
+          }
+        });
+      }
+
+      // Wire events
+      $('login-form').onsubmit = function (ev) {
+        ev = ev || window.event;
+        if (ev.preventDefault) ev.preventDefault();
+        setMsg('login-error', '', 'error-msg');
+        var u = $('login-user').value || '';
+        var p = $('login-pass').value || '';
+        $('login-submit').disabled = true;
+        xhrJson('POST', '/api/auth/login', { username: u, password: p, rememberMe: true }, function (err, status, data) {
+          $('login-submit').disabled = false;
+          if (err) {
+            setMsg('login-error', err, 'error-msg');
+            return;
+          }
+          if (status !== 200 || !data || !data.ok) {
+            setMsg('login-error', (data && data.error) ? data.error : 'Utilizator sau parolă incorectă.', 'error-msg');
+            return;
+          }
+          if (data.token) sessionToken = data.token;
+          if (data.mediaToken) mediaToken = data.mediaToken;
+          loadLibrary();
+        });
+        return false;
+      };
+
+      $('btn-home').onclick = function () { stopVideo(); showView('library'); };
+      $('btn-refresh').onclick = function () { stopVideo(); loadLibrary(); };
+      $('btn-logout').onclick = function () {
+        stopVideo();
+        xhrJson('POST', '/api/auth/logout', {}, function () {
+          sessionToken = '';
+          mediaToken = '';
+          showView('login');
+        });
+      };
+
+      $('btn-back-from-series').onclick = function () { showView('library'); };
+      $('btn-back-from-player').onclick = function () {
+        stopVideo();
+        showView(cameFromSeries ? 'series' : 'library');
+      };
+
+      $('btn-fullscreen').onclick = function () {
+        var v = $('tv-video');
+        if (!v) return;
+        try {
+          if (v.requestFullscreen) v.requestFullscreen();
+          else if (v.webkitRequestFullscreen) v.webkitRequestFullscreen();
+          else if (v.webkitEnterFullscreen) v.webkitEnterFullscreen();
+          else if (v.mozRequestFullScreen) v.mozRequestFullScreen();
+          else if (v.msRequestFullscreen) v.msRequestFullscreen();
+        } catch (e) {}
+      };
+
+      $('btn-resume-yes').onclick = function () {
+        var v = $('tv-video');
+        if (audioStreamMode) {
+          audioOffsetSec = Math.floor(resumeSec);
+          reloadStream(true);
+        } else if (v) {
+          try { v.currentTime = resumeSec; } catch (e) {}
+          try { v.play(); } catch (e) {}
+        }
+        $('resume-bar').className = 'player-panel hidden';
+      };
+      $('btn-resume-no').onclick = function () {
+        $('resume-bar').className = 'player-panel hidden';
+      };
+
+      $('audio-select').onchange = function () {
+        var nextIdx = Number($('audio-select').value);
+        var v = $('tv-video');
+        var pos = (audioStreamMode ? audioOffsetSec : 0) + (v ? (v.currentTime || 0) : 0);
+        selectedAudioIdx = nextIdx;
+        var defaultIdx = audioTracks.length > 0 ? audioTracks[0].index : 0;
+        var i;
+        for (i = 0; i < audioTracks.length; i++) {
+          if (audioTracks[i].isDefault) { defaultIdx = audioTracks[i].index; break; }
+        }
+        if (nextIdx === defaultIdx) {
+          audioStreamMode = false;
+          audioOffsetSec = 0;
+          reloadStream(true);
+          if (pos > 2 && v) {
+            window.setTimeout(function () {
+              try { v.currentTime = pos; } catch (e) {}
+            }, 600);
+          }
+        } else {
+          audioStreamMode = true;
+          audioOffsetSec = Math.floor(pos);
+          reloadStream(true);
+        }
+        setMsg('player-status', 'Audio schimbat.', 'status-msg');
+      };
+
+      $('sub-select').onchange = function () {
+        selectedSubId = $('sub-select').value || 'none';
+        applySubtitleTrack();
+      };
+
+      $('seek-m30').onclick = function () { jumpSeconds(-30); };
+      $('seek-m10').onclick = function () { jumpSeconds(-10); };
+      $('seek-p10').onclick = function () { jumpSeconds(10); };
+      $('seek-p30').onclick = function () { jumpSeconds(30); };
+
+      $('sub-m05').onclick = function () {
+        subOffsetSec = Math.round((subOffsetSec - 0.5) * 10) / 10;
+        $('sub-offset-val').innerHTML = (subOffsetSec > 0 ? '+' : '') + subOffsetSec.toFixed(1) + 's';
+        applySubtitleTrack();
+      };
+      $('sub-p05').onclick = function () {
+        subOffsetSec = Math.round((subOffsetSec + 0.5) * 10) / 10;
+        $('sub-offset-val').innerHTML = (subOffsetSec > 0 ? '+' : '') + subOffsetSec.toFixed(1) + 's';
+        applySubtitleTrack();
+      };
+      $('sub-reset').onclick = function () {
+        subOffsetSec = 0;
+        $('sub-offset-val').innerHTML = '0.0s';
+        applySubtitleTrack();
+      };
+
+      $('size-sm').onclick = function () { setSubSize('sm'); };
+      $('size-md').onclick = function () { setSubSize('md'); };
+      $('size-lg').onclick = function () { setSubSize('lg'); };
+
+      function setFilter(f) {
+        currentFilter = f;
+        $('filter-all').className = f === 'all' ? 'btn btn-active' : 'btn';
+        $('filter-movies').className = f === 'movies' ? 'btn btn-active' : 'btn';
+        $('filter-series').className = f === 'series' ? 'btn btn-active' : 'btn';
+        renderLibrary();
+      }
+      $('filter-all').onclick = function () { setFilter('all'); };
+      $('filter-movies').onclick = function () { setFilter('movies'); };
+      $('filter-series').onclick = function () { setFilter('series'); };
+      $('search-input').onkeyup = function () {
+        currentSearch = $('search-input').value || '';
+        renderLibrary();
+      };
+      $('search-input').onchange = function () {
+        currentSearch = $('search-input').value || '';
+        renderLibrary();
+      };
+
+      $('tv-video').ontimeupdate = function () {
+        if (!currentItem) return;
+        var v = $('tv-video');
+        var cur = (audioStreamMode ? audioOffsetSec : 0) + (v.currentTime || 0);
+        var dur = totalDurationSec > 0 ? totalDurationSec : (v.duration || 0);
+        if (dur > 0 && Math.abs(Math.floor(cur) - lastSavedSec) >= 5) {
+          lastSavedSec = Math.floor(cur);
+          saveProgress(currentItem.id, cur, dur);
+        }
+      };
+      $('tv-video').onerror = function () {
+        if (currentItem && !audioStreamMode) {
+          setMsg('player-error', 'Format video/audio greu pentru TV. Încearcă schimbarea pistei audio sau convertește filmul în MP4 din aplicația completă.', 'error-msg');
+        }
+      };
+
+      checkAuth();
+    })();
+  </script>
+</body>
+</html>

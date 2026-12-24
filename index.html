@@ -25,11 +25,42 @@
   </head>
   <body>
     <div id="root">
-      <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;background:#090b10;color:#cbd5e1;font-family:system-ui,-apple-system,sans-serif;font-size:14px;gap:10px;">
-        <span style="display:inline-block;width:10px;height:10px;border-radius:999px;background:#dc2626;"></span>
-        <span>CineNAS</span>
+      <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;flex-direction:column;background:#090b10;color:#cbd5e1;font-family:system-ui,-apple-system,Arial,sans-serif;font-size:16px;text-align:center;padding:20px;">
+        <div>
+          <span style="display:inline-block;width:10px;height:10px;border-radius:999px;background:#dc2626;margin-right:10px;vertical-align:middle;"></span>
+          <span style="vertical-align:middle;">CineNAS</span>
+        </div>
+        <div id="tv-fallback" style="display:none;margin-top:18px;">
+          <div style="color:#94a3b8;font-size:14px;margin-bottom:12px;">Browserul acestui dispozitiv este prea vechi pentru interfața modernă.</div>
+          <a href="/tv" style="display:inline-block;background:#dc2626;color:#ffffff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:bold;font-size:15px;">Deschide CineNAS TV</a>
+        </div>
       </div>
     </div>
+    <script nomodule>
+      window.location.replace('/tv');
+    </script>
+    <script>
+      (function () {
+        var ua = navigator.userAgent || '';
+        var isTv = /SMART-TV|SmartTV|Tizen|Web0S|WebOS|NetCast|HbbTV|Maple|BRAVIA|Viera|VIDAA|Hisense/i.test(ua);
+        var wantsDesktop = String(window.location.search || '').indexOf('desktop=1') !== -1;
+        function showFallbackOrRedirect() {
+          if (window.__CINENAS_MOUNTED__) return;
+          if (isTv && !wantsDesktop) {
+            window.location.replace('/tv');
+            return;
+          }
+          var el = document.getElementById('tv-fallback');
+          if (el) el.style.display = 'block';
+        }
+        window.addEventListener('error', function () {
+          if (!window.__CINENAS_MOUNTED__) {
+            window.setTimeout(showFallbackOrRedirect, 300);
+          }
+        });
+        window.setTimeout(showFallbackOrRedirect, 4000);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

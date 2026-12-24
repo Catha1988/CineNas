@@ -3492,7 +3492,7 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, version: '1.6' });
+    res.json({ ok: true, version: '1.7' });
   });
 
   app.get('/api/auth/status', (req: Request, res: Response) => {
@@ -8783,10 +8783,46 @@ async function startServer() {
     res.status(404).json({ error: 'Endpoint API inexistent.' });
   });
 
+  const serveTvPage = (_req: Request, res: Response) => {
+    const tvCandidates = [
+      path.resolve(__dirname, 'dist', 'tv', 'index.html'),
+      path.resolve(__dirname, 'public', 'tv', 'index.html'),
+    ];
+    for (const candidate of tvCandidates) {
+      if (fs.existsSync(candidate)) {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.sendFile(candidate);
+        return;
+      }
+    }
+    res.status(404).send('TV interface missing');
+  };
+  app.get('/tv', serveTvPage);
+  app.get('/tv/', serveTvPage);
+
+  // Auto-redirect older Smart TV browsers (Samsung Tizen 1-4, NetCast, Maple, old WebOS/Chromium < 70) to /tv
+  app.get('/', (req: Request, res: Response, next: NextFunction) => {
+    if (req.query.desktop === '1') {
+      next();
+      return;
+    }
+    const ua = String(req.headers['user-agent'] || '');
+    const isLegacyTv =
+      /Tizen[\s/][1-4]\.|Maple|SmartHub|NetCast|SMART-TV.*(?:AppleWebKit\/53\d|Chrome\/[1-6]\d)|Web0S.*Chrome\/[1-6]\d/i.test(
+        ua,
+      );
+    if (isLegacyTv) {
+      res.redirect(302, '/tv');
+      return;
+    }
+    next();
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
