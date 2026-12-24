@@ -20,12 +20,13 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AudioTrackInfo,
   ConverterStatusResponse,
   GeneratedSubtitleCue,
   MediaItem,
   SubtitleGenStatusResponse,
 } from '../types';
-import { apiFetch, withMediaToken } from '../utils/auth';
+import { apiFetch, readJsonSafe, withMediaToken } from '../utils/auth';
 import {
   fileToBase64,
   formatBytes,
@@ -111,6 +112,50 @@ function saveSubPref(videoId: string, subId: string): void {
     // ignore storage quota errors
   }
 }
+
+const AUDIO_PREF_STORAGE_KEY = 'cinenas_audio_pref_v1';
+
+function readAudioPrefsMap(): Record<string, number> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(AUDIO_PREF_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function getSavedAudioPref(videoId: string): number | null {
+  const val = readAudioPrefsMap()[videoId];
+  return typeof val === 'number' && Number.isInteger(val) && val >= 0 ? val : null;
+}
+
+function saveAudioPref(videoId: string, audioIdx: number): void {
+  if (typeof window === 'undefined' || !videoId) return;
+  try {
+    const map = readAudioPrefsMap();
+    map[videoId] = audioIdx;
+    const keys = Object.keys(map);
+    if (keys.length > 400) {
+      for (const k of keys.slice(0, keys.length - 400)) {
+        delete map[k];
+      }
+    }
+    window.localStorage.setItem(AUDIO_PREF_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+interface NativeAudioTrack {
+  enabled: boolean;
+  language?: string;
+  label?: string;
+}
+
+type VideoWithAudioTracks = HTMLVideoElement & {
+  audioTracks?: ArrayLike<NativeAudioTrack>;
+};
 
 function isAiSubtitleName(filename: string): boolean {
   return /(^|[._-])ai([._-]|$)/i.test(filename);
@@ -221,6 +266,15 @@ export function PlayerView({
   const [localAiCues, setLocalAiCues] = useState<GeneratedSubtitleCue[]>([]);
   const [localAiBlobUrl, setLocalAiBlobUrl] = useState<string | null>(null);
 
+  // NAS Audio tracks (multi-language)
+  const [audioTracks, setAudioTracks] = useState<AudioTrackInfo[]>([]);
+  const [selectedAudioIdx, setSelectedAudioIdx] = useState<number>(0);
+  const [audioStreamMode, setAudioStreamMode] = useState<boolean>(false);
+  const [audioStreamOffsetSec, setAudioStreamOffsetSec] = useState<number>(0);
+  const [audioTotalDurationSec, setAudioTotalDurationSec] = useState<number>(0);
+  const [pendingSeekSec, setPendingSeekSec] = useState<number | null>(null);
+  const [liveTimeSec, setLiveTimeSec] = useState<number>(0);
+
   // NAS Subtitle cues & controls
   const [selectedSubId, setSelectedSubId] = useState<string>('none');
   const [offsetSec, setOffsetSec] = useState<number>(0);
@@ -252,6 +306,13 @@ export function PlayerView({
     setStatusMsg(null);
     setErrorMsg(null);
     setDurationSec(0);
+    setAudioTracks([]);
+    setSelectedAudioIdx(0);
+    setAudioStreamMode(false);
+    setAudioStreamOffsetSec(0);
+    setAudioTotalDurationSec(0);
+    setPendingSeekSec(null);
+    setLiveTimeSec(0);
     lastSavedSecRef.current = 0;
 
     if (!active) {
@@ -278,6 +339,32 @@ export function PlayerView({
     } else {
       setResumePromptSec(null);
     }
+
+    let cancelled = false;
+    void apiFetch(`/api/media/tracks?id=${encodeURIComponent(active.id)}`, { timeoutMs: 12000 })
+      .then((res) => (res.ok ? readJsonSafe<{ audioTracks?: AudioTrackInfo[]; durationSec?: number }>(res) : null))
+      .then((data) => {
+        if (cancelled || !data) return;
+        const tracks = Array.isArray(data.audioTracks) ? data.audioTracks : [];
+        setAudioTracks(tracks);
+        if (typeof data.durationSec === 'number' && data.durationSec > 0) {
+          setAudioTotalDurationSec(data.durationSec);
+        }
+        if (tracks.length > 0) {
+          const pref = getSavedAudioPref(active.id);
+          const defaultIdx = tracks.find((t) => t.isDefault)?.index ?? tracks[0].index;
+          const nextIdx =
+            pref !== null && tracks.some((t) => t.index === pref) ? pref : defaultIdx;
+          setSelectedAudioIdx(nextIdx);
+        }
+      })
+      .catch(() => {
+        // tracks probe is best-effort
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [currentItemId]);
 
   // If the currently chosen subtitle track gets deleted from disk, fall back cleanly without overriding user picks
@@ -298,6 +385,79 @@ export function PlayerView({
       }
     },
     [item],
+  );
+
+  const syncNativeAudioTrack = useCallback((targetIdx: number): boolean => {
+    const el = videoRef.current as VideoWithAudioTracks | null;
+    if (!el || !el.audioTracks || el.audioTracks.length < 2) return false;
+    let applied = false;
+    for (let i = 0; i < el.audioTracks.length; i++) {
+      const isTarget = i === targetIdx;
+      try {
+        el.audioTracks[i].enabled = isTarget;
+        if (isTarget) applied = true;
+      } catch {
+        // ignore read-only track
+      }
+    }
+    return applied;
+  }, []);
+
+  const handleSelectAudioTrack = useCallback(
+    (nextIdx: number) => {
+      if (!item) return;
+      saveAudioPref(item.id, nextIdx);
+      const el = videoRef.current;
+      const currentPos = el
+        ? Math.max(0, (audioStreamMode ? audioStreamOffsetSec : 0) + (el.currentTime || 0))
+        : 0;
+      setSelectedAudioIdx(nextIdx);
+
+      // Safari/iOS/Edge: switch audio natively with zero CPU on NAS
+      if (!audioStreamMode && syncNativeAudioTrack(nextIdx)) {
+        const picked = audioTracks.find((t) => t.index === nextIdx);
+        if (picked) setStatusMsg(`Audio schimbat pe: ${picked.label}`);
+        return;
+      }
+
+      // Default track on browser-playable file: return to fast zero-CPU native stream
+      const defaultIdx = audioTracks.find((t) => t.isDefault)?.index ?? 0;
+      if (nextIdx === defaultIdx && item.browserPlayable) {
+        setAudioStreamMode(false);
+        setAudioStreamOffsetSec(0);
+        setPendingSeekSec(currentPos > 1 ? currentPos : null);
+        const picked = audioTracks.find((t) => t.index === nextIdx);
+        if (picked) setStatusMsg(`Audio schimbat pe: ${picked.label}`);
+        return;
+      }
+
+      // Chrome/Android/Firefox: lightweight on-the-fly ffmpeg audio-switched stream (-c:v copy)
+      setAudioStreamMode(true);
+      setAudioStreamOffsetSec(Math.floor(currentPos));
+      setLiveTimeSec(Math.floor(currentPos));
+      setPendingSeekSec(null);
+      const picked = audioTracks.find((t) => t.index === nextIdx);
+      if (picked) {
+        setStatusMsg(`Audio schimbat pe: ${picked.label}`);
+      }
+    },
+    [item, audioStreamMode, audioStreamOffsetSec, audioTracks, syncNativeAudioTrack],
+  );
+
+  const handleJumpAudioStream = useCallback(
+    (deltaSec: number) => {
+      const el = videoRef.current;
+      const currentPos = (audioStreamMode ? audioStreamOffsetSec : 0) + (el?.currentTime || 0);
+      const maxDur = audioTotalDurationSec > 0 ? audioTotalDurationSec : durationSec;
+      const nextPos = Math.max(0, maxDur > 0 ? Math.min(maxDur - 2, currentPos + deltaSec) : currentPos + deltaSec);
+      if (audioStreamMode) {
+        setAudioStreamOffsetSec(Math.floor(nextPos));
+        setLiveTimeSec(Math.floor(nextPos));
+      } else if (el) {
+        el.currentTime = nextPos;
+      }
+    },
+    [audioStreamMode, audioStreamOffsetSec, audioTotalDurationSec, durationSec],
   );
 
   // Clean up object URLs
@@ -492,21 +652,34 @@ export function PlayerView({
       : 0;
 
   const videoSrc = useMemo(() => {
-    if (item) return withMediaToken(`/api/stream?id=${encodeURIComponent(item.id)}`) || null;
+    if (item) {
+      if (audioStreamMode) {
+        return (
+          withMediaToken(
+            `/api/stream?id=${encodeURIComponent(item.id)}&audio=${selectedAudioIdx}&t=${Math.floor(audioStreamOffsetSec)}`,
+          ) || null
+        );
+      }
+      return withMediaToken(`/api/stream?id=${encodeURIComponent(item.id)}`) || null;
+    }
     return localVideoUrl;
-  }, [item, localVideoUrl]);
+  }, [item, localVideoUrl, audioStreamMode, selectedAudioIdx, audioStreamOffsetSec]);
+
+  const effectiveSubOffsetSec = audioStreamMode
+    ? offsetSec - audioStreamOffsetSec
+    : offsetSec;
 
   const trackSrc = useMemo(() => {
     if (item) {
       if (selectedSubId === 'none') return null;
       return (
         withMediaToken(
-          `/api/subtitle?id=${encodeURIComponent(selectedSubId)}&offset=${offsetSec.toFixed(1)}&v=${liveSubRevision}`,
+          `/api/subtitle?id=${encodeURIComponent(selectedSubId)}&offset=${effectiveSubOffsetSec.toFixed(1)}&v=${liveSubRevision}`,
         ) || null
       );
     }
     return localSubBlobUrl || localAiBlobUrl;
-  }, [item, selectedSubId, offsetSec, liveSubRevision, localSubBlobUrl, localAiBlobUrl]);
+  }, [item, selectedSubId, effectiveSubOffsetSec, liveSubRevision, localSubBlobUrl, localAiBlobUrl]);
 
   const syncNativeTrackModes = useCallback(() => {
     const el = videoRef.current;
@@ -543,21 +716,33 @@ export function PlayerView({
     const el = videoRef.current;
     if (!el) return;
     syncNativeTrackModes();
-    if (Number.isFinite(el.duration) && el.duration > 0) {
+    const totalDur = audioStreamMode && audioTotalDurationSec > 0
+      ? audioTotalDurationSec
+      : el.duration;
+    if (Number.isFinite(el.duration) && el.duration > 0 && !audioStreamMode) {
       setDurationSec(el.duration);
     }
-    if (!item || !Number.isFinite(el.duration) || el.duration <= 0) return;
-    const sec = Math.floor(el.currentTime);
+    const absoluteTime = (audioStreamMode ? audioStreamOffsetSec : 0) + el.currentTime;
+    if (audioStreamMode) {
+      setLiveTimeSec(Math.floor(absoluteTime));
+    }
+    if (!item || !Number.isFinite(totalDur) || totalDur <= 0) return;
+    const sec = Math.floor(absoluteTime);
     if (Math.abs(sec - lastSavedSecRef.current) >= 3) {
       lastSavedSecRef.current = sec;
-      savePlaybackProgress(item.id, el.currentTime, el.duration);
+      savePlaybackProgress(item.id, absoluteTime, totalDur);
     }
   };
 
   const handleResumePlayback = () => {
     const el = videoRef.current;
     if (!el || resumePromptSec === null) return;
-    el.currentTime = resumePromptSec;
+    if (audioStreamMode) {
+      setAudioStreamOffsetSec(Math.floor(resumePromptSec));
+      setLiveTimeSec(Math.floor(resumePromptSec));
+    } else {
+      el.currentTime = resumePromptSec;
+    }
     setResumePromptSec(null);
     void el.play().catch(() => {});
   };
@@ -982,7 +1167,20 @@ export function PlayerView({
                 onLoadedMetadata={() => {
                   const el = videoRef.current;
                   if (el) {
-                    if (Number.isFinite(el.duration)) setDurationSec(el.duration);
+                    if (Number.isFinite(el.duration) && !audioStreamMode) {
+                      setDurationSec(el.duration);
+                    }
+                    if (!audioStreamMode && audioTracks.length >= 2) {
+                      syncNativeAudioTrack(selectedAudioIdx);
+                    }
+                    if (pendingSeekSec !== null && !audioStreamMode && pendingSeekSec > 1) {
+                      try {
+                        el.currentTime = pendingSeekSec;
+                      } catch {
+                        // ignore seek error
+                      }
+                      setPendingSeekSec(null);
+                    }
                     syncNativeTrackModes();
                   }
                 }}
@@ -1085,11 +1283,65 @@ export function PlayerView({
         )}
       </div>
 
-      {/* Compact Subtitle Bar + Collapsible Advanced Options */}
+      {/* Compact Audio + Subtitle Bar + Collapsible Advanced Options */}
       <div className="space-y-3">
+        {audioStreamMode && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl sm:rounded-xl border border-red-500/25 bg-[#131722] px-3.5 py-2.5 text-xs">
+            <span className="font-mono-tabular text-slate-300">
+              Audio alternativ ·{' '}
+              <strong className="text-slate-100">{formatDuration(liveTimeSec)}</strong>
+              {audioTotalDurationSec > 0 ? ` / ${formatDuration(audioTotalDurationSec)}` : ''}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleJumpAudioStream(-30)}
+                className="min-h-[34px] rounded-lg border border-white/10 bg-[#090b10] px-2.5 py-1 font-medium text-slate-200 hover:bg-white/10"
+              >
+                -30s
+              </button>
+              <button
+                type="button"
+                onClick={() => handleJumpAudioStream(-10)}
+                className="min-h-[34px] rounded-lg border border-white/10 bg-[#090b10] px-2.5 py-1 font-medium text-slate-200 hover:bg-white/10"
+              >
+                -10s
+              </button>
+              <button
+                type="button"
+                onClick={() => handleJumpAudioStream(10)}
+                className="min-h-[34px] rounded-lg border border-white/10 bg-[#090b10] px-2.5 py-1 font-medium text-slate-200 hover:bg-white/10"
+              >
+                +10s
+              </button>
+              <button
+                type="button"
+                onClick={() => handleJumpAudioStream(30)}
+                className="min-h-[34px] rounded-lg border border-white/10 bg-[#090b10] px-2.5 py-1 font-medium text-slate-200 hover:bg-white/10"
+              >
+                +30s
+              </button>
+            </div>
+          </div>
+        )}
         <div className="flex flex-col gap-2.5 rounded-2xl sm:rounded-xl border border-white/10 bg-[#131722] p-3.5 sm:flex-row sm:items-center sm:justify-between">
           {item ? (
             <div className="flex flex-1 flex-wrap items-center gap-2 min-w-0">
+              {audioTracks.length >= 2 && (
+                <select
+                  value={selectedAudioIdx}
+                  onChange={(e) => handleSelectAudioTrack(Number(e.target.value))}
+                  aria-label="Limbă audio"
+                  className="min-h-[40px] sm:min-h-[36px] flex-1 min-w-[160px] rounded-xl sm:rounded-lg border border-white/10 bg-[#090b10] px-3 py-1.5 text-sm text-slate-100 focus:border-red-500 focus:outline-none"
+                >
+                  {audioTracks.map((tr) => (
+                    <option key={tr.index} value={tr.index}>
+                      Audio: {tr.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+
               <select
                 value={selectedSubId}
                 onChange={(e) => handleSelectSubtitle(e.target.value)}

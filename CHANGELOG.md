@@ -1,5 +1,12 @@
 # Istoric versiuni CineNAS
 
+## v1.5
+- **Audio în mai multe limbi în player**:
+  - Detectare automată a tuturor pistelor audio (ex: Română, Engleză, Franceză etc.) via `ffprobe` (`GET /api/media/tracks`).
+  - Selector **Audio** direct lângă selectorul de subtitrări (afișat doar când filmul are cel puțin 2 piste audio).
+  - Schimbare nativă în Safari/iOS/Edge și schimbare automată cu remux rapid (`-c:v copy`, prioritate minimă CPU/disk, oprire imediată la închidere) în Chrome/Android, cu sincronizare automată a subtitrărilor și controale `-30s/-10s/+10s/+30s`.
+  - Convertorul MKV/AVI → MP4 păstrează acum **toate** limbile audio din film (`-map 0:a?`) în loc să arunce pistele secundare.
+
 ## v1.4
 - **Fix `Unexpected end of JSON input` la căutare și alte cereri**:
   - Eliminat middleware-ul asincron `res.json` gzip (care putea trimite răspunsuri goale/întrerupte prin Tailscale HTTPS), păstrând compresia gzip stabilă pentru `/api/library` și fișierele statice.

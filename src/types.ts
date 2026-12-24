@@ -9,6 +9,17 @@ export interface SubtitleTrackInfo {
   size: number;
 }
 
+export interface AudioTrackInfo {
+  index: number;
+  streamIndex: number;
+  language: string;
+  label: string;
+  title?: string;
+  codec: string;
+  channels?: number;
+  isDefault?: boolean;
+}
+
 export interface MediaItem {
   id: string;
   title: string;

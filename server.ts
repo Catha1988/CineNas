@@ -3288,7 +3288,7 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, version: '1.4' });
+    res.json({ ok: true, version: '1.5' });
   });
 
   app.get('/api/auth/status', (req: Request, res: Response) => {
@@ -4281,7 +4281,189 @@ async function startServer() {
     }
   });
 
-  app.get('/api/stream', (req: Request, res: Response) => {
+  const AUDIO_LANG_LABELS: Record<string, string> = {
+    rum: 'Română',
+    ron: 'Română',
+    ro: 'Română',
+    eng: 'Engleză',
+    en: 'Engleză',
+    fra: 'Franceză',
+    fre: 'Franceză',
+    fr: 'Franceză',
+    deu: 'Germană',
+    ger: 'Germană',
+    de: 'Germană',
+    spa: 'Spaniolă',
+    es: 'Spaniolă',
+    ita: 'Italiană',
+    it: 'Italiană',
+    hun: 'Maghiară',
+    hu: 'Maghiară',
+    rus: 'Rusă',
+    ru: 'Rusă',
+    por: 'Portugheză',
+    pt: 'Portugheză',
+    tur: 'Turcă',
+    tr: 'Turcă',
+    jpn: 'Japoneză',
+    ja: 'Japoneză',
+    kor: 'Coreeană',
+    ko: 'Coreeană',
+    pol: 'Poloneză',
+    pl: 'Poloneză',
+    ukr: 'Ucraineană',
+    uk: 'Ucraineană',
+    bul: 'Bulgară',
+    bg: 'Bulgară',
+    nld: 'Olandeză',
+    dut: 'Olandeză',
+    nl: 'Olandeză',
+    ces: 'Cehă',
+    cze: 'Cehă',
+    cs: 'Cehă',
+    zho: 'Chineză',
+    chi: 'Chineză',
+    zh: 'Chineză',
+    und: 'Nedefinită',
+  };
+
+  interface AudioTrackMeta {
+    index: number;
+    streamIndex: number;
+    language: string;
+    label: string;
+    title?: string;
+    codec: string;
+    channels?: number;
+    isDefault?: boolean;
+  }
+
+  const audioTracksCache = new Map<
+    string,
+    { size: number; mtimeMs: number; tracks: AudioTrackMeta[]; durationSec: number }
+  >();
+  const MAX_AUDIO_TRACKS_CACHE = 300;
+  let activeAudioStreamChild: ChildProcess | null = null;
+  let activeAudioKillTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function killActiveAudioStream(): void {
+    if (activeAudioKillTimer) {
+      clearTimeout(activeAudioKillTimer);
+      activeAudioKillTimer = null;
+    }
+    const child = activeAudioStreamChild;
+    activeAudioStreamChild = null;
+    if (child && !child.killed) {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      const timer = setTimeout(() => {
+        try {
+          if (!child.killed) child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }, 2000);
+      timer.unref?.();
+    }
+  }
+
+  function findBinary(candidates: string[], fallback: string): string {
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    return fallback;
+  }
+
+  async function probeAudioTracks(
+    filePath: string,
+  ): Promise<{ tracks: AudioTrackMeta[]; durationSec: number }> {
+    let stat: fs.Stats | null = null;
+    try {
+      stat = fs.statSync(filePath);
+      const cached = audioTracksCache.get(filePath);
+      if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+        return { tracks: cached.tracks, durationSec: cached.durationSec };
+      }
+    } catch {
+      return { tracks: [], durationSec: 0 };
+    }
+
+    const ffprobeBin = findBinary(
+      ['/usr/bin/ffprobe', '/usr/local/bin/ffprobe', '/bin/ffprobe', '/usr/sbin/ffprobe', '/sbin/ffprobe'],
+      'ffprobe',
+    );
+    try {
+      const { stdout } = await execFileAsync(
+        ffprobeBin,
+        [
+          '-v',
+          'error',
+          '-select_streams',
+          'a',
+          '-show_entries',
+          'format=duration:stream=index,codec_name,channels:stream_tags=language,title:stream_disposition=default',
+          '-of',
+          'json',
+          filePath,
+        ],
+        { timeout: 12000 },
+      );
+      const parsed = JSON.parse(stdout) as {
+        format?: { duration?: string };
+        streams?: Array<{
+          index?: number;
+          codec_name?: string;
+          channels?: number;
+          tags?: { language?: string; title?: string };
+          disposition?: { default?: number };
+        }>;
+      };
+      const dur = Number(parsed.format?.duration || 0);
+      const durationSec = Number.isFinite(dur) && dur > 0 ? dur : 0;
+      const tracks: AudioTrackMeta[] = (parsed.streams || []).map((s, idx) => {
+        const rawLang = String(s.tags?.language || 'und').trim().toLowerCase();
+        const title = s.tags?.title ? String(s.tags.title).trim() : undefined;
+        const langName =
+          AUDIO_LANG_LABELS[rawLang] ||
+          (rawLang && rawLang !== 'und' ? rawLang.toUpperCase() : `Pista ${idx + 1}`);
+        const ch = Number(s.channels || 0);
+        const chSuffix = ch === 6 ? ' 5.1' : ch === 8 ? ' 7.1' : ch === 2 ? ' Stereo' : ch === 1 ? ' Mono' : '';
+        const label = title && !title.toLowerCase().includes(langName.toLowerCase())
+          ? `${langName} — ${title}${chSuffix}`
+          : `${langName}${chSuffix}`;
+        return {
+          index: idx,
+          streamIndex: Number(s.index ?? idx),
+          language: rawLang || 'und',
+          label,
+          title,
+          codec: String(s.codec_name || '').toLowerCase(),
+          channels: ch > 0 ? ch : undefined,
+          isDefault: s.disposition?.default === 1 || idx === 0,
+        };
+      });
+      if (stat) {
+        if (audioTracksCache.size >= MAX_AUDIO_TRACKS_CACHE) {
+          const firstKey = audioTracksCache.keys().next().value;
+          if (firstKey) audioTracksCache.delete(firstKey);
+        }
+        audioTracksCache.set(filePath, {
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+          tracks,
+          durationSec,
+        });
+      }
+      return { tracks, durationSec };
+    } catch {
+      return { tracks: [], durationSec: 0 };
+    }
+  }
+
+  app.get('/api/media/tracks', async (req: Request, res: Response) => {
     const id = String(req.query.id || '');
     const cfg = loadConfig();
     const filePath = decodeId(id);
@@ -4292,6 +4474,106 @@ async function startServer() {
     if (!fs.existsSync(filePath)) {
       res.status(404).json({ error: 'Fișier inexistent' });
       return;
+    }
+    const { tracks, durationSec } = await probeAudioTracks(filePath);
+    res.json({ audioTracks: tracks, durationSec });
+  });
+
+  app.get('/api/stream', async (req: Request, res: Response) => {
+    const id = String(req.query.id || '');
+    const cfg = loadConfig();
+    const filePath = decodeId(id);
+    if (!filePath || !isInsideAllowedDirs(filePath, cfg.mediaDirs)) {
+      res.status(403).json({ error: 'Acces refuzat' });
+      return;
+    }
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Fișier inexistent' });
+      return;
+    }
+
+    const audioParam = req.query.audio;
+    if (audioParam !== undefined && audioParam !== '') {
+      const audioIdx = Number(audioParam);
+      const startSec = Math.max(0, Number(req.query.t || 0) || 0);
+      if (Number.isInteger(audioIdx) && audioIdx >= 0) {
+        const { tracks } = await probeAudioTracks(filePath);
+        const selectedTrack = tracks.find((tr) => tr.index === audioIdx);
+        if (selectedTrack) {
+          killActiveAudioStream();
+          const ffmpegBin = findBinary(
+            ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/bin/ffmpeg', '/usr/sbin/ffmpeg', '/sbin/ffmpeg'],
+            'ffmpeg',
+          );
+          const canCopyAudio =
+            selectedTrack.codec === 'aac' || selectedTrack.codec === 'mp3';
+          const args: string[] = [
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-threads',
+            '1',
+          ];
+          if (startSec > 0.5) {
+            args.push('-ss', startSec.toFixed(2));
+          }
+          args.push(
+            '-i',
+            filePath,
+            '-map',
+            '0:v:0',
+            '-map',
+            `0:a:${audioIdx}`,
+            '-c:v',
+            'copy',
+            ...(canCopyAudio
+              ? ['-c:a', 'copy']
+              : ['-c:a', 'aac', '-b:a', '128k', '-ac', '2']),
+            '-f',
+            'mp4',
+            '-movflags',
+            'frag_keyframe+empty_moov+default_base_moof',
+            'pipe:1',
+          );
+          const lowCmd = wrapLowPriority(ffmpegBin, args);
+          res.writeHead(200, {
+            'Content-Type': 'video/mp4',
+            'Cache-Control': 'no-store',
+          });
+          const child = spawn(lowCmd.bin, lowCmd.args, {
+            stdio: ['ignore', 'pipe', 'ignore'],
+          });
+          activeAudioStreamChild = child;
+          child.stdout?.pipe(res);
+          const cleanup = () => {
+            if (activeAudioStreamChild === child) {
+              killActiveAudioStream();
+            } else if (!child.killed) {
+              try {
+                child.kill('SIGTERM');
+              } catch {
+                // ignore
+              }
+            }
+          };
+          req.on('close', cleanup);
+          res.on('close', cleanup);
+          child.on('error', () => {
+            cleanup();
+            if (!res.headersSent) res.status(500).end();
+            else res.destroy();
+          });
+          child.on('close', () => {
+            if (activeAudioStreamChild === child) {
+              activeAudioStreamChild = null;
+            }
+            if (!res.writableEnded) {
+              res.end();
+            }
+          });
+          return;
+        }
+      }
     }
 
     const stat = fs.statSync(filePath);
@@ -6543,6 +6825,7 @@ async function startServer() {
       job.status = 'converting';
       job.startedAt = Date.now();
 
+      const probedAudioTracks = await probeAudioTracks(job.videoPath);
       const args: string[] = [
         '-y',
         '-threads',
@@ -6551,10 +6834,12 @@ async function startServer() {
         '+genpts',
         '-i',
         job.videoPath,
+        '-map_metadata',
+        '0',
         '-map',
         '0:v:0',
         '-map',
-        '0:a:0?',
+        '0:a?',
       ];
 
       if (canCopyVideo) {
@@ -6589,7 +6874,16 @@ async function startServer() {
         );
       }
 
-      if (canCopyAudio) {
+      if (probedAudioTracks.tracks.length > 0) {
+        // Preserve ALL audio languages (e.g. Romanian + English) inside converted MP4
+        probedAudioTracks.tracks.forEach((tr, idx) => {
+          if (canCopyAudioForMp4(tr.codec)) {
+            args.push(`-c:a:${idx}`, 'copy');
+          } else {
+            args.push(`-c:a:${idx}`, 'aac', `-b:a:${idx}`, '160k', `-ac:a:${idx}`, '2');
+          }
+        });
+      } else if (canCopyAudio) {
         args.push('-c:a', 'copy');
       } else if (probe.audioCodec) {
         args.push('-c:a', 'aac', '-b:a', '160k', '-ac', '2');
@@ -8266,6 +8560,7 @@ async function startServer() {
   httpServer.headersTimeout = 66_000;
 
   const handleShutdownSignal = () => {
+    killActiveAudioStream();
     stopCloudflareTunnel();
     process.exit(0);
   };
